@@ -112,7 +112,9 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_def *bstr_b = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 40u));
       nir_def *bstr_d = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 44u));
 
-      /* 2D L2/MALL Serpentine Group-M=4 workgroup swizzle (keeps 4-row A panel + B edge tiles hot in MALL). */
+      /* 2D L2/MALL Serpentine workgroup swizzle:
+       * - 16-bit NN (!transpose_b): Group-N=8 serpentine keeps strided B columns hot in L2/MALL (+63% at 4096^3).
+       * - NT / INT8: Group-M=4 serpentine keeps 4-row A panel + B edge tiles hot in MALL. */
       nir_def *wg = nir_load_workgroup_id(&b);
       nir_def *num_wg = nir_load_num_workgroups(&b);
       nir_def *wg_x = nir_channel(&b, wg, 0);
@@ -121,7 +123,24 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_def *num_y = nir_channel(&b, num_wg, 1);
       nir_def *pid_n = wg_x;
       nir_def *pid_m = wg_y;
-      {
+      if (!key.transpose_b && !is_int8) {
+         constexpr uint32_t kGroupN = 8u;
+         constexpr uint32_t kGroupNShift = 3u;
+         nir_def *use_swz = nir_iand(&b, nir_uge_imm(&b, num_x, 8u), nir_uge_imm(&b, num_y, 4u));
+         nir_def *wg_flat = nir_iadd(&b, nir_imul(&b, wg_y, num_x), wg_x);
+         nir_def *tiles_in_grp = nir_ishl_imm(&b, num_y, kGroupNShift);
+         nir_def *grp_id = nir_udiv(&b, wg_flat, tiles_in_grp);
+         nir_def *first_n = nir_ishl_imm(&b, grp_id, kGroupNShift);
+         nir_def *rem_n = nir_isub(&b, num_x, first_n);
+         nir_def *grp_sz_n = nir_umin(&b, rem_n, nir_imm_int(&b, static_cast<int>(kGroupN)));
+         nir_def *in_grp = nir_umod(&b, wg_flat, tiles_in_grp);
+         nir_def *swz_n = nir_iadd(&b, first_n, nir_umod(&b, in_grp, grp_sz_n));
+         nir_def *swz_m_raw = nir_udiv(&b, in_grp, grp_sz_n);
+         nir_def *odd_grp = nir_ine_imm(&b, nir_iand_imm(&b, grp_id, 1u), 0);
+         nir_def *swz_m = nir_bcsel(&b, odd_grp, nir_isub(&b, nir_iadd_imm(&b, num_y, -1), swz_m_raw), swz_m_raw);
+         pid_m = nir_bcsel(&b, use_swz, swz_m, wg_y);
+         pid_n = nir_bcsel(&b, use_swz, swz_n, wg_x);
+      } else {
          constexpr uint32_t kGroupM = 4u;
          constexpr uint32_t kGroupMShift = 2u;
          nir_def *use_swz = nir_iand(&b, nir_uge_imm(&b, num_x, 4u), nir_uge_imm(&b, num_y, 4u));
