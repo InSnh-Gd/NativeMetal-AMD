@@ -231,9 +231,19 @@ compute_fs_spi_ps_input_ena(const nir_shader *fs_nir, bool &out_uses_provoking_v
       }
    }
 
-   /* GFX12 hardware requires at least one PS input VGPR enabled in SPI_PS_INPUT_ENA. */
-   if (ena == 0u)
-      ena = S_02865C_PERSP_CENTER_ENA(1);
+   /* Match Mesa 27 radv_shader_graphics.c:853-875:
+    *   1. POS_W_FLOAT_ENA requires at least one perspective barycentric set.
+    *   2. GFX12 requires at least one PERSP_* / LINEAR_* (never LINE_STIPPLE_TEX).
+    * Without this, a frag_coord-only FS (e.g. MSAA resolve) emits
+    * SPI_PS_INPUT_ENA = 0xF00 and hard-hangs RX 9060 XT (IRQFaults=0). */
+   const uint32_t persp_mask = S_02865C_PERSP_SAMPLE_ENA(1) | S_02865C_PERSP_CENTER_ENA(1) |
+                               S_02865C_PERSP_CENTROID_ENA(1) | S_02865C_PERSP_PULL_MODEL_ENA(1);
+   const uint32_t linear_mask = S_02865C_LINEAR_SAMPLE_ENA(1) | S_02865C_LINEAR_CENTER_ENA(1) |
+                                S_02865C_LINEAR_CENTROID_ENA(1);
+   if (G_02865C_POS_W_FLOAT_ENA(ena) && (ena & persp_mask) == 0u)
+      ena |= S_02865C_PERSP_CENTER_ENA(1);
+   if ((ena & (persp_mask | linear_mask)) == 0u)
+      ena |= S_02865C_PERSP_SAMPLE_ENA(1);
    return ena;
 }
 

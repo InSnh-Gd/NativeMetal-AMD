@@ -687,6 +687,9 @@ test_meta_gfx_shaders(enum radeon_family family)
          GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
          GM_CHECK(contains(pipe.fs.disasm, "image_load"), "MSAA resolve FS must emit image_load");
          GM_CHECK(has_exp_target(pipe.fs.disasm, "mrt0"), "MSAA resolve FS must emit exp mrt0");
+         GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_POS_X_FLOAT_ENA(1)) != 0u &&
+                      (pipe.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0u,
+                  "frag_coord MSAA resolve FS must enable PERSP_CENTER_ENA alongside POS_W_FLOAT_ENA");
       }
    }
 
