@@ -171,6 +171,7 @@ struct gm_aco_compute_compile_options {
    bool partial_threadgroups = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_wmma_coalesce = true; /* Kill-switch: GARNET_NO_SIMD_WMMA=1 sets false */
+   bool enable_lds_read_b128 = true; /* Kill-switch: allow 16B-aligned ds_read_b128 on GFX12 */
    bool enable_rt_lowering = true;
    gm_gfx12_rt_lower_options rt_opts = {};
    uint32_t tier2_desc_heap_count = 0;

@@ -236,10 +236,22 @@ test_nir_serialize_and_compile(enum radeon_family family,
        lbl_s == "mlx_gemm_i8_nt_128x128" || lbl_s == "mlx_gemm_u8_nt_128x128") {
       CHECK(r_deser.disasm.find("ds_write_b128") != std::string::npos, "expected ds_write_b128 in BK=128B NT WMMA!");
    }
-   if (lbl_s == "mlx_gemm_f16_nn_128x128" || lbl_s == "mlx_gemm_bf16_nn_128x128") {
+   if (lbl_s == "mlx_gemm_f16_nt_128x128" || lbl_s == "mlx_gemm_bf16_nt_128x128" ||
+       lbl_s == "mlx_gemm_f16_nt_a16_128x128" || lbl_s == "mlx_gemm_bf16_nt_a16_128x128") {
+      CHECK(r_deser.disasm.find("ds_read_b128") != std::string::npos, "expected ds_read_b128 in 16-bit NT WMMA!");
+      CHECK(r_deser.disasm.find("ds_read_b64") == std::string::npos, "unexpected ds_read_b64 in 16-bit NT WMMA!");
+      CHECK(r_deser.disasm.find("ds_load_tr") == std::string::npos, "forbidden ds_load_tr emitted!");
+   }
+   if (lbl_s == "mlx_gemm_f16_nn_128x128" || lbl_s == "mlx_gemm_bf16_nn_128x128" ||
+       lbl_s == "mlx_gemm_f16_nn_a16_128x128" || lbl_s == "mlx_gemm_bf16_nn_a16_128x128") {
       CHECK(r_deser.disasm.find("global_load_tr_b128") != std::string::npos, "expected global_load_tr_b128 in 16-bit NN WMMA!");
       CHECK(r_deser.disasm.find("ds_write_b128") != std::string::npos, "expected ds_write_b128 in 16-bit NN WMMA!");
+      CHECK(r_deser.disasm.find("ds_read_b128") != std::string::npos, "expected ds_read_b128 in 16-bit NN WMMA!");
+      CHECK(r_deser.disasm.find("ds_read_b64") == std::string::npos, "unexpected ds_read_b64 in 16-bit NN WMMA!");
       CHECK(r_deser.disasm.find("ds_load_tr") == std::string::npos, "forbidden ds_load_tr emitted!");
+   }
+   if (lbl_s.find("_a16_128x128") != std::string::npos) {
+      CHECK(r_deser.config.num_vgprs <= 192u, "expected VGPR <= 192 for 16-bit accum 128x128 WMMA!");
    }
    std::printf("  [PASS] [%s] %-36s nir=%5zuB wave=%u vgpr=%3u lds=%5u code_dw=%4zu\n",
                fam_name, label, blob.size(), r_deser.wave_size, r_deser.config.num_vgprs,
@@ -300,6 +312,24 @@ test_class_ab_builders(enum radeon_family family, const char *fam_name)
                                         gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
                                         true, dc.isa);
       }
+      /* Verify 16-bit accumulator variants (f16_f16 & bf16_bf16) alongside FP32 accum */
+      if (dc.dt == GM_WMMA_DTYPE_FP16 || dc.dt == GM_WMMA_DTYPE_BF16) {
+         const char *a16_isa = (dc.dt == GM_WMMA_DTYPE_FP16) ? "v_wmma_f16_16x16x16_f16"
+                                                             : "v_wmma_bf16_16x16x16_bf16";
+         for (int tb = 0; tb <= 1; ++tb) {
+            gm_mlx_wmma_nir_key key;
+            key.dtype = dc.dt;
+            key.trans_a = false;
+            key.trans_b = (tb != 0);
+            key.aligned_64x64x32 = true;
+            key.tile_128x128 = true;
+            key.accum_fp16 = true;
+            std::string lbl = std::string("mlx_gemm_") + dc.name + (tb ? "_nt_a16_128x128" : "_nn_a16_128x128");
+            test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
+                                           gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
+                                           true, a16_isa);
+         }
+      }
    }
    /* Also verify TN and TT layouts */
    for (int tb = 0; tb <= 1; ++tb) {
@@ -330,6 +360,81 @@ test_class_ab_builders(enum radeon_family family, const char *fam_name)
    test_nir_serialize_and_compile(family, fam_name, "mps_conv2d_wmma_bf16",
                                   gm_meta_build_mps_conv2d_wmma_nir(&nir_opts, true, 4u),
                                   true, "v_wmma_f32_16x16x16_bf16");
+}
+
+void
+test_lds_read_b128_coalesce_safety(enum radeon_family family, const char *fam_name)
+{
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   CHECK(gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts), "init_gfx12_target");
+
+   auto run_case = [&](const char *label, int mode, bool expect_b128, bool expect_b64) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "%s", label);
+      b.shader->info.internal = true;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 4096;
+      b.shader->info.num_ssbos = 1;
+
+      struct _nir_vulkan_resource_index_indices idx{};
+      nir_def *slot0 = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), idx);
+      nir_def *out_va = nir_load_vulkan_descriptor(&b, 1, 64, slot0);
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base_off = nir_ishl_imm(&b, tid, 4); /* 16B aligned */
+
+      nir_def *sum = nullptr;
+      if (mode == 0) {
+         /* 16B-aligned load_shared(4,32) -> must emit ds_read_b128 */
+         nir_def *v4 = nir_load_shared(&b, 4, 32, base_off, .align_mul = 16);
+         sum = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, v4, 0), nir_channel(&b, v4, 1)),
+                        nir_iadd(&b, nir_channel(&b, v4, 2), nir_channel(&b, v4, 3)));
+      } else if (mode == 1) {
+         /* 8B-aligned (align_offset=8) load_shared pair -> must NOT merge to ds_read_b128 */
+         nir_def *a = nir_load_shared(&b, 2, 32, nir_iadd_imm(&b, base_off, 8), .align_mul = 16, .align_offset = 8);
+         nir_def *c = nir_load_shared(&b, 2, 32, nir_iadd_imm(&b, base_off, 16), .align_mul = 16, .align_offset = 0);
+         sum = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, a, 0), nir_channel(&b, a, 1)),
+                        nir_iadd(&b, nir_channel(&b, c, 0), nir_channel(&b, c, 1)));
+      } else {
+         /* Intervening store_shared or barrier between pair -> must NOT merge */
+         nir_def *a = nir_load_shared(&b, 2, 32, base_off, .align_mul = 16, .align_offset = 0);
+         if (mode == 2) {
+            nir_store_shared(&b, nir_imm_int(&b, 7), nir_iadd_imm(&b, base_off, 8), .write_mask = 1, .align_mul = 4);
+         } else {
+            struct _nir_barrier_indices bi{};
+            bi.execution_scope = SCOPE_WORKGROUP;
+            bi.memory_scope = SCOPE_WORKGROUP;
+            bi.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+            bi.memory_modes = nir_var_mem_shared;
+            _nir_build_barrier(&b, bi);
+         }
+         nir_def *c = nir_load_shared(&b, 2, 32, nir_iadd_imm(&b, base_off, 8), .align_mul = 16, .align_offset = 8);
+         sum = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, a, 0), nir_channel(&b, a, 1)),
+                        nir_iadd(&b, nir_channel(&b, c, 0), nir_channel(&b, c, 1)));
+      }
+      nir_store_global(&b, sum, nir_iadd(&b, out_va, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+                       .write_mask = 1, .align_mul = 4);
+
+      gm_aco_compute_compile_options copts;
+      copts.family = family;
+      copts.record_asm = true;
+      gm_aco_compiled_shader r = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+      ralloc_free(b.shader);
+      CHECK(r.ok, r.error.c_str());
+      const bool has_b128 = r.disasm.find("ds_read_b128") != std::string::npos;
+      const bool has_b64 = r.disasm.find("ds_read_b64") != std::string::npos;
+      CHECK(has_b128 == expect_b128, label);
+      CHECK(has_b64 == expect_b64, label);
+      CHECK(r.disasm.find("ds_load_tr") == std::string::npos, "forbidden ds_load_tr emitted!");
+      std::printf("  [PASS] [%s] %-36s ds_r128=%d ds_r64=%d\n", fam_name, label, has_b128, has_b64);
+      ++g_pass;
+   };
+
+   run_case("lds_b128_aligned16", 0, true, false);
+   run_case("lds_b128_reject_align8", 1, false, true);
+   run_case("lds_b128_reject_store_between", 2, false, true);
+   run_case("lds_b128_reject_barrier_between", 3, false, true);
 }
 
 } // namespace
@@ -367,6 +472,10 @@ main(int argc, char **argv)
    std::printf("=== M3 Pure nir_builder + nir_serialize Round-Trip Suite ===\n");
    test_class_ab_builders(CHIP_GFX1200, "gfx1200");
    test_class_ab_builders(CHIP_GFX1201, "gfx1201");
+
+   std::printf("=== M3 GFX12 ds_read_b128 Coalescing Safety Suite ===\n");
+   test_lds_read_b128_coalesce_safety(CHIP_GFX1200, "gfx1200");
+   test_lds_read_b128_coalesce_safety(CHIP_GFX1201, "gfx1201");
 
    std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
    return (g_fail == 0) ? 0 : 1;

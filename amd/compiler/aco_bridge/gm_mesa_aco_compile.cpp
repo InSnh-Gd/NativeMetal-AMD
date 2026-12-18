@@ -6,6 +6,155 @@
 
 using namespace gm::aco_detail;
 
+namespace {
+
+bool
+extract_shared_addr_key(const nir_intrinsic_instr *intr, nir_def **out_root, int64_t *out_off)
+{
+   int64_t off = static_cast<int64_t>(nir_intrinsic_base(intr));
+   nir_def *cur = intr->src[0].ssa;
+   for (int depth = 0; depth < 4 && cur; ++depth) {
+      nir_instr *def_instr = nir_def_instr(cur);
+      if (!def_instr)
+         break;
+      if (def_instr->type == nir_instr_type_load_const) {
+         nir_load_const_instr *lc = nir_instr_as_load_const(def_instr);
+         off += nir_const_value_as_int(lc->value[0], lc->def.bit_size);
+         *out_root = nullptr;
+         *out_off = off;
+         return true;
+      }
+      if (def_instr->type != nir_instr_type_alu)
+         break;
+      nir_alu_instr *alu = nir_instr_as_alu(def_instr);
+      if (alu->op != nir_op_iadd)
+         break;
+      if (nir_src_is_const(alu->src[1].src)) {
+         off += static_cast<int64_t>(nir_src_comp_as_int(alu->src[1].src, alu->src[1].swizzle[0]));
+         cur = alu->src[0].src.ssa;
+         continue;
+      }
+      if (nir_src_is_const(alu->src[0].src)) {
+         off += static_cast<int64_t>(nir_src_comp_as_int(alu->src[0].src, alu->src[0].swizzle[0]));
+         cur = alu->src[1].src.ssa;
+         continue;
+      }
+      break;
+   }
+   *out_root = cur;
+   *out_off = off;
+   return true;
+}
+
+bool
+instr_may_alias_shared_write(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_shared2_amd:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_barrier:
+      return true;
+   case nir_intrinsic_load_shared:
+      return (nir_intrinsic_access(intr) & ACCESS_VOLATILE) != 0;
+   default:
+      return false;
+   }
+}
+
+/* Mesa's ac_nir_lower_mem_access_bit_sizes() caps load_shared at 8 bytes (ds_read_b64).
+ * On GFX12, 16-byte aligned non-volatile load_shared pairs can safely be re-merged into
+ * 4x32 load_shared (ds_read_b128), halving LDS issue slots and +8 offset ALU ops. */
+bool
+gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         struct PendingLoad {
+            nir_intrinsic_instr *intr;
+            nir_def *root;
+            int64_t off;
+            unsigned access;
+         };
+         std::vector<PendingLoad> pending;
+         std::vector<std::pair<nir_intrinsic_instr *, nir_intrinsic_instr *>> pairs;
+
+         nir_foreach_instr (instr, block) {
+            if (instr_may_alias_shared_write(instr)) {
+               pending.clear();
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_shared)
+               continue;
+            if (intr->def.num_components != 2 || intr->def.bit_size != 32)
+               continue;
+            const unsigned access = nir_intrinsic_access(intr);
+            if (access & ACCESS_VOLATILE)
+               continue;
+
+            nir_def *root = nullptr;
+            int64_t off = 0;
+            extract_shared_addr_key(intr, &root, &off);
+
+            bool matched = false;
+            for (size_t i = 0; i < pending.size(); ++i) {
+               const PendingLoad &p = pending[i];
+               if (p.root != root || p.access != access)
+                  continue;
+               if (off == p.off + 8) {
+                  const unsigned amul = nir_intrinsic_align_mul(p.intr);
+                  const unsigned aoff = nir_intrinsic_align_offset(p.intr);
+                  const unsigned combined = amul ? nir_combined_align(amul, aoff) : 4u;
+                  if (combined >= 16u && nir_intrinsic_base(p.intr) <= UINT16_MAX) {
+                     pairs.emplace_back(p.intr, intr);
+                     pending.erase(pending.begin() + static_cast<ptrdiff_t>(i));
+                     matched = true;
+                     break;
+                  }
+               }
+            }
+            if (!matched) {
+               pending.push_back({intr, root, off, access});
+            }
+         }
+
+         for (auto &[lo, hi] : pairs) {
+            b.cursor = nir_before_instr(&lo->instr);
+            nir_def *v4 = nir_load_shared(&b, 4, 32, lo->src[0].ssa,
+                                          .base = nir_intrinsic_base(lo),
+                                          .align_mul = nir_intrinsic_align_mul(lo),
+                                          .align_offset = nir_intrinsic_align_offset(lo),
+                                          .access = static_cast<enum gl_access_qualifier>(
+                                              nir_intrinsic_access(lo)));
+            nir_def_rewrite_uses(&lo->def, nir_channels(&b, v4, 0x3));
+            nir_def_rewrite_uses(&hi->def, nir_channels(&b, v4, 0xC));
+            nir_instr_remove(&hi->instr);
+            nir_instr_remove(&lo->instr);
+            impl_progress = true;
+         }
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+} // namespace
+
 gm_aco_compiled_shader
 gm_mesa_compile_compute_nir(nir_shader *nir,
                             const struct radeon_info *rad_info,
@@ -211,6 +360,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
+   if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128) {
+      NIR_PASS(_, nir, gm_mesa_coalesce_shared_loads_b128_gfx12);
+   }
    ac_nir_lower_global_access(nir, rad_info->gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
 

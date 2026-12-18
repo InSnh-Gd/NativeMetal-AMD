@@ -109,6 +109,7 @@ struct gm_mlx_wmma_nir_key {
    bool output_fp32 = false;  /* false: write dtype (FP16/BF16/INT32); true: write FP32 */
    bool has_bias = false;     /* true: add FP32 bias[gn] from slot 4 before activation */
    bool apply_relu = false;   /* true: clamp output >= 0.0f (FP32/FP16/BF16) */
+   bool accum_fp16 = false;   /* true: use 16-bit FP16/BF16 WMMA accumulator when !output_fp32/!has_bias/!apply_relu */
 };
 
 /*
