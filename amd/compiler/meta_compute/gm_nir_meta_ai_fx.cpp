@@ -123,7 +123,7 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_def *num_y = nir_channel(&b, num_wg, 1);
       nir_def *pid_n = wg_x;
       nir_def *pid_m = wg_y;
-      if (!key.transpose_b && !is_int8) {
+      if (stage_b_tr_nn) {
          constexpr uint32_t kGroupN = 8u;
          constexpr uint32_t kGroupNShift = 3u;
          nir_def *use_swz = nir_iand(&b, nir_uge_imm(&b, num_x, 8u), nir_uge_imm(&b, num_y, 4u));
