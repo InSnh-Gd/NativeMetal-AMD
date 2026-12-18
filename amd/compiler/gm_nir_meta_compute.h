@@ -105,9 +105,10 @@ struct gm_mlx_wmma_nir_key {
    bool trans_a = false;
    bool trans_b = false;
    bool aligned_64x64x32 = false;
-   bool output_fp32 = false; /* false: write dtype (FP16/BF16/INT32); true: write FP32 */
-   bool has_bias = false;    /* true: add FP32 bias[gn] from slot 4 before activation */
-   bool apply_relu = false;  /* true: clamp output >= 0.0f (FP32/FP16/BF16) */
+   bool tile_128x128 = false; /* true: 128x128 8-wave double-buffered BDirect fast path (aligned M/N%128, K%BK) */
+   bool output_fp32 = false;  /* false: write dtype (FP16/BF16/INT32); true: write FP32 */
+   bool has_bias = false;     /* true: add FP32 bias[gn] from slot 4 before activation */
+   bool apply_relu = false;   /* true: clamp output >= 0.0f (FP32/FP16/BF16) */
 };
 
 /*

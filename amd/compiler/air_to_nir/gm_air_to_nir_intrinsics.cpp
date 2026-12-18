@@ -614,6 +614,68 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         auto a1 = [&]() -> nir_def * { return (args.size() >= 2 && args[1].ssa) ? args[1].ssa : nullptr; };
         auto a2 = [&]() -> nir_def * { return (args.size() >= 3 && args[2].ssa) ? args[2].ssa : nullptr; };
 
+        // Production AIR bfloat16 math intrinsics MUST run before generic FP16/FP32 matchers
+        // (promote via nir_bf2f -> FP32 op -> nir_f2bf so 16-bit bfloat bits are never passed to FP16 ALU).
+        const bool op_is_bf16 = is_bfloat_type(inst.type_id) || (!args.empty() && is_bfloat_type(args[0].type_id));
+        if (op_is_bf16) {
+            if ((starts_with(op, "air.fma.") || starts_with(op, "air.mad.") ||
+                 starts_with(op, "llvm.fma.") || starts_with(op, "llvm.fmuladd.")) &&
+                a0() && a1() && a2()) {
+                nir_def *r = nir_ffma_weak(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1()), nir_bf2f(&b_, a2()));
+                out.ssa = nir_f2bf(&b_, r);
+                return true;
+            }
+            if ((starts_with(op, "air.fabs.") || starts_with(op, "llvm.fabs.")) && a0()) {
+                out.ssa = nir_iand(&b_, a0(), nir_imm_intN_t(&b_, 0x7FFFu, 16));
+                return true;
+            }
+            if (starts_with(op, "air.saturate.") && a0()) {
+                out.ssa = nir_f2bf(&b_, nir_fsat(&b_, nir_bf2f(&b_, a0())));
+                return true;
+            }
+            if ((starts_with(op, "air.fmin.") || starts_with(op, "llvm.minnum.")) && a0() && a1()) {
+                out.ssa = nir_f2bf(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
+                return true;
+            }
+            if ((starts_with(op, "air.fmax.") || starts_with(op, "llvm.maxnum.")) && a0() && a1()) {
+                out.ssa = nir_f2bf(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
+                return true;
+            }
+            if (starts_with(op, "air.fmin3.") && a0() && a1() && a2()) {
+                nir_def *r = nir_fmin(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
+                out.ssa = nir_f2bf(&b_, r);
+                return true;
+            }
+            if (starts_with(op, "air.fmax3.") && a0() && a1() && a2()) {
+                nir_def *r = nir_fmax(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
+                out.ssa = nir_f2bf(&b_, r);
+                return true;
+            }
+            if (starts_with(op, "air.clamp.") && a0() && a1() && a2()) {
+                nir_def *v = nir_fmin(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
+                out.ssa = nir_f2bf(&b_, v);
+                return true;
+            }
+            if (starts_with(op, "air.mix.") && a0() && a1() && a2()) {
+                nir_def *v = nir_flrp(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1()), nir_bf2f(&b_, a2()));
+                out.ssa = nir_f2bf(&b_, v);
+                return true;
+            }
+            if (starts_with(op, "air.isnan.") && a0()) {
+                nir_def *f = nir_bf2f(&b_, a0());
+                out.ssa = nir_fneu(&b_, f, f);
+                return true;
+            }
+            if (starts_with(op, "air.isinf.") && a0()) {
+                out.ssa = nir_ieq_imm(&b_, nir_iand_imm(&b_, a0(), 0x7FFFu), 0x7F80u);
+                return true;
+            }
+            if (starts_with(op, "air.isfinite.") && a0()) {
+                out.ssa = nir_ult_imm(&b_, nir_iand_imm(&b_, a0(), 0x7FFFu), 0x7F80u);
+                return true;
+            }
+        }
+
         if ((starts_with(name, "air.fast_fma.") || starts_with(name, "llvm.fmuladd.") ||
              starts_with(name, "air.mad.") || starts_with(name, "air.fast_mad.")) && a0() && a1() && a2()) {
             // Fast/contractable MAD -> native hardware fma
@@ -1485,47 +1547,6 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
-        }
-
-        // Production AIR bfloat16 math intrinsics (promote via nir_bf2f -> FP32 op -> nir_f2bf).
-        const bool op_is_bf16 = is_bfloat_type(inst.type_id) || (!args.empty() && is_bfloat_type(args[0].type_id));
-        if (op_is_bf16) {
-            if ((starts_with(op, "air.fma.") || starts_with(op, "air.fast_fma.") || starts_with(op, "llvm.fma.")) &&
-                a0() && a1() && a2()) {
-                nir_def *r = nir_ffma(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1()), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, r);
-                return true;
-            }
-            if ((starts_with(op, "air.fabs.") || starts_with(op, "air.fast_fabs.") || starts_with(op, "llvm.fabs.")) && a0()) {
-                out.ssa = nir_iand(&b_, a0(), nir_imm_intN_t(&b_, 0x7FFFu, 16));
-                return true;
-            }
-            if ((starts_with(op, "air.fmin.") || starts_with(op, "air.fast_fmin.") || starts_with(op, "llvm.minnum.")) && a0() && a1()) {
-                out.ssa = nir_f2bf(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
-                return true;
-            }
-            if ((starts_with(op, "air.fmax.") || starts_with(op, "air.fast_fmax.") || starts_with(op, "llvm.maxnum.")) && a0() && a1()) {
-                out.ssa = nir_f2bf(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
-                return true;
-            }
-            if ((starts_with(op, "air.clamp.") || starts_with(op, "air.fast_clamp.")) && a0() && a1() && a2()) {
-                nir_def *v = nir_fmin(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, v);
-                return true;
-            }
-            if (starts_with(op, "air.isnan.") && a0()) {
-                nir_def *f = nir_bf2f(&b_, a0());
-                out.ssa = nir_fneu(&b_, f, f);
-                return true;
-            }
-            if (starts_with(op, "air.isinf.") && a0()) {
-                out.ssa = nir_ieq_imm(&b_, nir_iand_imm(&b_, a0(), 0x7FFFu), 0x7F80u);
-                return true;
-            }
-            if (starts_with(op, "air.isfinite.") && a0()) {
-                out.ssa = nir_ult_imm(&b_, nir_iand_imm(&b_, a0(), 0x7FFFu), 0x7F80u);
-                return true;
-            }
         }
 
         bool wmma_or_tensor_handled = false;

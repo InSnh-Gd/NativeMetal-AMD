@@ -136,6 +136,23 @@ test_air_kernels_for_family(enum radeon_family family,
          ++g_fail;
          return;
       }
+      if (std::strcmp(kname, "bf16_math_kernel") == 0) {
+         if (res.disasm.find("v_fma_f16") != std::string::npos ||
+             res.disasm.find("v_fmac_f16") != std::string::npos ||
+             res.disasm.find("v_mad_f16") != std::string::npos) {
+            std::fprintf(stderr, "FAIL [%s %s]: unexpected FP16 FMA on bfloat16 data:\n%s\n",
+                         fam_name, kname, res.disasm.c_str());
+            ++g_fail;
+            return;
+         }
+         if (res.disasm.find("v_fma_f32") == std::string::npos &&
+             res.disasm.find("v_fmac_f32") == std::string::npos) {
+            std::fprintf(stderr, "FAIL [%s %s]: expected FP32-promoted FMA for air.fma.bf16:\n%s\n",
+                         fam_name, kname, res.disasm.c_str());
+            ++g_fail;
+            return;
+         }
+      }
       std::printf("  [PASS] [%s] %s (wave=%u vgpr=%u sgpr=%u lds=%u code_dw=%zu)\n",
                   fam_name, kname, res.wave_size, res.config.num_vgprs, res.config.num_sgprs,
                   res.config.lds_size, res.code.size());
@@ -257,6 +274,19 @@ test_class_ab_builders(enum radeon_family family, const char *fam_name)
                                            gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
                                            true, dc.isa);
          }
+      }
+      /* Verify 128x128 8-wave double-buffered BDirect fast path for both NN & NT */
+      for (int tb = 0; tb <= 1; ++tb) {
+         gm_mlx_wmma_nir_key key;
+         key.dtype = dc.dt;
+         key.trans_a = false;
+         key.trans_b = (tb != 0);
+         key.aligned_64x64x32 = true;
+         key.tile_128x128 = true;
+         std::string lbl = std::string("mlx_gemm_") + dc.name + (tb ? "_nt_128x128" : "_nn_128x128");
+         test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
+                                        gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
+                                        true, dc.isa);
       }
    }
    /* Also verify TN and TT layouts */

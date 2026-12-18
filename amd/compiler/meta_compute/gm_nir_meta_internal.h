@@ -142,6 +142,13 @@ meta_slot_base_va(nir_builder &b, uint32_t slot)
    return meta_slot_handle(b, slot);
 }
 
+inline nir_def *
+meta_slot_global_va(nir_builder &b, uint32_t slot)
+{
+   /* Materialize the 64-bit GPU VA for Stage Table / inline User-SGPR buffer slot. */
+   return nir_load_vulkan_descriptor(&b, 1, 64, meta_slot_handle(b, slot));
+}
+
 inline void
 meta_emit_wg_shared_barrier(nir_builder &b)
 {

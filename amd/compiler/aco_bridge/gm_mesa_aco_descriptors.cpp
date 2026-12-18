@@ -66,6 +66,7 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
             case nir_intrinsic_load_ubo:
             case nir_intrinsic_ssbo_atomic:
             case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_load_vulkan_descriptor:
                record_buffer_handle(intr->src[0].ssa);
                break;
             case nir_intrinsic_store_ssbo:
@@ -410,6 +411,19 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                   nir_src_rewrite(&intr->src[0], desc);
                   progress = true;
                }
+               continue;
+            }
+
+            if (op == nir_intrinsic_load_vulkan_descriptor) {
+               uint32_t desc_set = 0;
+               nir_def *slot = nullptr;
+               if (!decode_vulkan_res_index(intr->src[0].ssa, desc_set, slot))
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *base_va = load_buffer_va(b, desc_set, slot);
+               nir_def_rewrite_uses(&intr->def, base_va);
+               nir_instr_remove(instr);
+               progress = true;
                continue;
             }
 

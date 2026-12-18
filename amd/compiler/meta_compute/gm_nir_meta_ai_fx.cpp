@@ -43,6 +43,336 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
    }
    const unsigned ab_bits = ab_eb * 8u;
 
+   /* High-throughput 128x128 8-wave (256-thread) double-buffered GFX12 WMMA fast path:
+    * - NT (trans_b): Tier B double-buffered shA[2][128][72B] + shB[2][128][72B] = 36 KiB LDS
+    *   (100% coalesced 16B global loads along K + bank-conflict-free 18-dword ds_read_b64)
+    * - NN (!trans_b): Tier BDirect double-buffered shA[2][128][72B] = 18 KiB LDS + direct global
+    *   nir_cmat_load for B (hardware GFX12 global_load_tr)
+    * - BK = 32 (16-bit) / BK = 64 (8-bit) = 64 B/row; 1 split barrier per K-block; software-pipelined prefetch
+    * - Bottom-tested loop avoids ACO header phi duplication; epilogue reuses shA + vectorized 16B stores. */
+   if (key.tile_128x128 && key.aligned_64x64x32 && !key.trans_a) {
+      const bool stage_b_lds = key.trans_b;
+      const uint32_t kBkBytes = 64u;
+      const uint32_t kBkElems = kBkBytes / ab_eb; /* 32 (2B) or 64 (1B) */
+      const uint32_t kBkSteps = kBkElems / 16u;   /* 2 (2B) or 4 (1B) */
+      const uint32_t kLdsARowBytes = 72u;         /* 64 B + 8 B pad = 18 dwords (bank-conflict-free) */
+      const uint32_t kLdsAStrideElems = kLdsARowBytes / ab_eb;
+      const uint32_t kLdsAPlaneBytes = 128u * kLdsARowBytes; /* 9216 B */
+      const uint32_t kShBBase = 2u * kLdsAPlaneBytes;        /* 18432 B */
+      const uint32_t kTotalLds = stage_b_lds ? (4u * kLdsAPlaneBytes) : kShBBase;
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                     "gm_meta_mlx_gemm_wmma_128x128");
+      b.shader->info.internal = true;
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.min_subgroup_size = 32;
+      b.shader->info.max_subgroup_size = 32;
+      b.shader->info.api_subgroup_size = 32;
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.shared_size = kTotalLds;
+      b.shader->info.num_ssbos = key.has_bias ? 5 : 4;
+
+      nir_def *bufA = meta_slot_global_va(b, 0u);
+      nir_def *bufB = meta_slot_global_va(b, 1u);
+      nir_def *bufD = meta_slot_global_va(b, 2u);
+      nir_def *pc = meta_slot_handle(b, 3u);
+      nir_def *bufBias = key.has_bias ? meta_slot_handle(b, 4u) : nullptr;
+
+      const auto ro_acc = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      nir_def *K_u = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 8u));
+      nir_def *lda_u = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 12u));
+      nir_def *ldb_u = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 16u));
+      nir_def *ldd_u = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 20u));
+      nir_def *a_base = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 24u));
+      nir_def *b_base = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 28u));
+      nir_def *d_base = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 32u));
+      nir_def *bstr_a = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 36u));
+      nir_def *bstr_b = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 40u));
+      nir_def *bstr_d = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 44u));
+
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_def *tile_n_base = nir_ishl_imm(&b, nir_channel(&b, wg, 0), 7u); /* wg.x * 128 */
+      nir_def *tile_m_base = nir_ishl_imm(&b, nir_channel(&b, wg, 1), 7u); /* wg.y * 128 */
+      nir_def *batch = nir_channel(&b, wg, 2);
+
+      nir_def *a_batch = nir_iadd(&b, a_base, nir_imul(&b, batch, bstr_a));
+      nir_def *b_batch = nir_iadd(&b, b_base, nir_imul(&b, batch, bstr_b));
+      nir_def *d_batch = nir_iadd(&b, d_base, nir_imul(&b, batch, bstr_d));
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *sg = nir_ushr_imm(&b, tid, 5u);       /* 0..7 */
+      nir_def *lane = nir_iand_imm(&b, tid, 31u);    /* 0..31 */
+      nir_def *sg_m = nir_ishl_imm(&b, nir_ushr_imm(&b, sg, 1u), 5u); /* (sg/2)*32 -> 0,32,64,96 */
+      nir_def *sg_n = nir_ishl_imm(&b, nir_iand_imm(&b, sg, 1u), 6u); /* (sg%2)*64 -> 0,64 */
+
+      /* Loop-invariant A (and NT B) global VA & LDS byte offsets (2 x 16B uvec4 loads per thread). */
+      nir_def *a_base_va[2];
+      nir_def *a_lds_off[2];
+      nir_def *b_stage_va[2] = {nullptr, nullptr};
+      nir_def *b_lds_off[2] = {nullptr, nullptr};
+      for (uint32_t it = 0; it < 2u; ++it) {
+         nir_def *chunk = nir_iadd_imm(&b, tid, static_cast<int>(it * 256u)); /* 0..511 */
+         nir_def *r = nir_ushr_imm(&b, chunk, 2u);                            /* 0..127 */
+         nir_def *c_bytes = nir_ishl_imm(&b, nir_iand_imm(&b, chunk, 3u), 4u);/* 0,16,32,48 */
+         nir_def *gm = nir_iadd(&b, tile_m_base, r);
+         nir_def *el_off = nir_iadd(&b, a_batch, nir_imul(&b, gm, lda_u));
+         nir_def *byte_off = nir_iadd(&b, nir_imul_imm(&b, el_off, static_cast<int>(ab_eb)), c_bytes);
+         a_base_va[it] = nir_iadd(&b, bufA, nir_u2u64(&b, byte_off));
+         a_lds_off[it] = nir_iadd(&b, nir_imul_imm(&b, r, static_cast<int>(kLdsARowBytes)), c_bytes);
+         if (stage_b_lds) {
+            nir_def *gn_s = nir_iadd(&b, tile_n_base, r);
+            nir_def *bel_s = nir_iadd(&b, b_batch, nir_imul(&b, gn_s, ldb_u));
+            nir_def *bbyte_s = nir_iadd(&b, nir_imul_imm(&b, bel_s, static_cast<int>(ab_eb)), c_bytes);
+            b_stage_va[it] = nir_iadd(&b, bufB, nir_u2u64(&b, bbyte_s));
+            b_lds_off[it] = nir_iadd_imm(&b, a_lds_off[it], static_cast<int>(kShBBase));
+         }
+      }
+
+      /* Loop-invariant LDS read base offsets for this wave's 2 M-subtiles (and 4 N-subtiles if NT). */
+      nir_def *a_lds_read_base[2];
+      for (uint32_t rm = 0; rm < 2u; ++rm) {
+         nir_def *row_a = nir_iadd_imm(&b, sg_m, static_cast<int>(rm * 16u));
+         a_lds_read_base[rm] = nir_imul_imm(&b, row_a, static_cast<int>(kLdsARowBytes));
+      }
+
+      nir_def *b_lds_read_base[4] = {nullptr, nullptr, nullptr, nullptr};
+      nir_def *b_tile_va[4] = {nullptr, nullptr, nullptr, nullptr};
+      for (uint32_t rn = 0; rn < 4u; ++rn) {
+         if (stage_b_lds) {
+            nir_def *col_b = nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u));
+            b_lds_read_base[rn] = nir_iadd_imm(&b, nir_imul_imm(&b, col_b, static_cast<int>(kLdsARowBytes)),
+                                               static_cast<int>(kShBBase));
+         } else {
+            nir_def *gn = nir_iadd(&b, tile_n_base, nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u)));
+            nir_def *b_el0 = nir_iadd(&b, b_batch, gn);
+            b_tile_va[rn] = nir_iadd(&b, bufB, nir_u2u64(&b, nir_imul_imm(&b, b_el0, static_cast<int>(ab_eb))));
+         }
+      }
+      nir_def *b_kstep_bytes = stage_b_lds
+                                   ? nir_imm_int(&b, static_cast<int>(16u * ab_eb))
+                                   : nir_imul_imm(&b, ldb_u, static_cast<int>(16u * ab_eb));
+      nir_def *b_kblk_bytes = stage_b_lds
+                                  ? nir_imm_int(&b, static_cast<int>(kBkBytes))
+                                  : nir_imul_imm(&b, ldb_u, static_cast<int>(kBkBytes));
+      nir_def *K_bytes = nir_imul_imm(&b, K_u, static_cast<int>(ab_eb));
+
+      struct glsl_cmat_description da_desc{};
+      da_desc.rows = 16; da_desc.cols = 16; da_desc.element_type = static_cast<uint16_t>(ab_elem);
+      da_desc.scope = SCOPE_SUBGROUP; da_desc.use = GLSL_CMAT_USE_A;
+      struct glsl_cmat_description db_desc{};
+      db_desc.rows = 16; db_desc.cols = 16; db_desc.element_type = static_cast<uint16_t>(ab_elem);
+      db_desc.scope = SCOPE_SUBGROUP; db_desc.use = GLSL_CMAT_USE_B;
+      struct glsl_cmat_description dc_desc{};
+      dc_desc.rows = 16; dc_desc.cols = 16; dc_desc.element_type = static_cast<uint16_t>(acc_elem);
+      dc_desc.scope = SCOPE_SUBGROUP; dc_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+
+      nir_variable *acc[2][4];
+      for (int rm = 0; rm < 2; ++rm) {
+         for (int rn = 0; rn < 4; ++rn) {
+            acc[rm][rn] = nir_local_variable_create(b.impl, glsl_cmat_type(&dc_desc), "acc128");
+            nir_deref_instr *ad = nir_build_deref_var(&b, acc[rm][rn]);
+            nir_cmat_construct(&b, &ad->def, nir_imm_zero(&b, 1, 32));
+         }
+      }
+      nir_variable *a_frag[2] = {
+          nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "a128_0"),
+          nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "a128_1"),
+      };
+      nir_variable *b_frag[4] = {
+          nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "b128_0"),
+          nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "b128_1"),
+          nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "b128_2"),
+          nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "b128_3"),
+      };
+
+      const enum glsl_matrix_layout b_layout =
+          stage_b_lds ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR : GLSL_MATRIX_LAYOUT_ROW_MAJOR;
+
+      auto emit_compute_kblock = [&](nir_def *stage_off, nir_def *b_blk_off) {
+         for (uint32_t kk = 0; kk < kBkSteps; ++kk) {
+            for (uint32_t rm = 0; rm < 2u; ++rm) {
+               nir_def *off_a = nir_iadd_imm(&b, nir_iadd(&b, stage_off, a_lds_read_base[rm]),
+                                             static_cast<int>(kk * 16u * ab_eb));
+               nir_deref_instr *dst_a = nir_build_deref_var(&b, a_frag[rm]);
+               nir_deref_instr *src_a = nir_build_deref_cast(&b, off_a, nir_var_mem_shared,
+                                                             glsl_scalar_type(ab_elem), ab_eb);
+               nir_cmat_load(&b, &dst_a->def, &src_a->def,
+                             nir_imm_int(&b, static_cast<int>(kLdsAStrideElems)),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+            if (stage_b_lds) {
+               for (uint32_t rn = 0; rn < 4u; ++rn) {
+                  nir_def *off_b = nir_iadd_imm(&b, nir_iadd(&b, stage_off, b_lds_read_base[rn]),
+                                                static_cast<int>(kk * 16u * ab_eb));
+                  nir_deref_instr *dst_b = nir_build_deref_var(&b, b_frag[rn]);
+                  nir_deref_instr *src_b = nir_build_deref_cast(&b, off_b, nir_var_mem_shared,
+                                                                glsl_scalar_type(ab_elem), ab_eb);
+                  nir_cmat_load(&b, &dst_b->def, &src_b->def,
+                                nir_imm_int(&b, static_cast<int>(kLdsAStrideElems)),
+                                .matrix_layout = GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
+               }
+            } else {
+               nir_def *b_kk_off = (kk == 0u)
+                                       ? b_blk_off
+                                       : nir_iadd(&b, b_blk_off, nir_imul_imm(&b, b_kstep_bytes, static_cast<int>(kk)));
+               nir_def *b_kk_off64 = nir_u2u64(&b, b_kk_off);
+               for (uint32_t rn = 0; rn < 4u; ++rn) {
+                  nir_def *b_va = nir_iadd(&b, b_tile_va[rn], b_kk_off64);
+                  nir_deref_instr *dst_b = nir_build_deref_var(&b, b_frag[rn]);
+                  nir_deref_instr *src_b = nir_build_deref_cast(&b, b_va, nir_var_mem_global,
+                                                                glsl_scalar_type(ab_elem), ab_eb);
+                  nir_cmat_load(&b, &dst_b->def, &src_b->def, ldb_u,
+                                .matrix_layout = b_layout);
+               }
+            }
+            for (uint32_t rm = 0; rm < 2u; ++rm) {
+               for (uint32_t rn = 0; rn < 4u; ++rn) {
+                  nir_deref_instr *da = nir_build_deref_var(&b, a_frag[rm]);
+                  nir_deref_instr *db = nir_build_deref_var(&b, b_frag[rn]);
+                  nir_deref_instr *dc = nir_build_deref_var(&b, acc[rm][rn]);
+                  nir_cmat_muladd(&b, &dc->def, &da->def, &db->def, &dc->def,
+                                  .saturate = false,
+                                  .cmat_signed_mask = static_cast<nir_cmat_signed>(signed_mask));
+               }
+            }
+         }
+      };
+
+      /* Prologue: load K-block 0 of A (and NT B) into plane 0, single barrier. */
+      nir_def *pro0 = nir_load_global(&b, 4, 32, a_base_va[0], .access = ro_acc, .align_mul = 16);
+      nir_def *pro1 = nir_load_global(&b, 4, 32, a_base_va[1], .access = ro_acc, .align_mul = 16);
+      nir_def *proB0 = stage_b_lds ? nir_load_global(&b, 4, 32, b_stage_va[0], .access = ro_acc, .align_mul = 16) : nullptr;
+      nir_def *proB1 = stage_b_lds ? nir_load_global(&b, 4, 32, b_stage_va[1], .access = ro_acc, .align_mul = 16) : nullptr;
+      nir_store_shared(&b, pro0, a_lds_off[0], .write_mask = 0xF, .align_mul = 8);
+      nir_store_shared(&b, pro1, a_lds_off[1], .write_mask = 0xF, .align_mul = 8);
+      if (stage_b_lds) {
+         nir_store_shared(&b, proB0, b_lds_off[0], .write_mask = 0xF, .align_mul = 8);
+         nir_store_shared(&b, proB1, b_lds_off[1], .write_mask = 0xF, .align_mul = 8);
+      }
+      meta_emit_wg_shared_barrier(b);
+
+      nir_variable *k_bytes_var = nir_local_variable_create(b.impl, glsl_uint_type(), "k_bytes");
+      nir_variable *b_off_var = nir_local_variable_create(b.impl, glsl_uint_type(), "b_off");
+      nir_variable *stage_var = nir_local_variable_create(b.impl, glsl_uint_type(), "stage");
+      nir_store_var(&b, k_bytes_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, b_off_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, stage_var, nir_imm_int(&b, 0), 1);
+
+      /* Hot double-buffered software-pipelined loop (bottom-tested: zero header phi copies!). */
+      nir_if *has_multi = nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, static_cast<int>(kBkBytes)), K_bytes));
+      nir_loop *k_loop = nir_push_loop(&b);
+      {
+         nir_def *k_cur = nir_load_var(&b, k_bytes_var);
+         nir_def *b_cur = nir_load_var(&b, b_off_var);
+         nir_def *st_cur = nir_load_var(&b, stage_var);
+         nir_def *k_next = nir_iadd_imm(&b, k_cur, static_cast<int>(kBkBytes));
+         nir_def *k_next64 = nir_u2u64(&b, k_next);
+         nir_def *st_next = nir_ixor(&b, st_cur, nir_imm_int(&b, static_cast<int>(kLdsAPlaneBytes)));
+
+         /* 1. Prefetch next K-block of A (and NT B) into VGPRs before WMMA body (overlaps global latency!). */
+         nir_def *pref0 = nir_load_global(&b, 4, 32, nir_iadd(&b, a_base_va[0], k_next64),
+                                          .access = ro_acc, .align_mul = 16);
+         nir_def *pref1 = nir_load_global(&b, 4, 32, nir_iadd(&b, a_base_va[1], k_next64),
+                                          .access = ro_acc, .align_mul = 16);
+         nir_def *prefB0 = stage_b_lds
+                               ? nir_load_global(&b, 4, 32, nir_iadd(&b, b_stage_va[0], k_next64),
+                                                 .access = ro_acc, .align_mul = 16)
+                               : nullptr;
+         nir_def *prefB1 = stage_b_lds
+                               ? nir_load_global(&b, 4, 32, nir_iadd(&b, b_stage_va[1], k_next64),
+                                                 .access = ro_acc, .align_mul = 16)
+                               : nullptr;
+
+         /* 2. Compute current K-block (16 or 32 v_wmma ops hiding prefetch latency). */
+         emit_compute_kblock(st_cur, b_cur);
+
+         /* 3. Drain prefetched tiles into alternate LDS plane + single workgroup barrier. */
+         nir_store_shared(&b, pref0, nir_iadd(&b, st_next, a_lds_off[0]), .write_mask = 0xF, .align_mul = 8);
+         nir_store_shared(&b, pref1, nir_iadd(&b, st_next, a_lds_off[1]), .write_mask = 0xF, .align_mul = 8);
+         if (stage_b_lds) {
+            nir_store_shared(&b, prefB0, nir_iadd(&b, st_next, b_lds_off[0]), .write_mask = 0xF, .align_mul = 8);
+            nir_store_shared(&b, prefB1, nir_iadd(&b, st_next, b_lds_off[1]), .write_mask = 0xF, .align_mul = 8);
+         }
+         meta_emit_wg_shared_barrier(b);
+
+         nir_def *b_next = nir_iadd(&b, b_cur, b_kblk_bytes);
+         nir_store_var(&b, k_bytes_var, k_next, 1);
+         nir_store_var(&b, b_off_var, b_next, 1);
+         nir_store_var(&b, stage_var, st_next, 1);
+
+         nir_if *k_done = nir_push_if(&b, nir_uge(&b, nir_iadd_imm(&b, k_next, static_cast<int>(kBkBytes)), K_bytes));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, k_done);
+      }
+      nir_pop_loop(&b, k_loop);
+      nir_pop_if(&b, has_multi);
+
+      /* Final tail K-block (no extra global A load). */
+      emit_compute_kblock(nir_load_var(&b, stage_var), nir_load_var(&b, b_off_var));
+
+      /* Epilogue: barrier once to reuse shA (8 waves x 1024 B = 8 KiB <= 18 KiB) + vectorized stores! */
+      meta_emit_wg_shared_barrier(b);
+      nir_def *sg_out_byte = nir_ishl_imm(&b, sg, 10u); /* sg * 1024 */
+      nir_def *ep_row = nir_ushr_imm(&b, lane, 1u);     /* 0..15 */
+      nir_def *ep_col = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 1u), 3u); /* 0 or 8 */
+      nir_def *lds_row_byte = nir_iadd(&b, sg_out_byte,
+                                       nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, ep_row, 4u), ep_col), 2u));
+
+      for (uint32_t rm = 0; rm < 2u; ++rm) {
+         nir_def *gm = nir_iadd(&b, tile_m_base,
+                                nir_iadd(&b, nir_iadd_imm(&b, sg_m, static_cast<int>(rm * 16u)), ep_row));
+         nir_def *d_row_base = nir_iadd(&b, d_batch, nir_imul(&b, gm, ldd_u));
+         for (uint32_t rn = 0; rn < 4u; ++rn) {
+            nir_deref_instr *dc = nir_build_deref_var(&b, acc[rm][rn]);
+            nir_deref_instr *dst_lds = nir_build_deref_cast(&b, sg_out_byte, nir_var_mem_shared,
+                                                            glsl_scalar_type(acc_elem), 4u);
+            nir_cmat_store(&b, &dst_lds->def, &dc->def, nir_imm_int(&b, 16),
+                           .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            meta_emit_sg_shared_barrier(b);
+
+            nir_def *gn0 = nir_iadd(&b, tile_n_base,
+                                    nir_iadd(&b, nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u)), ep_col));
+            nir_def *v0 = nir_load_shared(&b, 4, 32, lds_row_byte, .align_mul = 16);
+            nir_def *v1 = nir_load_shared(&b, 4, 32, nir_iadd_imm(&b, lds_row_byte, 16), .align_mul = 16);
+
+            if (key.has_bias && bufBias && acc_elem == GLSL_TYPE_FLOAT) {
+               nir_def *b0 = nir_load_ssbo(&b, 4, 32, bufBias, nir_ishl_imm(&b, gn0, 2u),
+                                           .access = ro_acc, .align_mul = 16);
+               nir_def *b1 = nir_load_ssbo(&b, 4, 32, bufBias, nir_ishl_imm(&b, nir_iadd_imm(&b, gn0, 4), 2u),
+                                           .access = ro_acc, .align_mul = 16);
+               v0 = nir_fadd(&b, v0, b0);
+               v1 = nir_fadd(&b, v1, b1);
+            }
+            if (key.apply_relu && acc_elem == GLSL_TYPE_FLOAT) {
+               nir_def *z4 = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+               v0 = nir_fmax(&b, v0, z4);
+               v1 = nir_fmax(&b, v1, z4);
+            }
+
+            nir_def *d_el0 = nir_iadd(&b, d_row_base, gn0);
+            nir_def *d_va0 = nir_iadd(&b, bufD, nir_u2u64(&b, nir_imul_imm(&b, d_el0, static_cast<int>(out_eb))));
+            if (out_eb == 4u) {
+               nir_store_global(&b, v0, d_va0, .write_mask = 0xF, .align_mul = 16);
+               nir_store_global(&b, v1, nir_iadd_imm(&b, d_va0, 16), .write_mask = 0xF, .align_mul = 16);
+            } else {
+               nir_def *c0 = (key.dtype == GM_WMMA_DTYPE_BF16) ? nir_f2bf(&b, v0) : nir_f2f16(&b, v0);
+               nir_def *c1 = (key.dtype == GM_WMMA_DTYPE_BF16) ? nir_f2bf(&b, v1) : nir_f2f16(&b, v1);
+               nir_def *p0_32 = nir_pack_32_2x16_split(&b, nir_channel(&b, c0, 0), nir_channel(&b, c0, 1));
+               nir_def *p1_32 = nir_pack_32_2x16_split(&b, nir_channel(&b, c0, 2), nir_channel(&b, c0, 3));
+               nir_def *p2_32 = nir_pack_32_2x16_split(&b, nir_channel(&b, c1, 0), nir_channel(&b, c1, 1));
+               nir_def *p3_32 = nir_pack_32_2x16_split(&b, nir_channel(&b, c1, 2), nir_channel(&b, c1, 3));
+               nir_def *packed4 = nir_vec4(&b, p0_32, p1_32, p2_32, p3_32);
+               nir_store_global(&b, packed4, d_va0, .write_mask = 0xF, .align_mul = 16);
+            }
+            meta_emit_sg_shared_barrier(b);
+         }
+      }
+      return b.shader;
+   }
+
    /* Bank-conflict-free LDS layout:
     *   shA:   64 rows x lds_a_stride elems (stride 40 for 2B, 48 for 1B -> 16B aligned!)
     *   shB:   if trans_b && aligned: 64 N-rows x lds_bt_stride K-cols (col-major B)
