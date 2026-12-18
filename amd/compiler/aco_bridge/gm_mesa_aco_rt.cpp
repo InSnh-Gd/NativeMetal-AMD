@@ -1371,3 +1371,531 @@ gm_mesa_emit_rt_table_indirect_call(nir_builder *b,
    nir_pop_if(b, nullptr);
    return has_ret ? nir_bcsel(b, can_call, nir_if_phi(b, got, zero), zero) : nullptr;
 }
+
+namespace {
+
+uint32_t rt_callee_abi_to_nir(gm_gfx12_rt_callee_abi abi) {
+   switch (abi) {
+   case GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE:
+      return static_cast<uint32_t>(ACO_NIR_CALL_ABI_RT_RECURSIVE);
+   case GM_GFX12_RT_CALLEE_ABI_TRAVERSAL:
+      return static_cast<uint32_t>(ACO_NIR_CALL_ABI_TRAVERSAL);
+   case GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC:
+      return static_cast<uint32_t>(ACO_NIR_CALL_ABI_AHIT_ISEC);
+   }
+   return 0xFFu;
+}
+
+bool is_mesa_rt_stage(mesa_shader_stage stage) {
+   return stage == MESA_SHADER_RAYGEN || stage == MESA_SHADER_ANY_HIT ||
+          stage == MESA_SHADER_CLOSEST_HIT || stage == MESA_SHADER_MISS ||
+          stage == MESA_SHADER_INTERSECTION || stage == MESA_SHADER_CALLABLE;
+}
+
+nir_function_impl *find_rt_callee_impl(nir_shader *nir) {
+   if (!nir)
+      return nullptr;
+   nir_foreach_function_impl (impl, nir) {
+      return impl;
+   }
+   return nullptr;
+}
+
+void clone_traversal_decl_into(nir_shader *dst, const nir_function *src_decl) {
+   if (!dst || !src_decl)
+      return;
+   nir_function *decl = nir_function_create(dst, src_decl->name ? src_decl->name : "__gm_rt_traversal_decl");
+   decl->is_exported = true;
+   decl->is_entrypoint = false;
+   decl->driver_attributes = src_decl->driver_attributes;
+   decl->num_params = src_decl->num_params;
+   if (src_decl->num_params > 0 && src_decl->params) {
+      decl->params = static_cast<nir_parameter *>(
+          rzalloc_array_size(dst, src_decl->num_params, sizeof(nir_parameter)));
+      std::memcpy(decl->params, src_decl->params, src_decl->num_params * sizeof(nir_parameter));
+   }
+}
+
+void init_rt_table_params(nir_shader *mem_ctx,
+                          nir_function *fn,
+                          const std::vector<gm_rt_param_spec> &payload_specs,
+                          unsigned ret_components,
+                          unsigned ret_bit_size) {
+   const bool has_ret = (ret_components > 0u);
+   const unsigned base_args = ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u;
+   const unsigned nparams = base_args + static_cast<unsigned>(payload_specs.size()) + (has_ret ? 1u : 0u);
+   fn->num_params = nparams;
+   fn->params = static_cast<nir_parameter *>(
+       rzalloc_array_size(mem_ctx, nparams, sizeof(nir_parameter)));
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].num_components = 1;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].bit_size = 64;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].driver_attributes = ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].num_components = 1;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].bit_size = 64;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].is_uniform = true;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].driver_attributes = ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + 0u].num_components = 1;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + 0u].bit_size = 64;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + 1u].num_components = 1;
+   fn->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + 1u].bit_size = 32;
+   for (size_t i = 0; i < payload_specs.size(); ++i) {
+      fn->params[base_args + i].num_components = payload_specs[i].num_components;
+      fn->params[base_args + i].bit_size = payload_specs[i].bit_size;
+      fn->params[base_args + i].is_uniform = payload_specs[i].is_uniform;
+   }
+   if (has_ret) {
+      const unsigned ret_idx = base_args + static_cast<unsigned>(payload_specs.size());
+      fn->params[ret_idx].num_components = static_cast<uint8_t>(ret_components);
+      fn->params[ret_idx].bit_size = static_cast<uint8_t>(ret_bit_size);
+      fn->params[ret_idx].is_return = true;
+      fn->params[ret_idx].is_uniform = false;
+   }
+}
+
+void init_rt_ahit_isec_traversal_decl_params(nir_shader *mem_ctx, nir_function *fn) {
+   /* Minimum canonical Mesa 27 ACO traversal ABI required by get_ahit_isec_param_hints(). */
+   const unsigned nparams =
+       static_cast<unsigned>(ACO_NIR_CALL_SYSTEM_ARG_COUNT) +
+       static_cast<unsigned>(TRAVERSAL_ARG_PAYLOAD_BASE);
+   fn->num_params = nparams;
+   fn->params = static_cast<nir_parameter *>(
+       rzalloc_array_size(mem_ctx, nparams, sizeof(nir_parameter)));
+   auto set = [&](unsigned idx, uint8_t comps, uint8_t bits, bool unif, uint32_t attr = 0u) {
+      fn->params[idx].num_components = comps;
+      fn->params[idx].bit_size = bits;
+      fn->params[idx].is_uniform = unif;
+      fn->params[idx].driver_attributes = attr;
+   };
+   set(ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC, 1, 64, false, ACO_NIR_PARAM_ATTRIB_DISCARDABLE);
+   set(ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC, 1, 64, true, ACO_NIR_PARAM_ATTRIB_DISCARDABLE);
+   const unsigned b = ACO_NIR_CALL_SYSTEM_ARG_COUNT;
+   set(b + RT_ARG_LAUNCH_ID, 3, 32, false);
+   set(b + RT_ARG_LAUNCH_SIZE, 3, 32, true);
+   set(b + RT_ARG_DESCRIPTORS, 1, 32, true);
+   set(b + RT_ARG_DYNAMIC_DESCRIPTORS, 1, 32, true);
+   set(b + RT_ARG_PUSH_CONSTANTS, 1, 64, true);
+   set(b + RT_ARG_SBT_DESCRIPTORS, 1, 64, true);
+   set(b + RT_ARG_IS_COMPUTE_QUEUE, 1, 32, true);
+   set(b + TRAVERSAL_ARG_TRAVERSAL_ADDR, 1, 64, true);
+   set(b + TRAVERSAL_ARG_SHADER_RECORD_PTR, 1, 64, false);
+   set(b + TRAVERSAL_ARG_ACCEL_STRUCT, 1, 64, false);
+   set(b + TRAVERSAL_ARG_CULL_MASK_AND_FLAGS, 1, 32, false);
+   set(b + TRAVERSAL_ARG_SBT_OFFSET, 1, 32, false);
+   set(b + TRAVERSAL_ARG_SBT_STRIDE, 1, 32, false);
+   set(b + TRAVERSAL_ARG_MISS_INDEX, 1, 32, false);
+   set(b + TRAVERSAL_ARG_RAY_ORIGIN, 3, 32, false);
+   set(b + TRAVERSAL_ARG_RAY_TMIN, 1, 32, false);
+   set(b + TRAVERSAL_ARG_RAY_DIRECTION, 3, 32, false);
+   set(b + TRAVERSAL_ARG_RAY_TMAX, 1, 32, false);
+   set(b + TRAVERSAL_ARG_PRIMITIVE_ADDR, 1, 64, false);
+   set(b + TRAVERSAL_ARG_PRIMITIVE_ID, 1, 32, false);
+   set(b + TRAVERSAL_ARG_INSTANCE_ADDR, 1, 64, false);
+   set(b + TRAVERSAL_ARG_GEOMETRY_ID_AND_FLAGS, 1, 32, false);
+   set(b + TRAVERSAL_ARG_HIT_KIND, 1, 32, false);
+}
+
+void init_rt_ahit_isec_entry_params(nir_shader *mem_ctx,
+                                    nir_function *fn,
+                                    const std::vector<gm_rt_param_spec> &payload_specs,
+                                    unsigned ret_components,
+                                    unsigned ret_bit_size) {
+   /* Canonical Mesa 27 ACO ahit/isec ABI matching get_ahit_isec_param_hints() slot-for-slot. */
+   const bool has_ret = (ret_components > 0u);
+   const unsigned base =
+       static_cast<unsigned>(ACO_NIR_CALL_SYSTEM_ARG_COUNT) +
+       static_cast<unsigned>(AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE);
+   const unsigned nparams = base + static_cast<unsigned>(payload_specs.size()) + (has_ret ? 1u : 0u);
+   fn->num_params = nparams;
+   fn->params = static_cast<nir_parameter *>(
+       rzalloc_array_size(mem_ctx, nparams, sizeof(nir_parameter)));
+   auto set = [&](unsigned idx, uint8_t comps, uint8_t bits, bool unif, uint32_t attr = 0u) {
+      fn->params[idx].num_components = comps;
+      fn->params[idx].bit_size = bits;
+      fn->params[idx].is_uniform = unif;
+      fn->params[idx].driver_attributes = attr;
+   };
+   set(ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC, 1, 64, false, ACO_NIR_PARAM_ATTRIB_DISCARDABLE);
+   set(ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC, 1, 64, true, ACO_NIR_PARAM_ATTRIB_DISCARDABLE);
+   const unsigned b = ACO_NIR_CALL_SYSTEM_ARG_COUNT;
+   set(b + RT_ARG_LAUNCH_ID, 3, 32, false);
+   set(b + RT_ARG_LAUNCH_SIZE, 3, 32, true);
+   set(b + RT_ARG_DESCRIPTORS, 1, 32, true);
+   set(b + RT_ARG_DYNAMIC_DESCRIPTORS, 1, 32, true);
+   set(b + RT_ARG_PUSH_CONSTANTS, 1, 64, true);
+   set(b + RT_ARG_SBT_DESCRIPTORS, 1, 64, true);
+   set(b + RT_ARG_IS_COMPUTE_QUEUE, 1, 32, true);
+   set(b + AHIT_ISEC_ARG_SHADER_RECORD_PTR, 1, 64, false);
+   set(b + AHIT_ISEC_ARG_CULL_MASK_AND_FLAGS, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_SBT_INDEX, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_RAY_ORIGIN, 3, 32, false);
+   set(b + AHIT_ISEC_ARG_RAY_TMIN, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_RAY_DIRECTION, 3, 32, false);
+   set(b + AHIT_ISEC_ARG_CANDIDATE_RAY_TMAX, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_PRIMITIVE_ADDR, 1, 64, false);
+   set(b + AHIT_ISEC_ARG_PRIMITIVE_ID, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_INSTANCE_ADDR, 1, 64, false);
+   set(b + AHIT_ISEC_ARG_GEOMETRY_ID_AND_FLAGS, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_OPAQUE, 1, 1, false);
+   set(b + AHIT_ISEC_ARG_HIT_KIND, 1, 32, false);
+   set(b + AHIT_ISEC_ARG_ACCEPT, 1, 1, false);
+   set(b + AHIT_ISEC_ARG_TERMINATE, 1, 1, false);
+   set(b + AHIT_ISEC_ARG_COMMITTED_RAY_TMAX, 1, 32, false);
+   for (size_t i = 0; i < payload_specs.size(); ++i) {
+      set(base + static_cast<unsigned>(i), payload_specs[i].num_components,
+          payload_specs[i].bit_size, payload_specs[i].is_uniform);
+   }
+   if (has_ret) {
+      const unsigned ret_idx = base + static_cast<unsigned>(payload_specs.size());
+      set(ret_idx, static_cast<uint8_t>(ret_components), static_cast<uint8_t>(ret_bit_size), false);
+      fn->params[ret_idx].is_return = true;
+   }
+}
+
+} // namespace
+
+nir_shader *
+gm_mesa_create_rt_table_callee_nir(const nir_shader_compiler_options *nir_opts,
+                                   const char *name,
+                                   bool is_ift,
+                                   const std::vector<gm_rt_param_spec> &payload_specs,
+                                   unsigned ret_components,
+                                   unsigned ret_bit_size,
+                                   gm_gfx12_rt_callee_abi abi)
+{
+   if (!nir_opts)
+      return nullptr;
+   const uint32_t nir_abi = rt_callee_abi_to_nir(abi);
+   if (nir_abi == 0xFFu)
+      return nullptr;
+
+   mesa_shader_stage stage = MESA_SHADER_CALLABLE;
+   if (abi == GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC)
+      stage = MESA_SHADER_INTERSECTION;
+   else if (abi == GM_GFX12_RT_CALLEE_ABI_TRAVERSAL || is_ift)
+      stage = MESA_SHADER_CALLABLE;
+
+   nir_shader *nir = nir_shader_create(nullptr, stage, nir_opts);
+   if (!nir)
+      return nullptr;
+   nir->info.name = ralloc_strdup(nir, name ? name : "gm_rt_callee");
+   nir->info.internal = true;
+
+   nir_function *entry = nir_function_create(nir, "main");
+   /* Standalone RT callees have parameters (num_params > 0), so they must NOT set
+    * is_entrypoint=true (Mesa's nir_shader_get_entrypoint asserts num_params == 0). */
+   entry->is_entrypoint = false;
+   entry->is_exported = true;
+   entry->driver_attributes = nir_abi | ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+   if (abi == GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC)
+      init_rt_ahit_isec_entry_params(nir, entry, payload_specs, ret_components, ret_bit_size);
+   else
+      init_rt_table_params(nir, entry, payload_specs, ret_components, ret_bit_size);
+   nir_function_impl_create(entry);
+
+   if (abi == GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC) {
+      /* ACO select_program_rt asserts a full traversal function declaration exists in the
+       * nir_shader so get_ahit_isec_param_hints() matches the traversal caller ABI. */
+      nir_function *trav = nir_function_create(nir, "__gm_rt_traversal_decl");
+      trav->is_entrypoint = false;
+      trav->is_exported = true;
+      trav->driver_attributes =
+          static_cast<uint32_t>(ACO_NIR_CALL_ABI_TRAVERSAL) | ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+      init_rt_ahit_isec_traversal_decl_params(nir, trav);
+   }
+
+   return nir;
+}
+
+void
+gm_mesa_emit_rt_callee_return(nir_builder *b,
+                              nir_def *ret_val,
+                              unsigned ret_param_idx)
+{
+   if (!b)
+      return;
+   if (ret_val)
+      nir_store_param_amd(b, ret_val, .param_idx = ret_param_idx);
+   nir_def *ret_addr = nir_load_call_return_address_amd(b);
+   nir_set_next_call_pc_amd(b, ret_addr, ret_addr);
+}
+
+gm_aco_compiled_shader
+gm_mesa_compile_rt_callee_nir(nir_shader *nir,
+                              const struct radeon_info *rad_info,
+                              const gm_aco_rt_callee_compile_options &opts)
+{
+   gm_aco_compiled_shader result;
+   if (!nir || !rad_info) {
+      result.error = "gm_mesa_compile_rt_callee_nir: null nir or radeon_info";
+      return result;
+   }
+   if (rad_info->gfx_level < GFX12) {
+      result.error = "gm_mesa_compile_rt_callee_nir: requires GFX12+ target";
+      return result;
+   }
+   if (opts.wave_size != 32u && opts.wave_size != 64u) {
+      result.error = "gm_mesa_compile_rt_callee_nir: wave_size must be 32 or 64";
+      return result;
+   }
+   if (!is_mesa_rt_stage(nir->info.stage)) {
+      result.error = "gm_mesa_compile_rt_callee_nir: nir stage must be a ray tracing stage";
+      return result;
+   }
+
+   const uint32_t want_abi = rt_callee_abi_to_nir(opts.abi);
+   if (want_abi == 0xFFu) {
+      result.error = "gm_mesa_compile_rt_callee_nir: invalid callee ABI";
+      return result;
+   }
+
+   nir_function_impl *entry_impl = find_rt_callee_impl(nir);
+   if (!entry_impl || !entry_impl->function) {
+      result.error = "gm_mesa_compile_rt_callee_nir: missing entrypoint function_impl";
+      return result;
+   }
+   nir_function *entry_fn = entry_impl->function;
+   if (entry_fn->num_params < ACO_NIR_CALL_SYSTEM_ARG_COUNT || !entry_fn->params ||
+       entry_fn->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].bit_size != 64 ||
+       entry_fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].bit_size != 64 ||
+       !entry_fn->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].is_uniform) {
+      result.error = "gm_mesa_compile_rt_callee_nir: invalid ACO system PC parameters";
+      return result;
+   }
+   for (unsigned i = 0; i < entry_fn->num_params; ++i) {
+      if (entry_fn->params[i].is_return && entry_fn->params[i].is_uniform) {
+         result.error = "gm_mesa_compile_rt_callee_nir: return parameters must not be uniform";
+         return result;
+      }
+   }
+
+   /* Reject conflicting pre-set ABI attribute; otherwise keep/apply requested ABI. */
+   const uint32_t existing_abi = entry_fn->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_ABI_MASK;
+   if (entry_fn->driver_attributes != 0u && existing_abi != want_abi) {
+      result.error = "gm_mesa_compile_rt_callee_nir: callee driver_attributes ABI mismatch";
+      return result;
+   }
+   entry_fn->driver_attributes =
+       want_abi |
+       (opts.divergent_call ? static_cast<uint32_t>(ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL) : 0u) |
+       (entry_fn->driver_attributes & static_cast<uint32_t>(ACO_NIR_FUNCTION_ATTRIB_NORETURN));
+   const bool is_noreturn = (entry_fn->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_NORETURN) != 0u;
+
+   /* AHIT_ISEC requires a traversal declaration for ACO get_ahit_isec_param_hints(). */
+   if (want_abi == ACO_NIR_CALL_ABI_AHIT_ISEC) {
+      nir_function *trav_fn = nullptr;
+      nir_foreach_function (f, nir) {
+         if ((f->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_ABI_MASK) == ACO_NIR_CALL_ABI_TRAVERSAL) {
+            trav_fn = f;
+            break;
+         }
+      }
+      if (!trav_fn && opts.traversal_decl) {
+         clone_traversal_decl_into(nir, opts.traversal_decl);
+         nir_foreach_function (f, nir) {
+            if ((f->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_ABI_MASK) == ACO_NIR_CALL_ABI_TRAVERSAL) {
+               trav_fn = f;
+               break;
+            }
+         }
+      }
+      const unsigned min_trav_params =
+          static_cast<unsigned>(ACO_NIR_CALL_SYSTEM_ARG_COUNT) +
+          static_cast<unsigned>(TRAVERSAL_ARG_GEOMETRY_ID_AND_FLAGS) + 1u;
+      if (!trav_fn || trav_fn->num_params < min_trav_params) {
+         result.error =
+             "gm_mesa_compile_rt_callee_nir: ACO_NIR_CALL_ABI_AHIT_ISEC requires a full "
+             "traversal declaration (>= " + std::to_string(min_trav_params) + " params)";
+         return result;
+      }
+   }
+
+   nir_validate_shader(nir, "gm_mesa_compile_rt_callee_nir: entry");
+
+   /* Verify the callee explicitly sets a return PC unless NORETURN is declared, so we
+    * fail closed instead of emitting s_endpgm and terminating the caller wave. */
+   bool has_set_next_pc = false;
+   nir_foreach_block (block, entry_impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_set_next_call_pc_amd) {
+            has_set_next_pc = true;
+            break;
+         }
+      }
+      if (has_set_next_pc)
+         break;
+   }
+   if (!is_noreturn && !has_set_next_pc) {
+      result.error =
+          "gm_mesa_compile_rt_callee_nir: callee missing set_next_call_pc_amd return epilogue";
+      return result;
+   }
+
+   gm_gfx12_rt_lower_result rt_res;
+   if (opts.enable_rt_lowering) {
+      if (!gm_mesa_lower_ray_queries_gfx12(nir, rad_info, opts.rt_opts, &rt_res)) {
+         result.error = rt_res.error.empty() ? "gm_mesa_lower_ray_queries_gfx12 failed"
+                                             : rt_res.error;
+         result.rt = std::move(rt_res);
+         return result;
+      }
+   }
+
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
+   NIR_PASS(_, nir, nir_lower_continue_constructs);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
+            glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
+            UINT32_MAX);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
+            nullptr);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   NIR_PASS(_, nir, nir_lower_doubles, nullptr, nir->options->lower_doubles_options);
+   NIR_PASS(_, nir, nir_normalize_sin_cos);
+   NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
+   NIR_PASS(_, nir, nir_lower_pack);
+
+   nir_lower_subgroups_options subgroup_opts = {};
+   subgroup_opts.subgroup_size = opts.wave_size;
+   subgroup_opts.ballot_bit_size = opts.wave_size;
+   subgroup_opts.ballot_components = 1;
+   subgroup_opts.lower_to_scalar = true;
+   subgroup_opts.lower_subgroup_masks = true;
+   subgroup_opts.lower_relative_shuffle = true;
+   subgroup_opts.lower_rotate_to_shuffle = false;
+   subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
+   NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
+   NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+
+   NIR_PASS(_, nir, nir_opt_idiv_const, 8);
+   nir_lower_idiv_options idiv_opts = {};
+   idiv_opts.allow_fp16 = true;
+   NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+
+   NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+   NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
+
+   struct ac_nir_config ac_cfg = {rad_info->gfx_level, true};
+   nir_load_store_vectorize_options vec_opts = {};
+   vec_opts.modes = nir_var_mem_global | nir_var_mem_shared;
+   vec_opts.callback = ac_nir_mem_vectorize_callback;
+   vec_opts.cb_data = &ac_cfg;
+   vec_opts.bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared;
+   vec_opts.has_shared2_amd = true;
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
+
+   NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
+   ac_nir_lower_global_access(nir, rad_info->gfx_level);
+   NIR_PASS(_, nir, nir_lower_int64);
+
+   bool progress = true;
+   for (int iter = 0; progress && iter < 12; ++iter) {
+      progress = false;
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_lower_pack);
+   }
+
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_opt_cse);
+
+   nir_shader_gather_info(nir, entry_impl);
+   nir_divergence_analysis(nir);
+
+   {
+      uint32_t call_cnt = 0u;
+      std::string call_err;
+      if (!gm_mesa_validate_rt_indirect_calls_gfx12(nir, &call_cnt, &call_err)) {
+         result.error = call_err.empty() ? "gm_mesa_validate_rt_indirect_calls_gfx12 failed"
+                                         : call_err;
+         result.rt = std::move(rt_res);
+         return result;
+      }
+      rt_res.indirect_call_count = call_cnt;
+   }
+
+   nir_validate_shader(nir, "gm_mesa_compile_rt_callee_nir: pre-aco");
+
+   if (nir->info.shared_size > kGfx12MaxLdsBytes) {
+      result.error = "RT callee LDS size (" + std::to_string(nir->info.shared_size) +
+                     " B) exceeds GFX12 65536 B per-workgroup hardware limit";
+      return result;
+   }
+
+   struct aco_compiler_options aco_opts = {};
+   aco_opts.compiler_info = &rad_info->compiler_info;
+   aco_opts.record_asm = opts.record_asm;
+   aco_opts.record_ir = opts.record_ir;
+   aco_opts.wgp_mode = true;
+   aco_opts.family = rad_info->family;
+   aco_opts.gfx_level = rad_info->gfx_level;
+
+   struct aco_shader_info aco_info = {};
+   aco_info.hw_stage = AC_HW_COMPUTE_SHADER;
+   aco_info.wave_size = static_cast<uint8_t>(opts.wave_size);
+   aco_info.lds_size = nir->info.shared_size;
+   aco_info.workgroup_size = opts.wave_size;
+
+   /* Mesa 27 ACO add_startpgm(ctx, is_callee=true) asserts empty shader args (def_count == 0). */
+   struct ac_shader_args empty_args = {};
+   void *raw_out = nullptr;
+   nir_shader *shaders[1] = {nir};
+   aco_compile_shader(&aco_opts, &aco_info, 1, shaders, &empty_args,
+                      &gm_aco_build_binary_cb, &raw_out);
+   if (!raw_out) {
+      result.error = "gm_mesa_compile_rt_callee_nir: aco_compile_shader did not invoke callback";
+      return result;
+   }
+
+   auto *cb = static_cast<gm_aco_cb_result *>(raw_out);
+   result.config = cb->config;
+   result.wave_size = cb->wave_size;
+   result.exec_size = cb->exec_size;
+   result.code = std::move(cb->code);
+   result.disasm = std::move(cb->disasm);
+   result.ir = std::move(cb->ir);
+   delete cb;
+
+   if (result.code.empty() || result.exec_size == 0u) {
+      result.error = "gm_mesa_compile_rt_callee_nir: aco_compile_shader produced empty binary";
+      return result;
+   }
+   if (result.config.lds_size > kGfx12MaxLdsBytes) {
+      result.code.clear();
+      result.exec_size = 0u;
+      result.error = "RT callee final LDS size exceeds GFX12 65536 B limit";
+      return result;
+   }
+   if (!is_noreturn && opts.record_asm && result.disasm.find("s_setpc_b64") == std::string::npos) {
+      result.code.clear();
+      result.exec_size = 0u;
+      result.error = "RT callee binary missing s_setpc_b64 return epilogue";
+      return result;
+   }
+
+   result.rt = std::move(rt_res);
+   result.ok = true;
+   return result;
+}

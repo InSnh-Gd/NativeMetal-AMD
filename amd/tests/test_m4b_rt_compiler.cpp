@@ -445,6 +445,240 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 8. Standalone RT Callee Compiler (RT_RECURSIVE / TRAVERSAL / AHIT_ISEC + ABI Parity + Fail-Closed) */
+    {
+        for (enum radeon_family fam : families) {
+            const char *fam_tag = (fam == CHIP_GFX1200) ? "GFX1200" : "GFX1201";
+            struct radeon_info rad_info = {};
+            nir_shader_compiler_options nir_opts = {};
+            gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts);
+
+            const std::vector<gm_rt_param_spec> payload = {{1u, 32u, false}};
+            const unsigned ret_idx = ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u + 1u;
+
+            /* 8a. RT_RECURSIVE Wave64 & Wave32, TRAVERSAL Wave64, AHIT_ISEC Wave64 */
+            struct Case {
+                const char *label;
+                gm_gfx12_rt_callee_abi abi;
+                bool is_ift;
+                unsigned wave_size;
+            };
+            const Case cases[] = {
+                {"RT_RECURSIVE w64", GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE, false, 64u},
+                {"RT_RECURSIVE w32", GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE, false, 32u},
+                {"TRAVERSAL w64", GM_GFX12_RT_CALLEE_ABI_TRAVERSAL, true, 64u},
+                {"AHIT_ISEC w64", GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC, true, 64u},
+            };
+            for (const auto &c : cases) {
+                nir_shader *callee = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "rt_callee_test", c.is_ift, payload, 1u, 32u, c.abi);
+                check(callee != nullptr,
+                      (std::string(fam_tag) + ": create callee " + c.label).c_str());
+                if (!callee) continue;
+                nir_function_impl *cimpl = nullptr;
+                nir_foreach_function_impl (it, callee) { cimpl = it; break; }
+                nir_builder b = nir_builder_create(cimpl);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                if (c.abi == GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC) {
+                    const unsigned base =
+                        static_cast<unsigned>(ACO_NIR_CALL_SYSTEM_ARG_COUNT) +
+                        static_cast<unsigned>(AHIT_ISEC_ARG_HIT_ATTRIB_PAYLOAD_BASE);
+                    nir_def *prim_id = nir_load_param(
+                        &b, static_cast<unsigned>(ACO_NIR_CALL_SYSTEM_ARG_COUNT) +
+                                static_cast<unsigned>(AHIT_ISEC_ARG_PRIMITIVE_ID));
+                    nir_def *pay = nir_load_param(&b, base);
+                    gm_mesa_emit_rt_callee_return(&b, nir_iadd(&b, prim_id, pay), base + 1u);
+                } else {
+                    nir_def *arg_va = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 0u);
+                    nir_def *slot = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 1u);
+                    nir_def *gid = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u);
+                    nir_def *zero_k = nir_imm_int(&b, 0);
+                    nir_def *non_null = nir_ine_imm(&b, arg_va, 0);
+                    nir_push_if(&b, non_null);
+                    nir_def *k = nir_load_global(&b, 1, 32, arg_va, .access = ACCESS_NON_WRITEABLE, .align_mul = 4u);
+                    nir_pop_if(&b, nullptr);
+                    nir_def *k_safe = nir_if_phi(&b, k, zero_k);
+                    nir_def *ret = nir_iadd(&b, nir_iadd(&b, gid, nir_imul_imm(&b, slot, 1000)), k_safe);
+                    gm_mesa_emit_rt_callee_return(&b, ret, ret_idx);
+                }
+
+                gm_aco_rt_callee_compile_options copts;
+                copts.family = fam;
+                copts.abi = c.abi;
+                copts.wave_size = c.wave_size;
+                copts.record_asm = true;
+                gm_aco_compiled_shader res = gm_mesa_compile_rt_callee_nir(callee, &rad_info, copts);
+                check(res.ok && res.wave_size == c.wave_size && !res.code.empty() &&
+                          has_insn(res.disasm, "s_setpc_b64") &&
+                          !has_insn(res.disasm, "s_endpgm") &&
+                          !has_insn(res.disasm, "s_mov_b64 exec, -1"),
+                      (std::string(fam_tag) + ": standalone callee " + c.label +
+                       " emits s_setpc_b64 (no s_endpgm, preserves EXEC)").c_str(),
+                      res.error);
+                ralloc_free(callee);
+            }
+
+            /* 8b. Caller/Callee ABI pairing (s_swappc_b64 <-> s_setpc_b64) */
+            if (fam == CHIP_GFX1200) {
+                nir_builder cb = nir_builder_init_simple_shader(
+                    MESA_SHADER_COMPUTE, &nir_opts, "rt_pair_caller");
+                cb.shader->info.internal = true;
+                cb.shader->info.workgroup_size[0] = 64;
+                cb.shader->info.workgroup_size[1] = 1;
+                cb.shader->info.workgroup_size[2] = 1;
+                nir_def *gid = nir_channel(&cb, nir_load_global_invocation_id(&cb, 32), 0);
+                nir_def *tbl = nir_pack_64_2x32(&cb, nir_load_scalar_arg_amd(&cb, 2u, .base = 1u));
+                nir_def *rv = gm_mesa_emit_rt_table_indirect_call(
+                    &cb, tbl, gid, 16u, false, {gid}, 1u, 32u, 0u);
+                nir_store_global(&cb, rv, nir_iadd(&cb, tbl, nir_u2u64(&cb, nir_ishl_imm(&cb, gid, 2u))),
+                                 .write_mask = 1, .align_mul = 4);
+                gm_gfx12_compute_args gargs = {};
+                gm_mesa_build_gfx12_compute_args(cb.shader, &rad_info, false, &gargs);
+                gm_aco_compute_compile_options aopts;
+                aopts.family = fam;
+                aopts.record_asm = true;
+                gm_aco_compiled_shader cres =
+                    gm_mesa_compile_compute_nir(cb.shader, &rad_info, &gargs.ac, aopts);
+                check(cres.ok && cres.wave_size == 64u && has_insn(cres.disasm, "s_swappc_b64"),
+                      "GFX1200: paired caller emits Wave64 s_swappc_b64", cres.error);
+                ralloc_free(cb.shader);
+            }
+        }
+
+        /* 8c. Fail-closed negative matrix for standalone callee compiler */
+        {
+            struct radeon_info rad_info = {};
+            nir_shader_compiler_options nir_opts = {};
+            gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad_info, &nir_opts);
+            const std::vector<gm_rt_param_spec> payload = {{1u, 32u, false}};
+
+            /* Missing set_next_call_pc_amd */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "missing_ret", false, payload, 1u, 32u);
+                gm_aco_rt_callee_compile_options copts;
+                copts.family = CHIP_GFX1200;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: callee missing set_next_call_pc_amd rejected");
+                ralloc_free(s);
+            }
+            /* Wrong shader stage (COMPUTE) */
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "bad_stage");
+                gm_aco_rt_callee_compile_options copts;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(b.shader, &rad_info, copts);
+                check(!r.ok, "fail-closed: non-RT stage rejected by callee compiler");
+                ralloc_free(b.shader);
+            }
+            /* Invalid wave_size */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "bad_wave", false, payload, 1u, 32u);
+                nir_function_impl *simp = nullptr;
+                nir_foreach_function_impl (it, s) { simp = it; break; }
+                nir_builder b = nir_builder_create(simp);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                gm_mesa_emit_rt_callee_return(&b, nir_imm_int(&b, 1), ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u);
+                gm_aco_rt_callee_compile_options copts;
+                copts.wave_size = 16u;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: invalid wave_size=16 rejected");
+                ralloc_free(s);
+            }
+            /* Conflicting ABI attribute */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "bad_abi", false, payload, 1u, 32u, GM_GFX12_RT_CALLEE_ABI_TRAVERSAL);
+                nir_function_impl *simp = nullptr;
+                nir_foreach_function_impl (it, s) { simp = it; break; }
+                nir_builder b = nir_builder_create(simp);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                gm_mesa_emit_rt_callee_return(&b, nir_imm_int(&b, 1), ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u);
+                gm_aco_rt_callee_compile_options copts;
+                copts.abi = GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: conflicting ABI driver_attributes rejected");
+                ralloc_free(s);
+            }
+            /* Uniform return parameter */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "bad_ret_uniform", false, payload, 1u, 32u);
+                nir_function_impl *simp = nullptr;
+                nir_foreach_function_impl (it, s) { simp = it; break; }
+                simp->function->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u].is_uniform = true;
+                nir_builder b = nir_builder_create(simp);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                gm_mesa_emit_rt_callee_return(&b, nir_imm_int(&b, 1), ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u);
+                gm_aco_rt_callee_compile_options copts;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: uniform return param rejected");
+                ralloc_free(s);
+            }
+            /* AHIT_ISEC missing traversal declaration */
+            {
+                nir_shader *s = nir_shader_create(nullptr, MESA_SHADER_INTERSECTION, &nir_opts);
+                nir_function *entry = nir_function_create(s, "main");
+                entry->is_entrypoint = false;
+                entry->is_exported = true;
+                entry->driver_attributes =
+                    static_cast<uint32_t>(ACO_NIR_CALL_ABI_AHIT_ISEC) | ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+                entry->num_params = 2u;
+                entry->params = static_cast<nir_parameter *>(rzalloc_array_size(s, 2u, sizeof(nir_parameter)));
+                entry->params[0].num_components = 1;
+                entry->params[0].bit_size = 64;
+                entry->params[0].driver_attributes = ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+                entry->params[1].num_components = 1;
+                entry->params[1].bit_size = 64;
+                entry->params[1].is_uniform = true;
+                entry->params[1].driver_attributes = ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+                nir_function_impl *impl = nir_function_impl_create(entry);
+                nir_builder b = nir_builder_create(impl);
+                b.cursor = nir_after_block(nir_start_block(impl));
+                gm_mesa_emit_rt_callee_return(&b, nullptr, 0u);
+                gm_aco_rt_callee_compile_options copts;
+                copts.abi = GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: AHIT_ISEC without traversal declaration rejected");
+                ralloc_free(s);
+            }
+            /* AHIT_ISEC with undersized traversal declaration fails closed */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "short_trav", true, payload, 1u, 32u, GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC);
+                nir_foreach_function (f, s) {
+                    if ((f->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_ABI_MASK) == ACO_NIR_CALL_ABI_TRAVERSAL)
+                        f->num_params = 4u;
+                }
+                nir_function_impl *simp = nullptr;
+                nir_foreach_function_impl (it, s) { simp = it; break; }
+                nir_builder b = nir_builder_create(simp);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                gm_mesa_emit_rt_callee_return(&b, nir_imm_int(&b, 1), ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u);
+                gm_aco_rt_callee_compile_options copts;
+                copts.abi = GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: AHIT_ISEC with undersized traversal decl rejected");
+                ralloc_free(s);
+            }
+            /* LDS > 65536 B */
+            {
+                nir_shader *s = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "big_lds", false, payload, 1u, 32u);
+                s->info.shared_size = 65540u;
+                nir_function_impl *simp = nullptr;
+                nir_foreach_function_impl (it, s) { simp = it; break; }
+                nir_builder b = nir_builder_create(simp);
+                b.cursor = nir_after_block(nir_start_block(b.impl));
+                gm_mesa_emit_rt_callee_return(&b, nir_imm_int(&b, 1), ACO_NIR_CALL_SYSTEM_ARG_COUNT + 3u);
+                gm_aco_rt_callee_compile_options copts;
+                gm_aco_compiled_shader r = gm_mesa_compile_rt_callee_nir(s, &rad_info, copts);
+                check(!r.ok, "fail-closed: callee LDS > 65536 B rejected");
+                ralloc_free(s);
+            }
+        }
+    }
+
     std::printf("\n=== M4b RT Compiler Suite Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -379,4 +379,56 @@ nir_def *gm_mesa_emit_rt_table_indirect_call(nir_builder *b,
                                              unsigned ret_bit_size,
                                              uint32_t call_idx);
 
+/*
+ * Standalone GFX12 RT callee compilation (matching Mesa 27 ACO select_program_rt ABI):
+ *   - Supports ACO_NIR_CALL_ABI_RT_RECURSIVE, ACO_NIR_CALL_ABI_TRAVERSAL, and
+ *     ACO_NIR_CALL_ABI_AHIT_ISEC (with matching traversal declaration hints).
+ *   - Compiles into standalone GFX12 machine code ending in p_return + s_setpc_b64
+ *     (never s_endpgm unless NORETURN is explicitly set).
+ *   - Uses empty ac_shader_args (is_callee = true) so inputs/outputs match caller
+ *     s_swappc_b64 physical SGPR/VGPR/scratch assignments identically.
+ */
+enum gm_gfx12_rt_callee_abi : uint8_t {
+   GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE = 0u,
+   GM_GFX12_RT_CALLEE_ABI_TRAVERSAL = 1u,
+   GM_GFX12_RT_CALLEE_ABI_AHIT_ISEC = 2u,
+};
+
+struct gm_rt_param_spec {
+   uint8_t num_components = 1u;
+   uint8_t bit_size = 32u;
+   bool is_uniform = false;
+};
+
+struct gm_aco_rt_callee_compile_options {
+   enum radeon_family family = CHIP_GFX1200;
+   gm_gfx12_rt_callee_abi abi = GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE;
+   unsigned wave_size = 64u; /* Must match caller wave_size (32 or 64) */
+   bool divergent_call = true;
+   bool enable_rt_lowering = true;
+   gm_gfx12_rt_lower_options rt_opts = {};
+   bool record_asm = true;
+   bool record_ir = false;
+   /* Optional traversal caller declaration (cloned when abi == AHIT_ISEC). */
+   const nir_function *traversal_decl = nullptr;
+};
+
+nir_shader *gm_mesa_create_rt_table_callee_nir(
+    const nir_shader_compiler_options *nir_opts,
+    const char *name,
+    bool is_ift,
+    const std::vector<gm_rt_param_spec> &payload_specs,
+    unsigned ret_components,
+    unsigned ret_bit_size,
+    gm_gfx12_rt_callee_abi abi = GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE);
+
+void gm_mesa_emit_rt_callee_return(nir_builder *b,
+                                   nir_def *ret_val,
+                                   unsigned ret_param_idx);
+
+gm_aco_compiled_shader gm_mesa_compile_rt_callee_nir(
+    nir_shader *nir,
+    const struct radeon_info *rad_info,
+    const gm_aco_rt_callee_compile_options &opts);
+
 #endif /* GM_MESA_ACO_BRIDGE_H */
