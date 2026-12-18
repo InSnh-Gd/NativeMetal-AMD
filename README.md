@@ -1,8 +1,40 @@
-# NativeMetal
+# NativeMetal-AMD
 
-Mainline native **Metal -> Adreno 740/750** GPU driver for UniXNU on macOS 27 and iOS/iPadOS 27, with zero `metal2vulkan`, Vulkan/Turnip, or `libLLVM` dependency.
+Standalone AMD RDNA 4 (GFX1200 / GFX1201) fork of [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) providing a zero-`libLLVM`, zero-SPIR-V (`libvtn`) **C++20 `AIR -> NIR -> ACO -> GFX12 ISA`** compiler pipeline for [Garnet](https://github.com/InSnh-Gd/Garnet).
 
-- **Pipeline**: `objc/NativeAdrenoMetalV2` -> `cpp/air-to-nir` (direct AIR 2.9 -> NIR -> IR3 + atomic v3 disk cache) -> `rust/metal-plan` -> `cpp/pm4-a740` -> `rust/backend-xnu-adreno` -> `UniXNU/Adreno740`.
-- **Capabilities**: Hybrid 16 KiB/4 KiB CPU + 4 KiB GPU IOVA (2 MiB / 64 KiB aligned), Method 21 `SubmitManifestFlex`, UBWC 4.0 direct/companion DPU scanout, 120 Hz async WindowServer/backboardd pacing, and `tools/rust_arm64e_pac.cpp` for arm64e builds.
+## Provenance & Licensing
 
-Build and interface details: [documentation](https://unixnu.com/drivers/native-metal). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+- **Upstream provenance**: Forked from `UniXNU/NativeMetal` (`677cdbbbf86035ee912ffb716b95d8339c5664fe`). Upstream Adreno sources (`cpp/`, `objc/`, `rust/`, `schema/`, `tools/`) remain unmodified for clean upstream rebasing.
+- **License**: `BSD-2-Clause-Patent` (preserved intact in [`LICENSE`](LICENSE) and per-file SPDX headers across `amd/compiler/`). The standalone Mesa 27 NIR/ACO bridge (`amd/compiler/gm_mesa_aco_bridge.{h,cpp}`) is MIT-licensed.
+
+## AMD GFX12 Compiler Layout (`amd/`)
+
+- `amd/compiler/`:
+  - `gm_mtlb_parser.{h,cpp}` — hardened Apple `.metallib` (MTLB) & FAT32 universal container parser with SHA-256 verification.
+  - `gm_bitcode_reader.{h,cpp}` — zero-`libLLVM` LLVM bitstream reader (opaque + typed pointers, `STRTAB_BLOCK`, DoS ceilings).
+  - `gm_air_module.h`, `gm_air_metadata.{h,cpp}` — Apple AIR metadata extractor (`!air.kernel`, `!air.vertex`, `!air.fragment`, `!air.function_constants`, Metal `simdgroup=32` detection).
+  - `gm_air_to_nir.{h,cpp}` — de-IR3'd backend-neutral C++20 AIR-to-NIR frontend driven by Mesa `ac_nir_set_options()` (64 KiB GFX12 LDS, K$-coherent `device` vs `constant` access qualifiers, explicit fail-closed `UNSUPPORTED` diagnostics).
+  - `gm_mesa_aco_bridge.{h,cpp}` — C++20 <-> Mesa 27 ABI lock (`garnet_mesa_abi_flags.h`), post-AIR NIR cleanup (`nir_lower_continue_constructs` + `nir_lower_vars_to_ssa` + dead-CF/DCE), Stage Binding Table descriptor lowering, hoisted `ac_nir_choose_subgroup_size` / `ac_nir_lower_cooperative_matrix`, and direct `aco_compile_shader` invocation.
+- `amd/tests/`:
+  - `test_air_parser.cpp` — ASan+UBSan unit tests for MTLB, bitcode, metadata, and fail-closed diagnostics.
+  - `fuzz_bitcode_reader.cpp` — ASan+UBSan standalone & `libFuzzer` harness for untrusted `.metallib` / bitcode inputs.
+  - `test_mesa_nir_aco_abi.cpp` — C++20 <-> Mesa C struct ABI lock, Wave64/Wave32 policy, and GFX1200/GFX1201 codegen verification.
+  - `test_air_to_aco_e2e.cpp` + `fixtures/air_e2e_kernels.ll` — full end-to-end `.metallib` -> `AIR` -> Debug `nir_validate_shader` -> `ACO_DEBUG=validateir,validatera` GFX1200/GFX1201 ISA verification (vector add, reducible loop `nir_loop` S2 check, `air.simd_ballot` Wave32 lock) plus FP16/BF16 `16x16x16` cooperative matrix `v_wmma_f32_16x16x16_{f16,bf16}` offline codegen proof.
+- `amd/docs/ir3-to-gfx12-audit.md` — full IR3/Adreno implicit assumption audit & structurizer evaluation for GFX12.
+
+## Offline Build & Verification
+
+```bash
+cd amd/tests
+
+# 1. Standalone zero-Mesa parser & bitcode fuzzer tests (ASan + UBSan)
+make test fuzz
+make fuzz-libfuzzer
+
+# 2. Full E2E AIR -> NIR -> ACO GFX1200/GFX1201 + WMMA tests against zero-libvtn Mesa 27 builds
+make MESA_SRC=/path/to/mesa \
+     MESA_BUILD_DEBUG=/path/to/mesa-build/debug \
+     MESA_BUILD_RELEASE=/path/to/mesa-build/release \
+     E2E_SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+     abi-debug abi-release e2e-debug e2e-release
+```

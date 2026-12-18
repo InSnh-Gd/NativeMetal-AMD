@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors
+// Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
+#pragma once
+
+#include "gm_air_module.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef GM_AIR_HAS_MESA
+struct nir_shader;
+struct nir_shader_compiler_options;
+#else
+struct nir_shader;
+struct nir_shader_compiler_options;
+#endif
+
+namespace gm::air {
+
+enum GmAirStatus : int32_t {
+    GM_AIR_OK = 0,
+    GM_AIR_ERR_INVALID_ARGUMENT = -1,
+    GM_AIR_ERR_MTLB_PARSE = -2,
+    GM_AIR_ERR_BITCODE_PARSE = -3,
+    GM_AIR_ERR_METADATA_PARSE = -4,
+    GM_AIR_ERR_FUNCTION_NOT_FOUND = -5,
+    GM_AIR_ERR_UNSUPPORTED_STAGE = -6,
+    GM_AIR_ERR_UNSUPPORTED_OPCODE = -7,
+    GM_AIR_ERR_UNSUPPORTED_INTRINSIC = -8,
+    GM_AIR_ERR_MISSING_REQUIRED_FC = -9,
+    GM_AIR_ERR_MISSING_LINKED_FUNCTION = -10,
+    GM_AIR_ERR_BUDGET_EXCEEDED = -11,
+    GM_AIR_ERR_NIR_LOWERING_FAILED = -12,
+    GM_AIR_ERR_BACKEND_UNAVAILABLE = -13,
+};
+
+enum GmAirAccess : uint32_t {
+    GM_AIR_ACCESS_NONE = 0,
+    GM_AIR_ACCESS_READ = 1u << 0,
+    GM_AIR_ACCESS_WRITE = 1u << 1,
+    GM_AIR_ACCESS_READ_WRITE = GM_AIR_ACCESS_READ | GM_AIR_ACCESS_WRITE,
+};
+
+enum GmAirBindKind : uint32_t {
+    GM_AIR_BIND_BUFFER_DEVICE = 0,
+    GM_AIR_BIND_BUFFER_CONSTANT = 1,
+    GM_AIR_BIND_BUFFER_THREADGROUP = 2,
+    GM_AIR_BIND_TEXTURE = 3,
+    GM_AIR_BIND_SAMPLER = 4,
+    GM_AIR_BIND_INLINE_SAMPLER = 5,
+    GM_AIR_BIND_FRAMEBUFFER_FETCH = 6,
+    GM_AIR_BIND_ARGUMENT_BUFFER = 7,
+    GM_AIR_BIND_VISIBLE_FN_TABLE = 8,
+    GM_AIR_BIND_STAGE_TABLE = 9,
+    GM_AIR_BIND_TIER2_HEAP = 10,
+};
+
+enum GmAirFcBaseType : uint32_t {
+    GM_AIR_FC_BOOL = 1,
+    GM_AIR_FC_INT8 = 2,
+    GM_AIR_FC_UINT8 = 3,
+    GM_AIR_FC_INT16 = 4,
+    GM_AIR_FC_UINT16 = 5,
+    GM_AIR_FC_INT32 = 6,
+    GM_AIR_FC_UINT32 = 7,
+    GM_AIR_FC_INT64 = 8,
+    GM_AIR_FC_UINT64 = 9,
+    GM_AIR_FC_HALF = 10,
+    GM_AIR_FC_FLOAT = 11,
+    GM_AIR_FC_BFLOAT = 12,
+};
+
+inline constexpr uint32_t gm_air_fc_make_type(uint32_t base, uint32_t comps) noexcept {
+    return (base & 0xFFu) | ((comps & 0xFFu) << 8u);
+}
+
+// Logical descriptor set IDs for backend-neutral NIR resource handles:
+//   0: Primary Stage Binding Table (VS / CS / unified)
+//   1: Optional split FS Stage Binding Table (when fs_desc_set_1 = true)
+//   2: Global Tier-2 Bindless Texture Descriptor Heap
+//   3: Global Tier-2 Bindless Sampler Descriptor Heap
+inline constexpr uint32_t kGmDescSetStagePrimary = 0u;
+inline constexpr uint32_t kGmDescSetStageFragment = 1u;
+inline constexpr uint32_t kGmDescSetTier2Textures = 2u;
+inline constexpr uint32_t kGmDescSetTier2Samplers = 3u;
+
+// Logical Stage Binding Table slot layout (lowered to GFX12 User SGPRs + s[0:1] Stage Table):
+//   0..30   : direct [[buffer(0..30)]]
+//   31      : internal Stage Binding Table UBO (buffer VAs [0..247], dyn TG offsets [256..383],
+//             imageblock params [384..399], dispatchThreads grid_size [400..411])
+//   32..159 : direct [[texture(0..127)]]
+//   160..175: direct [[sampler(0..15)]]
+//   176..191: inline constexpr samplers
+//   192..199: framebuffer fetch [[color(0..7)]]
+//   256 + B*32 + F : Tier-1 argument buffer [[buffer(B)]] field [[id(F)]]
+inline constexpr uint32_t kGmStageTableSlot = 31u;
+inline constexpr uint32_t kGmStageTableBufVaBase = 0u;
+inline constexpr uint32_t kGmStageTableDynTgOffBase = 256u;
+inline constexpr uint32_t kGmStageTableImageblockBase = 384u;
+inline constexpr uint32_t kGmStageTableGridSizeBase = 400u;
+inline constexpr uint32_t kGmStageTableTotalBytes = 416u;
+inline constexpr uint32_t kGmTexSlotBase = 32u;
+inline constexpr uint32_t kGmSamplerSlotBase = 160u;
+inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;
+inline constexpr uint32_t kGmFbFetchSlotBase = 192u;
+inline constexpr uint32_t kGmTier1ArgbufSlotBase = 256u;
+
+struct GmAirBinding {
+    uint32_t kind = GM_AIR_BIND_BUFFER_DEVICE;
+    uint32_t metal_index = 0;
+    uint32_t desc_set = 0;
+    uint32_t desc_slot = 0;
+    uint32_t array_length = 1;
+    uint32_t address_space = 0;
+    uint32_t access = GM_AIR_ACCESS_READ;
+    uint32_t type_size = 0;
+    uint32_t buffer_size = 0;
+    uint32_t tex_dim = 0;
+    uint32_t tex_array = 0;
+    uint32_t tex_depth = 0;
+    char name[96] = {};
+};
+
+struct GmAirIoSlot {
+    uint32_t slot = 0;
+    uint32_t component_mask = 0;
+    uint32_t interp_mode = 0;
+    char name[96] = {};
+};
+
+struct GmAirFuncConstInfo {
+    uint32_t index = 0;
+    uint32_t type = 0;
+    uint32_t required = 0;
+    uint32_t specialized = 0;
+    char name[96] = {};
+};
+
+struct GmAirInlineSamplerInfo {
+    uint32_t desc_set = 0;
+    uint32_t desc_slot = 0;
+    uint32_t address_s = 0;
+    uint32_t address_t = 0;
+    uint32_t address_r = 0;
+    uint32_t mag_filter = 0;
+    uint32_t min_filter = 0;
+    uint32_t mip_filter = 0;
+    uint32_t unnormalized_coords = 0;
+    uint32_t compare_func = 0;
+    uint32_t max_anisotropy = 1;
+    uint32_t border_color = 0;
+    float lod_min = 0.0f;
+    float lod_max = 1000.0f;
+    uint64_t raw_state[2] = {0, 0};
+    char global_name[96] = {};
+};
+
+struct GmAirFuncConstBinding {
+    uint32_t index = 0;
+    uint32_t type = 0;
+    uint32_t size = 0;
+    uint8_t data[32] = {};
+};
+
+struct GmAirLinkedFunctionTarget {
+    std::shared_ptr<AirModule> module;
+    std::string entry_name;
+    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
+    std::string stitched_symbol;
+    bool is_empty_slot = false;
+};
+
+struct GmAirStitchArgDef {
+    bool is_input = false;
+    uint32_t index = 0;
+};
+
+struct GmAirStitchNodeDef {
+    std::string callee_name;
+    std::vector<GmAirStitchArgDef> args;
+};
+
+struct GmAirStitchGraphDef {
+    std::string symbol_name;
+    std::vector<GmAirStitchNodeDef> nodes;
+    uint32_t output_node_index = 0;
+    std::unordered_map<std::string, GmAirLinkedFunctionTarget> functions;
+};
+
+// Backend-neutral compiler options driven by Mesa's ac_nir_set_options() for GFX12.
+struct GmAirCompilerOptions {
+    const struct nir_shader_compiler_options *nir_options = nullptr;
+    uint32_t max_shared_memory_bytes = 65536u; // GFX12 64 KiB LDS per workgroup
+    uint32_t default_wave_size = 64u;          // GFX12 default compute wave size
+    uint32_t simdgroup_wave_size = 32u;        // Metal simdgroup contract (32 lanes)
+    uint32_t tier2_desc_heap_count = 0u;       // Non-zero clamps Tier-2 gpuResourceID
+    bool widen_io_to_32 = true;                // Safe 32-bit VS/FS I/O lowering
+    bool widen_f16_derivs = true;              // Safe FP32 derivative evaluation
+    uint64_t max_block_def_budget = 256000000ull;
+};
+
+struct GmAirLoweringOptions {
+    bool allow_fp16 = true;
+    bool bindless = true;
+    bool fs_desc_set_1 = false;
+    bool single_sample = false;
+    bool tier2_argbuf = false;
+    uint32_t raster_sample_count = 1u;
+    uint32_t local_size_override[3] = {0, 0, 0};
+    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
+    std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
+    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
+    std::unordered_map<std::string, GmAirStitchGraphDef> stitched_functions;
+    std::string standalone_stitch_symbol;
+    uint32_t mtlb_function_count = 0;
+};
+
+struct GmAirReflectionMeta {
+    std::vector<GmAirBinding> bindings;
+    std::vector<GmAirIoSlot> inputs;
+    std::vector<GmAirIoSlot> outputs;
+    std::vector<GmAirFuncConstInfo> func_constants;
+    std::vector<GmAirInlineSamplerInfo> inline_samplers;
+    std::unordered_map<uint32_t, uint32_t> output_compmask_by_slot;
+    std::unordered_map<uint32_t, std::string> input_name_by_slot;
+    std::unordered_map<uint32_t, std::string> output_name_by_slot;
+    std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;
+    uint32_t local_size[3] = {0, 0, 0};
+    uint32_t fb_fetch_mask = 0;
+    bool uses_bindless = false;
+    bool uses_discard = false;
+    bool uses_subgroups = false;
+    bool requires_simdgroup_32 = false; // Explicit Metal simdgroup=32 contract flag
+    bool uses_shared_mem = false;
+    bool uses_stage_table = false;
+    bool uses_grid_size = false;
+    bool uses_tier2_heap = false;
+};
+
+struct GmAirNirOutput {
+    GmAirStatus status = GM_AIR_OK;
+    std::string error_detail;
+    struct nir_shader *nir = nullptr;
+    GmAirReflectionMeta meta;
+};
+
+// Extracts the unmangled identifier from an Itanium C++ mangled symbol name.
+inline std::string extract_itanium_base_name(const std::string &sym) {
+    if (sym.size() < 4 || sym[0] != '_' || sym[1] != 'Z') return {};
+    size_t pos = 2;
+    auto read_len_ident = [&](std::string &out) -> bool {
+        if (pos >= sym.size() || sym[pos] < '1' || sym[pos] > '9') return false;
+        size_t len = 0;
+        while (pos < sym.size() && sym[pos] >= '0' && sym[pos] <= '9') {
+            len = len * 10u + static_cast<size_t>(sym[pos] - '0');
+            if (len > 4096u) return false;
+            ++pos;
+        }
+        if (len == 0 || pos + len > sym.size()) return false;
+        out.assign(sym, pos, len);
+        pos += len;
+        return true;
+    };
+    if (sym[pos] == 'N') {
+        ++pos;
+        while (pos < sym.size() && (sym[pos] == 'r' || sym[pos] == 'V' || sym[pos] == 'K' ||
+                                    sym[pos] == 'R' || sym[pos] == 'O')) {
+            ++pos;
+        }
+        std::string last;
+        for (int seg = 0; seg < 16 && pos < sym.size(); ++seg) {
+            if (sym[pos] == 'E') return last;
+            if (!read_len_ident(last)) return {};
+        }
+        return {};
+    }
+    std::string base;
+    return read_len_ident(base) ? base : std::string{};
+}
+
+// Encodes Apple AIR !air.function_constants type strings into gm_air_fc_make_type(base, comps).
+inline uint32_t encode_air_fc_type_str(const std::string &raw) {
+    std::string s = raw;
+    if (s.rfind("packed_", 0) == 0) s.erase(0, 7);
+    uint32_t comps = 1u;
+    if (!s.empty() && s.back() >= '2' && s.back() <= '4') {
+        comps = static_cast<uint32_t>(s.back() - '0');
+        s.pop_back();
+    }
+    uint32_t base = GM_AIR_FC_FLOAT;
+    if (s == "bool") base = GM_AIR_FC_BOOL;
+    else if (s == "char" || s == "int8_t") base = GM_AIR_FC_INT8;
+    else if (s == "uchar" || s == "uint8_t") base = GM_AIR_FC_UINT8;
+    else if (s == "short" || s == "int16_t") base = GM_AIR_FC_INT16;
+    else if (s == "ushort" || s == "uint16_t") base = GM_AIR_FC_UINT16;
+    else if (s == "int" || s == "int32_t") base = GM_AIR_FC_INT32;
+    else if (s == "uint" || s == "uint32_t") base = GM_AIR_FC_UINT32;
+    else if (s == "long" || s == "int64_t") base = GM_AIR_FC_INT64;
+    else if (s == "ulong" || s == "uint64_t") base = GM_AIR_FC_UINT64;
+    else if (s == "bfloat") base = GM_AIR_FC_BFLOAT;
+    else if (s == "half") base = GM_AIR_FC_HALF;
+    else if (s == "float") base = GM_AIR_FC_FLOAT;
+    return gm_air_fc_make_type(base, comps);
+}
+
+// Lowers a parsed AirModule entry function into a backend-neutral Mesa NIR shader
+// using `compiler_opts` (populated from Mesa `ac_nir_set_options()` for GFX12).
+// Returns GM_AIR_ERR_BACKEND_UNAVAILABLE if built without GM_AIR_HAS_MESA.
+GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &compiler_opts,
+                                const AirModule &mod,
+                                const AirEntryPointMeta &entry,
+                                const GmAirLoweringOptions &opts);
+
+} // namespace gm::air

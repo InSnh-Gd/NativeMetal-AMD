@@ -4,6 +4,15 @@
 /build/
 /cpp/build/
 /cpp/*/build/
+/amd/tests/test_air_parser
+/amd/tests/fuzz_bitcode_reader_standalone
+/amd/tests/fuzz_bitcode_reader_libfuzzer
+/amd/tests/test_mesa_nir_aco_abi_debug
+/amd/tests/test_mesa_nir_aco_abi_release
+/amd/tests/test_air_to_aco_e2e_debug
+/amd/tests/test_air_to_aco_e2e_release
+/amd/tests/*.map
+/amd/tests/fixtures/*.bc
 *.o
 *.a
 *.so

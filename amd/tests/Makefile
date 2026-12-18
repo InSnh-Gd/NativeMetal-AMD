@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build & test harness for NativeMetal-AMD (zero-libLLVM, zero-SPIR-V AIR -> NIR -> ACO GFX12).
+
+CXX ?= clang++
+LLVM_AS ?= llvm-as
+CXXFLAGS ?= -std=gnu++20 -O2 -g -Wall -Wextra -Werror
+SAN_FLAGS ?= -fsanitize=address,undefined -fno-omit-frame-pointer
+
+MESA_SRC ?=
+MESA_BUILD_DEBUG ?=
+MESA_BUILD_RELEASE ?=
+
+COMPILER_DIR := ../compiler
+
+AIR_FRONTEND_SRCS := \
+	$(COMPILER_DIR)/gm_mtlb_parser.cpp \
+	$(COMPILER_DIR)/gm_bitcode_reader.cpp \
+	$(COMPILER_DIR)/gm_air_metadata.cpp \
+	$(COMPILER_DIR)/gm_air_to_nir.cpp
+
+BRIDGE_SRC := $(COMPILER_DIR)/gm_mesa_aco_bridge.cpp
+
+MESA_INC_FLAGS = \
+	-isystem $(1) \
+	-isystem $(1)/src \
+	-isystem $(1)/src/compiler \
+	-isystem $(1)/src/compiler/nir \
+	-isystem $(1)/src/amd/common \
+	-isystem $(MESA_SRC)/include \
+	-isystem $(MESA_SRC)/src \
+	-isystem $(MESA_SRC)/src/compiler \
+	-isystem $(MESA_SRC)/src/compiler/nir \
+	-isystem $(MESA_SRC)/src/amd \
+	-isystem $(MESA_SRC)/src/amd/common \
+	-isystem $(MESA_SRC)/src/amd/common/nir \
+	-isystem $(MESA_SRC)/src/amd/compiler
+
+MESA_SYS_LIBS ?= -ldrm -ldrm_amdgpu -lz -lzstd -lelf -lpthread -ldl -lm
+
+.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release clean
+
+all: test
+
+fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
+	$(LLVM_AS) $< -o $@
+
+fixtures: fixtures/air_e2e_kernels.bc
+
+test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
+	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -I$(COMPILER_DIR) -o $@ test_air_parser.cpp $(AIR_FRONTEND_SRCS)
+
+test: test_air_parser
+	./test_air_parser
+
+fuzz_bitcode_reader_standalone: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -DGM_FUZZ_STANDALONE -I$(COMPILER_DIR) -o $@ \
+		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+
+fuzz: fuzz_bitcode_reader_standalone
+	./fuzz_bitcode_reader_standalone 25000
+
+fuzz_bitcode_reader_libfuzzer: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+	$(CXX) $(CXXFLAGS) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -I$(COMPILER_DIR) -o $@ \
+		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+
+fuzz-libfuzzer: fuzz_bitcode_reader_libfuzzer
+	./fuzz_bitcode_reader_libfuzzer -runs=25000 -max_len=1024
+
+MESA_WARN_FLAGS := -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-c99-designator -Wno-gnu-zero-variadic-macro-arguments
+
+test_mesa_nir_aco_abi_debug: test_mesa_nir_aco_abi.cpp $(BRIDGE_SRC)
+	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_mesa_nir_aco_abi.cpp $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+abi-debug: test_mesa_nir_aco_abi_debug
+	ACO_DEBUG=validateir,validatera ./test_mesa_nir_aco_abi_debug
+
+test_mesa_nir_aco_abi_release: test_mesa_nir_aco_abi.cpp $(BRIDGE_SRC)
+	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_mesa_nir_aco_abi.cpp $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+abi-release: test_mesa_nir_aco_abi_release
+	ACO_DEBUG=validateir,validatera ./test_mesa_nir_aco_abi_release
+
+test_air_to_aco_e2e_debug: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc
+	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+e2e-debug: test_air_to_aco_e2e_debug
+	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_debug --bc fixtures/air_e2e_kernels.bc
+
+test_air_to_aco_e2e_release: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc
+	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+e2e-release: test_air_to_aco_e2e_release
+	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_release --bc fixtures/air_e2e_kernels.bc
+
+clean:
+	rm -f test_air_parser fuzz_bitcode_reader_standalone fuzz_bitcode_reader_libfuzzer \
+		test_mesa_nir_aco_abi_debug test_mesa_nir_aco_abi_debug.map \
+		test_mesa_nir_aco_abi_release test_mesa_nir_aco_abi_release.map \
+		test_air_to_aco_e2e_debug test_air_to_aco_e2e_debug.map \
+		test_air_to_aco_e2e_release test_air_to_aco_e2e_release.map \
+		fixtures/air_e2e_kernels.bc
