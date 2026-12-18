@@ -39,7 +39,7 @@ scan_stage_resource_usage(const nir_shader *nir,
       nir_def *slot = nullptr;
       if (!decode_res_index(handle, ds, slot))
          return;
-      if (ds <= 1u && nir_src_is_const(nir_src_for_ssa(slot))) {
+      if (ds == 0u && nir_src_is_const(nir_src_for_ssa(slot))) {
          const uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
          if (s < max_inline_bufs && enable_inline_bufs) {
             out_hot_buf_mask |= (1u << s);

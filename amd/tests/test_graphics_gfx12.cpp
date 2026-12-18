@@ -535,6 +535,36 @@ test_color_formats_dual_src_a2c_kcache(const struct radeon_info &rad,
       GM_CHECK(!contains(pipe.fs.disasm, "s_load_b128"),
                "writable SSBO load must NEVER promote to K$ s_load");
    }
+
+   /* 5c. desc_set=1 FS buffer must NOT promote to inline SGPR while descriptor lowering checks desc_set==0 */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "ds1_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "ds1_fs");
+      nir_def *h = nir_vulkan_resource_index(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                             .desc_set = 1u, .binding = 0u);
+      nir_def *v = nir_load_ssbo(&fb, 4, 32, h, nir_imm_int(&fb, 0),
+                                 .access = static_cast<enum gl_access_qualifier>(0), .align_mul = 16);
+      emit_store_out(fb, v, 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.fs.num_inline_buffers == 0u,
+               "desc_set=1 buffer must not promote to inline SGPR without desc_set=1 lowering");
+      GM_CHECK(pipe.fs.uses_stage_table,
+               "desc_set=1 buffer must keep uses_stage_table=true");
+   }
    return true;
 }
 
