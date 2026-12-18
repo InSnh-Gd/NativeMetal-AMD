@@ -57,6 +57,8 @@ enum GmAirBindKind : uint32_t {
     GM_AIR_BIND_VISIBLE_FN_TABLE = 8,
     GM_AIR_BIND_STAGE_TABLE = 9,
     GM_AIR_BIND_TIER2_HEAP = 10,
+    GM_AIR_BIND_ACCEL_STRUCT = 11,
+    GM_AIR_BIND_INTERSECTION_FN_TABLE = 12,
 };
 
 enum GmAirFcBaseType : uint32_t {
@@ -120,6 +122,17 @@ inline constexpr uint32_t kGmGfx12MaxMeshVertices = 256u;
 inline constexpr uint32_t kGmGfx12MaxMeshPrimitives = 256u;
 inline constexpr uint32_t kGmMetalMaxMeshPrimitives = 512u;
 inline constexpr uint32_t kGmGfx12MaxObjectPayloadBytes = 16384u;
+
+// Hardware Ray Tracing (GFX12 BVH8 / MLAS / IFT / VFT) constants matching
+// Garnet's pure-native RT ABI (gm_native_rt_bvh8.h & gm_native_rt_ift.h).
+#ifndef GM_NATIVE_RT_IFT_INLINE_MAX
+#define GM_NATIVE_RT_IFT_INLINE_MAX 4u
+#endif
+inline constexpr uint32_t kGmNativeRtIftInlineMax = GM_NATIVE_RT_IFT_INLINE_MAX;
+inline constexpr uint32_t kGmNativeRtIftMaxInlineThreshold = 8u;
+inline constexpr uint32_t kGmNativeRtFnTableEntryBytes = 64u;
+inline constexpr uint32_t kGmNativeRtFnMaxTableSlots = 65536u;
+inline constexpr uint32_t kGmNativeRtMaxMlasDepth = 3u;
 
 struct GmAirBinding {
     uint32_t kind = GM_AIR_BIND_BUFFER_DEVICE;
@@ -233,6 +246,16 @@ struct GmAirLoweringOptions {
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
+    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
+    // Runtime IFT/VFT slot counts for large tables lowered via ACO native indirect call.
+    std::unordered_map<uint32_t, uint32_t> ift_slot_counts;
+    std::unordered_map<uint32_t, uint32_t> vft_slot_counts;
+    // Hardware Ray Tracing lowering configuration (single-level HW stack vs MLAS SW stack, dual IFT/VFT).
+    bool rt_allow_multi_level = false;
+    uint32_t rt_max_instancing_levels = 1u;
+    uint32_t rt_ift_inline_max = kGmNativeRtIftInlineMax;
+    bool rt_force_indirect_ift = false;
+    bool rt_force_indirect_vft = false;
     std::unordered_map<std::string, GmAirStitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0;
@@ -275,6 +298,19 @@ struct GmAirReflectionMeta {
     uint32_t patch_control_points = 0;
     bool is_tile_shader = false;
     uint32_t imageblock_stride = 0;
+    // Hardware Ray Tracing reflection metadata
+    bool uses_rt = false;
+    uint32_t ray_query_count = 0;
+    bool rt_uses_triangle = false;
+    bool rt_uses_bounding_box = false;
+    bool rt_uses_curve = false;
+    bool rt_uses_motion = false;
+    bool rt_uses_multi_level = false;
+    uint32_t rt_mlas_levels = 1;
+    bool rt_uses_ift = false;
+    bool rt_uses_vft = false;
+    bool rt_uses_indirect_ift = false;
+    bool rt_uses_indirect_vft = false;
 };
 
 struct GmAirNirOutput {

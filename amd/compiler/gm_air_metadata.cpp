@@ -112,6 +112,54 @@ bool function_uses_simdgroup_ops(const AirModule &mod,
     return false;
 }
 
+void function_scan_rt_ops(const AirModule &mod,
+                          const AirFunction *entry_fn,
+                          AirEntryPointMeta &ep) {
+    if (!entry_fn || entry_fn->is_declaration) return;
+    std::vector<const AirFunction *> worklist;
+    std::unordered_set<const AirFunction *> seen;
+    worklist.push_back(entry_fn);
+    seen.insert(entry_fn);
+    for (size_t wi = 0; wi < worklist.size(); ++wi) {
+        const AirFunction *fn = worklist[wi];
+        if (!fn) continue;
+        for (const auto &bb : fn->blocks) {
+            for (const auto &inst : bb.insts) {
+                if (inst.kind != InstKind::Call) continue;
+                const AirFunction *callee = mod.lookup_function(inst.callee_val_id);
+                if (!callee) continue;
+                const std::string &cn = callee->name;
+                if (is_rt_intrinsic_name(cn)) {
+                    ep.uses_rt = true;
+                    if (cn.find("triangle") != std::string::npos) ep.rt_uses_triangle = true;
+                    if (cn.find("bounding_box") != std::string::npos ||
+                        cn.find("aabb") != std::string::npos ||
+                        cn.find("generate_intersection") != std::string::npos) {
+                        ep.rt_uses_bounding_box = true;
+                    }
+                    if (cn.find("curve") != std::string::npos) ep.rt_uses_curve = true;
+                    if (cn.find("motion") != std::string::npos) ep.rt_uses_motion = true;
+                    if (cn.find("at_level") != std::string::npos ||
+                        cn.find("multi_level") != std::string::npos ||
+                        cn.find("mlas") != std::string::npos) {
+                        ep.rt_uses_multi_level = true;
+                        if (ep.rt_max_instancing_levels < 2u) ep.rt_max_instancing_levels = 2u;
+                    }
+                    if (cn.find("intersection_function_table") != std::string::npos) {
+                        ep.rt_uses_ift = true;
+                    }
+                    if (cn.find("visible_function_table") != std::string::npos) {
+                        ep.rt_uses_vft = true;
+                    }
+                }
+                if (!callee->is_declaration && seen.insert(callee).second) {
+                    worklist.push_back(callee);
+                }
+            }
+        }
+    }
+}
+
 AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
 
 void parse_struct_type_info(const AirModule &mod,
@@ -709,9 +757,47 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     uint64_t ps = 0;
                     if (md_is_uint(mod, extra->operands[1], ps))
                         ep.object_payload_size = static_cast<uint32_t>(ps);
+                } else if (tag == "air.multi_level_instancing") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_multi_level = true;
+                    uint64_t lv = 2;
+                    if (extra->operands.size() >= 2 && md_is_uint(mod, extra->operands[1], lv) && lv >= 1 && lv <= 3) {
+                        ep.rt_max_instancing_levels = static_cast<uint32_t>(lv);
+                    } else if (ep.rt_max_instancing_levels < 2u) {
+                        ep.rt_max_instancing_levels = 2u;
+                    }
+                } else if (tag == "air.intersection_tags") {
+                    ep.uses_rt = true;
+                    for (size_t ri = 1; ri < extra->operands.size(); ++ri) {
+                        std::string rs;
+                        if (!md_is_string(mod, extra->operands[ri], rs)) continue;
+                        if (rs == "triangle") ep.rt_uses_triangle = true;
+                        else if (rs == "bounding_box") ep.rt_uses_bounding_box = true;
+                        else if (rs == "curve") ep.rt_uses_curve = true;
+                        else if (rs == "motion") ep.rt_uses_motion = true;
+                        else if (rs == "multi_level_instancing") {
+                            ep.rt_uses_multi_level = true;
+                            if (ep.rt_max_instancing_levels < 2u) ep.rt_max_instancing_levels = 2u;
+                        }
+                    }
                 }
             }
         }
+        for (const auto &in_arg : ep.inputs) {
+            if (in_arg.kind == AirArgKind::AccelerationStructure) {
+                ep.uses_rt = true;
+            } else if (in_arg.kind == AirArgKind::IntersectionFunctionTable) {
+                ep.uses_rt = true;
+                ep.rt_uses_ift = true;
+            } else if (in_arg.kind == AirArgKind::VisibleFunctionTable) {
+                ep.rt_uses_vft = true;
+            }
+        }
+        if (ep.stage == AirStage::Intersection) {
+            ep.uses_rt = true;
+            ep.rt_uses_ift = true;
+        }
+        function_scan_rt_ops(mod, fn, ep);
         if (!ep.requires_simdgroup_32 && function_uses_simdgroup_ops(mod, fn)) {
             ep.uses_simdgroup = true;
             ep.requires_simdgroup_32 = true;
@@ -727,6 +813,17 @@ bool is_simdgroup_intrinsic_name(const std::string &name) {
            name.rfind("air.simd_", 0) == 0 ||
            name.rfind("air.simdgroup_", 0) == 0 ||
            name.rfind("air.quad_", 0) == 0;
+}
+
+bool is_rt_intrinsic_name(const std::string &name) {
+    return name.rfind("air.ray_", 0) == 0 ||
+           name.rfind("air.intersector_", 0) == 0 ||
+           name.rfind("air.intersect_", 0) == 0 ||
+           name.rfind("air.acceleration_structure_", 0) == 0 ||
+           name.rfind("air.intersection_function_table_", 0) == 0 ||
+           name.rfind("air.visible_function_table_", 0) == 0 ||
+           name == "air.get_function_pointer_visible_function_table" ||
+           name == "air.get_function_pointer_intersection_function_table";
 }
 
 bool parse_air_metadata(AirModule &mod, std::string &err) {

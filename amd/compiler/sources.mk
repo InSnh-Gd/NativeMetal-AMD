@@ -17,6 +17,7 @@ AIR_TO_NIR_SRCS := \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_intrinsics.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_wmma_tensor.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_insts.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_ptr_prepass.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_cfg.cpp
@@ -31,7 +32,8 @@ ACO_BRIDGE_SRCS := \
 	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_target_partial.cpp \
 	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_descriptors.cpp \
 	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_compile.cpp \
-	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_fsr3.cpp
+	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_fsr3.cpp \
+	$(COMPILER_DIR)/aco_bridge/gm_mesa_aco_rt.cpp
 
 GFX_BRIDGE_SRCS := \
 	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_abi_io.cpp \

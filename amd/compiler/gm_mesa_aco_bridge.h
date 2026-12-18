@@ -122,6 +122,47 @@ struct gm_gfx12_compute_args {
    bool uses_tier2_heap = false;
 };
 
+/*
+ * GFX12 Hardware Ray Tracing lowering configuration & reflection metadata:
+ *   - Single-level HW LDS stack: bvh8_intersect_ray_amd + bvh_stack_rtn_amd
+ *     (ds_bvh_stack_push8_pop1_rtn_b32, max 16384 dwords base, 32-thread stride).
+ *   - Multi-level / MLAS software stack: bvh8_intersect_ray_amd + explicit
+ *     software stack in scratch (256B odd-interleaved stride) or LDS, NEVER
+ *     mixing HW LDS bvh_stack_rtn_amd into multi-level MLAS.
+ */
+enum gm_gfx12_rt_stack_mode : uint8_t {
+   GM_GFX12_RT_STACK_AUTO = 0u,
+   GM_GFX12_RT_STACK_HW_LDS = 1u,
+   GM_GFX12_RT_STACK_SW_MLAS = 2u,
+};
+
+struct gm_gfx12_rt_lower_options {
+   gm_gfx12_rt_stack_mode stack_mode = GM_GFX12_RT_STACK_AUTO;
+   bool allow_multi_level = false;
+   uint32_t max_mlas_levels = 1u;
+   uint32_t hw_stack_entries = 0u;        /* 0 = auto (16 for 1 RQ, 8 for >1 RQs) */
+   uint32_t sw_scratch_stack_entries = 76u;
+   uint32_t ift_inline_max = 4u;
+   bool use_sw_lds_stack_when_fitting = true;
+   bool force_scratch_stack = false;
+};
+
+struct gm_gfx12_rt_lower_result {
+   bool ok = false;
+   std::string error;
+   bool lowered_ray_queries = false;
+   uint32_t ray_query_count = 0u;
+   bool used_hw_lds_stack = false;
+   bool used_sw_mlas_stack = false;
+   bool used_scratch_stack = false;
+   uint32_t stack_entries = 0u;
+   uint32_t stack_lds_bytes = 0u;
+   uint32_t scratch_stack_bytes_per_lane = 0u;
+   uint32_t scratch_odd_stride_bytes = 0u;
+   uint32_t mlas_levels = 1u;
+   uint32_t indirect_call_count = 0u;
+};
+
 struct gm_aco_compute_compile_options {
    enum radeon_family family = CHIP_GFX1200;
    bool requires_simdgroup_32 = false;
@@ -130,6 +171,8 @@ struct gm_aco_compute_compile_options {
    bool partial_threadgroups = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_wmma_coalesce = true; /* Kill-switch: GARNET_NO_SIMD_WMMA=1 sets false */
+   bool enable_rt_lowering = true;
+   gm_gfx12_rt_lower_options rt_opts = {};
    uint32_t tier2_desc_heap_count = 0;
    struct ac_arg stage_table_va_arg = {};
    bool record_asm = true;
@@ -153,6 +196,8 @@ struct gm_aco_compiled_shader {
    bool uses_grid_tiles = false;
    bool has_partial_tg_guard = false;
    uint32_t lowered_workgroup_size[3] = {0, 0, 0};
+   /* Hardware Ray Tracing lowering reflection metadata */
+   gm_gfx12_rt_lower_result rt = {};
    std::vector<uint32_t> code;
    std::string disasm;
    std::string ir;
@@ -298,5 +343,40 @@ struct gm_fsr3_stage_table_map {
 bool gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
                                       const gm_fsr3_stage_table_map &map = {},
                                       std::string *out_error = nullptr);
+
+/*
+ * Lower NIR ray query intrinsics (nir_intrinsic_rq_*) to GFX12 BVH8 hardware
+ * traversal (image_bvh8_intersect_ray) with strict dual-stack separation:
+ *   - Single-level HW LDS stack (ds_bvh_stack_push8_pop1_rtn_b32 via bvh_stack_rtn_amd)
+ *   - Multi-level MLAS software stack (scratch/LDS, zero bvh_stack_rtn_amd, up to 3 levels)
+ * Fails closed on invalid stack/MLAS combinations or LDS/base overflow.
+ */
+bool gm_mesa_lower_ray_queries_gfx12(nir_shader *nir,
+                                     const struct radeon_info *rad_info,
+                                     const gm_gfx12_rt_lower_options &opts,
+                                     gm_gfx12_rt_lower_result *out_result);
+
+/*
+ * Validate and normalize ACO native indirect-call instructions (IFT/VFT dispatch)
+ * before ACO instruction selection: checks ABI attributes, system PC parameters,
+ * and synchronizes nir_intrinsic_load_return_param_amd call_idx indices.
+ */
+bool gm_mesa_validate_rt_indirect_calls_gfx12(nir_shader *nir,
+                                              uint32_t *out_call_count,
+                                              std::string *out_error);
+
+/*
+ * Build a guarded ACO native indirect call against a 64B NativeRtFnTableGpuEntry
+ * descriptor table (strict bounds clamp + 256B aligned canonical VA check, zero SBT).
+ */
+nir_def *gm_mesa_emit_rt_table_indirect_call(nir_builder *b,
+                                             nir_def *table_base_va,
+                                             nir_def *slot_index,
+                                             uint32_t slot_count,
+                                             bool is_ift,
+                                             const std::vector<nir_def *> &payload_args,
+                                             unsigned ret_components,
+                                             unsigned ret_bit_size,
+                                             uint32_t call_idx);
 
 #endif /* GM_MESA_ACO_BRIDGE_H */

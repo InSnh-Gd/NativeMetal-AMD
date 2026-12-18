@@ -1050,14 +1050,45 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                                     std::to_string(cur_fn_total_bbs_) + ")");
                 }
 
-                // Indirect function pointer call (MTLVisibleFunctionTable dispatch!)
+                // Indirect function pointer call (MTLVisibleFunctionTable / MTLIntersectionFunctionTable dispatch)
                 AirVal fpv = get_val(fn, vals, inst.callee_val_id);
                 if (fpv.is_ptr && fpv.ptr.kind == PtrKind::PredicatedOff) {
                     if (inst.value_id != 0) vals[inst.value_id] = make_zero_val(inst.type_id);
                     return true;
                 }
+                if (fpv.is_ptr && fpv.ptr.kind == PtrKind::IntersectionFuncPtr) {
+                    AirVal ift_ret;
+                    if (!lower_rt_indirect_fn_call(fpv.ptr, inst, cargs, ift_ret)) {
+                        return false;
+                    }
+                    if (inst.value_id != 0) vals[inst.value_id] = std::move(ift_ret);
+                    return true;
+                }
                 if (!fpv.is_ptr || fpv.ptr.kind != PtrKind::VisibleFuncPtr) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
+                }
+                {
+                    auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
+                    auto sc_it = opts_.vft_slot_counts.find(fpv.ptr.vft_location);
+                    const uint32_t linked_count = (vit != opts_.visible_function_tables.end())
+                                                      ? static_cast<uint32_t>(vit->second.size())
+                                                      : 0u;
+                    const uint32_t runtime_count = (sc_it != opts_.vft_slot_counts.end()) ? sc_it->second : linked_count;
+                    const bool use_indirect_vft =
+                        opts_.rt_force_indirect_vft ||
+                        (runtime_count > opts_.rt_ift_inline_max) ||
+                        (linked_count == 0u && sc_it != opts_.vft_slot_counts.end() && sc_it->second > 0u);
+                    if (use_indirect_vft) {
+                        PointerRef vft_fp = fpv.ptr;
+                        vft_fp.rt_is_ift = false;
+                        vft_fp.rt_table_slot_count = runtime_count;
+                        AirVal vft_ret;
+                        if (!lower_rt_indirect_fn_call(vft_fp, inst, cargs, vft_ret)) {
+                            return false;
+                        }
+                        if (inst.value_id != 0) vals[inst.value_id] = std::move(vft_ret);
+                        return true;
+                    }
                 }
                 auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
                 if (vit == opts_.visible_function_tables.end() || vit->second.empty()) {

@@ -18,4 +18,10 @@ bool parse_air_metadata(AirModule &mod, std::string &err);
 // semantics (air.simd_*, air.quad_*, air.simdgroup.barrier, air.simdgroup_matrix_*).
 bool is_simdgroup_intrinsic_name(const std::string &name);
 
+// Returns true if an intrinsic or callee name belongs to Metal Ray Tracing or
+// IFT/VFT dispatch (air.ray_*, air.intersector_*, air.intersect_*,
+// air.acceleration_structure_*, air.intersection_function_table_*,
+// air.visible_function_table_*).
+bool is_rt_intrinsic_name(const std::string &name);
+
 } // namespace gm::air

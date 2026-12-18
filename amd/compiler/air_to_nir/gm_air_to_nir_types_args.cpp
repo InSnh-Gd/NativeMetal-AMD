@@ -1281,9 +1281,9 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 break;
             }
             case AirArgKind::AccelerationStructure:
-                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: acceleration_structure)");
             case AirArgKind::IntersectionFunctionTable:
-                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: intersection_function_table)");
+                if (!bind_rt_arg(arg, tid, av)) return false;
+                break;
             case AirArgKind::IndirectCommandBuffer:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: indirect_command_buffer)");
             case AirArgKind::Tensor: {

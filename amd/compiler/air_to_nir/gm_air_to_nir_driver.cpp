@@ -24,9 +24,9 @@ GmAirNirOutput AirToNirLowerer::run() {
             out.error_detail = "compiler_opts.nir_options must be populated via ac_nir_set_options()";
             return out;
         }
-        if (entry_.stage == AirStage::Intersection) {
-            out.status = GM_AIR_ERR_UNSUPPORTED_STAGE;
-            out.error_detail = "UNSUPPORTED(stage: intersection)";
+        if (!validate_rt_options()) {
+            out.status = (status_ != GM_AIR_OK) ? status_ : GM_AIR_ERR_INVALID_ARGUMENT;
+            out.error_detail = err_;
             return out;
         }
 
@@ -35,6 +35,18 @@ GmAirNirOutput AirToNirLowerer::run() {
             out.status = (status_ != GM_AIR_OK) ? status_ : GM_AIR_ERR_UNSUPPORTED_STAGE;
             out.error_detail = err_;
             return out;
+        }
+        if (entry_.uses_rt) {
+            meta_.uses_rt = true;
+            meta_.rt_uses_triangle |= entry_.rt_uses_triangle;
+            meta_.rt_uses_bounding_box |= entry_.rt_uses_bounding_box;
+            meta_.rt_uses_curve |= entry_.rt_uses_curve;
+            meta_.rt_uses_motion |= entry_.rt_uses_motion;
+            meta_.rt_uses_multi_level |= entry_.rt_uses_multi_level || opts_.rt_allow_multi_level ||
+                                         opts_.rt_max_instancing_levels > 1u;
+            meta_.rt_mlas_levels = std::max(entry_.rt_max_instancing_levels, opts_.rt_max_instancing_levels);
+            meta_.rt_uses_ift |= entry_.rt_uses_ift;
+            meta_.rt_uses_vft |= entry_.rt_uses_vft;
         }
 
         b_ = nir_builder_init_simple_shader(stage, compiler_opts_.nir_options,

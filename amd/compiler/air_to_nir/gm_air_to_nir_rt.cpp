@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+//
+// Modular AIR-to-NIR lowering for Metal Hardware Ray Tracing:
+//   - Acceleration structure & IFT/VFT entry arguments
+//   - Ray Query / Intersector lifecycle & payload queries (triangle, AABB, curve, motion, MLAS)
+//   - Dual-strategy IFT/VFT dispatch (small inline switch vs large ACO native indirect call)
+#include "gm_air_to_nir_internal.h"
+
+#ifdef GM_AIR_HAS_MESA
+#include "aco_nir_call_attribs.h"
+#endif
+
+namespace gm::air {
+#ifdef GM_AIR_HAS_MESA
+namespace detail {
+
+namespace {
+
+constexpr uint32_t kRtFnEntryOffsetCodeVa = 0u;
+constexpr uint32_t kRtFnEntryOffsetArgBufVa = 8u;
+constexpr uint32_t kRtFnEntryOffsetSlotFlags = 48u;
+constexpr uint32_t kRtFnSlotFlagValid = 1u << 0;
+
+bool ends_with(const std::string &s, const char *suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+} // namespace
+
+bool AirToNirLowerer::validate_rt_options() {
+    if (opts_.rt_max_instancing_levels == 0u ||
+        opts_.rt_max_instancing_levels > kGmNativeRtMaxMlasDepth) {
+        return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                    "rt_max_instancing_levels must be in [1, 3]");
+    }
+    if (opts_.rt_ift_inline_max == 0u ||
+        opts_.rt_ift_inline_max > kGmNativeRtIftMaxInlineThreshold) {
+        return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                    "rt_ift_inline_max must be in [1, 8]");
+    }
+    for (const auto &[loc, cnt] : opts_.ift_slot_counts) {
+        if (cnt > kGmNativeRtFnMaxTableSlots) {
+            return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                        "IFT slot count exceeds 65536 at location " + std::to_string(loc));
+        }
+    }
+    for (const auto &[loc, cnt] : opts_.vft_slot_counts) {
+        if (cnt > kGmNativeRtFnMaxTableSlots) {
+            return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                        "VFT slot count exceeds 65536 at location " + std::to_string(loc));
+        }
+    }
+    return true;
+}
+
+nir_def *AirToNirLowerer::load_stage_table_slot_va(uint32_t slot) {
+    uses_buffer_va_table_ = true;
+    meta_.uses_stage_table = true;
+    nir_def *tbl = make_bindless_handle(stage_desc_set(), kGmStageTableSlot);
+    struct _nir_load_ubo_indices idx{};
+    idx.align_mul = 8u;
+    idx.align_offset = 0u;
+    idx.range_base = 0u;
+    idx.range = kGmStageTableTotalBytes;
+    nir_def *va_pair = _nir_build_load_ubo(
+        &b_, 2, 32, tbl,
+        nir_imm_int(&b_, static_cast<int>(kGmStageTableBufVaBase + slot * 8u)), idx);
+    return nir_pack_64_2x32(&b_, va_pair);
+}
+
+bool AirToNirLowerer::bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
+    (void)tid;
+    if (arg.location_index >= kGmStageTableSlot) {
+        return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                    "RT resource binding index exceeds Stage Table direct buffer slots (0..30)");
+    }
+    if (arg.kind == AirArgKind::AccelerationStructure) {
+        av.is_ptr = true;
+        av.ptr.kind = PtrKind::AccelStruct;
+        av.ptr.metal_index = arg.location_index;
+        av.ptr.desc_slot = arg.location_index;
+        av.ptr.access = GM_AIR_ACCESS_READ;
+        av.ptr.address_space = 1u;
+        av.ptr.byte_offset = nir_imm_int(&b_, 0);
+        mark_compact_slot_used(arg.location_index);
+        record_binding(GM_AIR_BIND_ACCEL_STRUCT, arg, arg.location_index);
+        meta_.uses_rt = true;
+        return true;
+    }
+    if (arg.kind == AirArgKind::IntersectionFunctionTable) {
+        av.is_ptr = true;
+        av.ptr.kind = PtrKind::IntersectionFuncTable;
+        av.ptr.metal_index = arg.location_index;
+        av.ptr.vft_location = arg.location_index;
+        av.ptr.desc_slot = arg.location_index;
+        av.ptr.rt_is_ift = true;
+        av.ptr.byte_offset = nir_imm_int(&b_, 0);
+        auto sc_it = opts_.ift_slot_counts.find(arg.location_index);
+        if (sc_it != opts_.ift_slot_counts.end()) {
+            av.ptr.rt_table_slot_count = sc_it->second;
+        } else if (auto tb_it = opts_.intersection_function_tables.find(arg.location_index);
+                   tb_it != opts_.intersection_function_tables.end()) {
+            av.ptr.rt_table_slot_count = static_cast<uint32_t>(tb_it->second.size());
+        }
+        mark_compact_slot_used(arg.location_index);
+        record_binding(GM_AIR_BIND_INTERSECTION_FN_TABLE, arg, arg.location_index);
+        meta_.uses_rt = true;
+        meta_.rt_uses_ift = true;
+        return true;
+    }
+    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unexpected RT argument kind");
+}
+
+bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
+                                                const AirInst &inst,
+                                                const std::vector<AirVal> &cargs,
+                                                AirVal &out_ret) {
+    const bool is_ift = fp.rt_is_ift;
+    const uint32_t loc = fp.vft_location;
+    meta_.uses_rt |= is_ift;
+    if (is_ift) meta_.rt_uses_ift = true;
+    else meta_.rt_uses_vft = true;
+
+    const auto &linked_map = is_ift ? opts_.intersection_function_tables
+                                    : opts_.visible_function_tables;
+    const auto &slot_map = is_ift ? opts_.ift_slot_counts : opts_.vft_slot_counts;
+    const bool force_indirect = is_ift ? opts_.rt_force_indirect_ift : opts_.rt_force_indirect_vft;
+
+    auto linked_it = linked_map.find(loc);
+    const uint32_t linked_cnt =
+        (linked_it != linked_map.end()) ? static_cast<uint32_t>(linked_it->second.size()) : 0u;
+    uint32_t slot_count = fp.rt_table_slot_count;
+    if (auto sc_it = slot_map.find(loc); sc_it != slot_map.end()) {
+        slot_count = sc_it->second;
+    }
+    if (slot_count == 0u) {
+        slot_count = linked_cnt;
+    }
+
+    if (slot_count == 0u) {
+        return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                    std::string(is_ift ? "unbound intersection_function_table"
+                                       : "unbound visible_function_table") +
+                        " at location_index=" + std::to_string(loc));
+    }
+    if (slot_count > kGmNativeRtFnMaxTableSlots) {
+        return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                    "RT function table slot_count exceeds 65536");
+    }
+
+    nir_def *idx_def = fp.vft_index ? as_u32(fp.vft_index) : nir_imm_int(&b_, 0);
+
+    // Strategy A: Small table (<= rt_ift_inline_max) with linked AIR definitions -> inline switch
+    const bool can_inline =
+        !force_indirect && linked_cnt > 0u && slot_count <= opts_.rt_ift_inline_max &&
+        linked_cnt == slot_count;
+    if (can_inline) {
+        const auto &table = linked_it->second;
+        struct Target {
+            const AirModule *mod = nullptr;
+            const AirFunction *fn = nullptr;
+            const std::unordered_map<uint32_t, GmAirFuncConstBinding> *fcs = nullptr;
+            bool is_empty = false;
+        };
+        std::vector<Target> targets;
+        targets.reserve(table.size());
+        for (size_t ti = 0; ti < table.size(); ++ti) {
+            if (table[ti].is_empty_slot) {
+                targets.push_back(Target{nullptr, nullptr, nullptr, true});
+                continue;
+            }
+            const AirModule *tm = table[ti].module.get();
+            const AirFunction *tf = tm ? tm->find_function_by_name(table[ti].entry_name) : nullptr;
+            if (!tm || !tf || tf->is_declaration) {
+                return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                            "inline RT function table[" + std::to_string(loc) + "][" +
+                                std::to_string(ti) + "] missing definition: " + table[ti].entry_name);
+            }
+            targets.push_back(Target{tm, tf, &table[ti].func_constants, false});
+        }
+
+        uint64_t const_idx = 0;
+        if (targets.size() == 1u ||
+            (eval_const_u64(idx_def, const_idx) && const_idx < targets.size())) {
+            const size_t pick = (targets.size() == 1u) ? 0u : static_cast<size_t>(const_idx);
+            if (targets[pick].is_empty) {
+                out_ret = make_zero_val(inst.type_id);
+                return true;
+            }
+            return inline_call_target(*targets[pick].mod, *targets[pick].fn, cargs,
+                                      inst.type_id, out_ret, targets[pick].fcs);
+        }
+
+        SpillSlot ret_slot;
+        const bool has_ret = (inst.value_id != 0) &&
+                             create_spill_slot(inst.type_id, is_ift ? "ift_ret" : "vft_ret", ret_slot);
+        if (has_ret && ret_slot.var) {
+            AirVal z = make_zero_val(inst.type_id);
+            if (z.ssa) {
+                nir_store_var(&b_, ret_slot.var, z.ssa, (1u << z.ssa->num_components) - 1u);
+            }
+        }
+        std::vector<nir_if *> opened;
+        for (size_t ti = 0; ti < targets.size(); ++ti) {
+            nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, idx_def, static_cast<int>(ti)));
+            opened.push_back(nif);
+            AirVal sub_ret;
+            if (targets[ti].is_empty) {
+                sub_ret = make_zero_val(inst.type_id);
+            } else if (!inline_call_target(*targets[ti].mod, *targets[ti].fn, cargs,
+                                           inst.type_id, sub_ret, targets[ti].fcs)) {
+                return false;
+            }
+            if (has_ret && ret_slot.var && sub_ret.ssa) {
+                nir_store_var(&b_, ret_slot.var, sub_ret.ssa,
+                              (1u << sub_ret.ssa->num_components) - 1u);
+            }
+            nir_push_else(&b_, nif);
+        }
+        for (auto it = opened.rbegin(); it != opened.rend(); ++it) {
+            nir_pop_if(&b_, *it);
+        }
+        if (has_ret && ret_slot.var) {
+            out_ret = AirVal{};
+            out_ret.type_id = inst.type_id;
+            out_ret.ssa = nir_load_var(&b_, ret_slot.var);
+        } else {
+            out_ret = make_zero_val(inst.type_id);
+        }
+        return true;
+    }
+
+    // Strategy B: Large/dynamic table (> threshold or forced) -> ACO native indirect call
+    // Reads 64B NativeRtFnTableGpuEntry from Stage Table slot with strict bounds clamp
+    // and 256B aligned canonical VA guard; zero Vulkan SBT.
+    if (is_ift) meta_.rt_uses_indirect_ift = true;
+    else meta_.rt_uses_indirect_vft = true;
+
+    nir_def *table_va = load_stage_table_slot_va(loc);
+    nir_def *in_bounds = nir_ult_imm(&b_, idx_def, slot_count);
+    nir_def *clamped_idx = nir_umin(&b_, idx_def, nir_imm_int(&b_, static_cast<int>(slot_count - 1u)));
+    nir_def *entry_off = nir_u2u64(&b_, nir_imul_imm(&b_, clamped_idx, kGmNativeRtFnTableEntryBytes));
+    nir_def *entry_va = nir_iadd(&b_, table_va, entry_off);
+
+    const auto tbl_access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+    nir_def *code_va_pair = nir_load_global(
+        &b_, 2, 32, nir_iadd_imm(&b_, entry_va, kRtFnEntryOffsetCodeVa),
+        .access = tbl_access, .align_mul = 8u);
+    nir_def *code_va = nir_pack_64_2x32(&b_, code_va_pair);
+    nir_def *arg_buf_pair = nir_load_global(
+        &b_, 2, 32, nir_iadd_imm(&b_, entry_va, kRtFnEntryOffsetArgBufVa),
+        .access = tbl_access, .align_mul = 8u);
+    nir_def *arg_buf_va = nir_pack_64_2x32(&b_, arg_buf_pair);
+    nir_def *slot_flags = nir_load_global(
+        &b_, 1, 32, nir_iadd_imm(&b_, entry_va, kRtFnEntryOffsetSlotFlags),
+        .access = tbl_access, .align_mul = 4u);
+
+    // Fail-closed GPU guard: in-bounds, valid slot flag, non-null, 256B aligned, canonical 48-bit VA
+    nir_def *code_lo = nir_channel(&b_, code_va_pair, 0);
+    nir_def *code_hi = nir_channel(&b_, code_va_pair, 1);
+    nir_def *non_null = nir_ine_imm(&b_, nir_ior(&b_, code_lo, code_hi), 0);
+    nir_def *aligned_256 = nir_ieq_imm(&b_, nir_iand_imm(&b_, code_lo, 0xFFu), 0);
+    nir_def *canonical_48 = nir_ieq_imm(&b_, nir_ushr_imm(&b_, code_hi, 16), 0);
+    nir_def *slot_valid = nir_ine_imm(&b_, nir_iand_imm(&b_, slot_flags, kRtFnSlotFlagValid), 0);
+    nir_def *can_call = nir_iand(&b_, in_bounds,
+                                 nir_iand(&b_, nir_iand(&b_, non_null, aligned_256),
+                                          nir_iand(&b_, canonical_48, slot_valid)));
+
+    // Collect scalar/vector SSA payload arguments
+    std::vector<nir_def *> call_args;
+    call_args.push_back(arg_buf_va);
+    call_args.push_back(clamped_idx);
+    for (const auto &ca : cargs) {
+        if (ca.ssa) {
+            nir_def *v = ca.ssa;
+            if (v->bit_size == 1u) v = nir_b2i32(&b_, v);
+            call_args.push_back(v);
+        }
+    }
+
+    // Determine return shape
+    uint32_t ret_nc = 0u, ret_bs = 32u;
+    bool ret_fp = false;
+    const bool has_ret = (inst.value_id != 0 && inst.type_id < cur_mod_->types.size() &&
+                          cur_mod_->types[inst.type_id].kind != TypeKind::Void);
+    if (has_ret) {
+        get_vec_info(inst.type_id, ret_nc, ret_bs, ret_fp);
+        if (ret_nc == 0u || ret_nc > 4u) ret_nc = 1u;
+        if (ret_bs == 1u) ret_bs = 32u;
+    }
+
+    const uint32_t call_idx = rt_indirect_call_counter_++;
+    const std::string callee_name =
+        std::string(is_ift ? "__gm_aco_ift_callee_" : "__gm_aco_vft_callee_") +
+        std::to_string(loc) + "_" + std::to_string(call_idx);
+    nir_function *callee = nir_function_create(b_.shader, callee_name.c_str());
+    callee->is_exported = true;
+    callee->is_entrypoint = false;
+    callee->driver_attributes =
+        static_cast<uint32_t>(is_ift ? ACO_NIR_CALL_ABI_TRAVERSAL : ACO_NIR_CALL_ABI_RT_RECURSIVE) |
+        ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+
+    const unsigned num_params =
+        ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(call_args.size()) + (has_ret ? 1u : 0u);
+    callee->num_params = num_params;
+    callee->params = static_cast<nir_parameter *>(
+        rzalloc_array_size(b_.shader, num_params, sizeof(nir_parameter)));
+
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].num_components = 1;
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].bit_size = 64;
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].driver_attributes =
+        ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].num_components = 1;
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].bit_size = 64;
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].is_uniform = true;
+    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].driver_attributes =
+        ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+
+    for (size_t i = 0; i < call_args.size(); ++i) {
+        const unsigned pi = ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(i);
+        callee->params[pi].num_components = call_args[i]->num_components;
+        callee->params[pi].bit_size = call_args[i]->bit_size;
+    }
+    const unsigned ret_param_idx =
+        ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(call_args.size());
+    if (has_ret) {
+        callee->params[ret_param_idx].num_components = static_cast<uint8_t>(ret_nc);
+        callee->params[ret_param_idx].bit_size = static_cast<uint8_t>(ret_bs);
+        callee->params[ret_param_idx].is_return = true;
+    }
+
+    nir_def *zero_ret = has_ret ? nir_imm_zero(&b_, ret_nc, ret_bs) : nullptr;
+    nir_def *called_ret = zero_ret;
+    nir_def *masked_pc = nir_bcsel(&b_, can_call, code_va, nir_imm_int64(&b_, 0));
+    nir_def *any_valid = nir_vote_any(&b_, 1, can_call);
+
+    nir_if *call_if = nir_push_if(&b_, any_valid);
+    {
+        nir_def *lane = nir_load_subgroup_invocation(&b_);
+        nir_def *cand_lane = nir_bcsel(&b_, can_call, lane, nir_imm_int(&b_, 0x7FFFFFFF));
+        nir_def *first_valid = nir_reduce(&b_, cand_lane, .reduction_op = nir_op_umin);
+        nir_def *uniform_pc = nir_read_invocation(&b_, masked_pc, first_valid);
+        nir_call_instr *call = nir_call_instr_create(b_.shader, callee);
+        call->indirect_callee = nir_src_for_ssa(masked_pc);
+        call->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC] = nir_src_for_ssa(masked_pc);
+        call->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC] = nir_src_for_ssa(uniform_pc);
+        for (size_t i = 0; i < call_args.size(); ++i) {
+            call->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + i] = nir_src_for_ssa(call_args[i]);
+        }
+        if (has_ret) {
+            call->params[ret_param_idx] = nir_src_for_ssa(zero_ret);
+        }
+        nir_builder_instr_insert(&b_, &call->instr);
+        if (has_ret) {
+            called_ret = nir_load_return_param_amd(&b_, ret_nc, ret_bs,
+                                                   .call_idx = call_idx,
+                                                   .param_idx = ret_param_idx);
+        }
+    }
+    nir_pop_if(&b_, call_if);
+
+    if (has_ret) {
+        nir_def *phi_ret = nir_if_phi(&b_, called_ret, zero_ret);
+        nir_def *final_ret = nir_bcsel(&b_, can_call, phi_ret, zero_ret);
+        if (cur_mod_->types[inst.type_id].kind == TypeKind::Integer &&
+            cur_mod_->types[inst.type_id].bit_width == 1u) {
+            final_ret = nir_ine_imm(&b_, final_ret, 0);
+        }
+        out_ret = AirVal{};
+        out_ret.type_id = inst.type_id;
+        out_ret.ssa = final_ret;
+    } else {
+        out_ret = make_zero_val(inst.type_id);
+    }
+    return true;
+}
+
+bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
+                                         const std::string &op,
+                                         const AirInst &inst,
+                                         const std::vector<AirVal> &args,
+                                         AirVal &out,
+                                         bool &handled) {
+    handled = false;
+    const bool is_rt_op =
+        starts_with(op, "air.ray_") || starts_with(op, "air.intersector_") ||
+        starts_with(op, "air.intersect_") || starts_with(op, "air.acceleration_structure_") ||
+        starts_with(op, "air.intersection_function_table_") ||
+        starts_with(op, "air.visible_function_table_") ||
+        op == "air.get_function_pointer_intersection_function_table";
+    if (!is_rt_op) return true;
+
+    handled = true;
+    meta_.uses_rt = true;
+
+    auto resolve_accel_va = [&](const AirVal &av) -> nir_def * {
+        if (av.is_ptr && av.ptr.kind == PtrKind::AccelStruct) {
+            if (av.ptr.global_va) return av.ptr.global_va;
+            return load_stage_table_slot_va(av.ptr.metal_index);
+        }
+        if (av.is_ptr && av.ptr.kind == PtrKind::GlobalAddr && av.ptr.global_va) {
+            return av.ptr.global_va;
+        }
+        if (av.ssa && av.ssa->bit_size == 64u && av.ssa->num_components == 1u) {
+            return av.ssa;
+        }
+        return nullptr;
+    };
+
+    auto resolve_rq_deref = [&](const AirVal &av) -> nir_deref_instr * {
+        if (!av.is_ptr || av.ptr.kind != PtrKind::RayQuery || !av.ptr.rq_var) return nullptr;
+        return nir_build_deref_var(&b_, av.ptr.rq_var);
+    };
+
+    auto make_new_rq = [&](const char *tag) -> PointerRef {
+        const uint32_t qid = meta_.ray_query_count++;
+        b_.shader->info.ray_queries = static_cast<uint8_t>(
+            std::min<uint32_t>(255u, static_cast<uint32_t>(b_.shader->info.ray_queries) + 1u));
+        std::string vname = std::string("gm_rq_") + tag + "_" + std::to_string(qid);
+        nir_variable *rq_var =
+            nir_variable_create(b_.shader, nir_var_shader_temp, glsl_uint_type(), vname.c_str());
+        rq_var->data.ray_query = true;
+
+        std::string mt_name = vname + "_motion_time";
+        nir_variable *mt_var =
+            nir_variable_create(b_.shader, nir_var_shader_temp, glsl_float_type(), mt_name.c_str());
+        nir_store_var(&b_, mt_var, nir_imm_float(&b_, 0.0f), 1);
+
+        PointerRef ref;
+        ref.kind = PtrKind::RayQuery;
+        ref.rq_var = rq_var;
+        ref.rq_motion_time_var = mt_var;
+        ref.byte_offset = nir_imm_int(&b_, 0);
+        return ref;
+    };
+
+    // 1. Acceleration structure metadata/address queries
+    if (starts_with(op, "air.acceleration_structure_")) {
+        if (args.empty()) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing AS argument");
+        nir_def *as_va = resolve_accel_va(args[0]);
+        if (!as_va) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid AS handle");
+        if (op == "air.acceleration_structure_is_null") {
+            out.ssa = cast_sysval_to_type(nir_ieq_imm(&b_, as_va, 0), inst.type_id);
+            return true;
+        }
+        if (op == "air.acceleration_structure_get_va") {
+            out.ssa = as_va;
+            return true;
+        }
+        if (op == "air.acceleration_structure_get_bvh_offset" ||
+            op == "air.acceleration_structure_get_root_flags") {
+            const uint32_t field_off =
+                (op == "air.acceleration_structure_get_root_flags") ? 4u : 0u;
+            nir_def *zero = nir_imm_int(&b_, 0);
+            nir_def *non_null = nir_ine_imm(&b_, as_va, 0);
+            nir_if *nif = nir_push_if(&b_, non_null);
+            nir_def *loaded = nir_load_global(
+                &b_, 1, 32, nir_iadd_imm(&b_, as_va, field_off),
+                .access = ACCESS_NON_WRITEABLE, .align_mul = 4u);
+            nir_pop_if(&b_, nif);
+            nir_def *res = nir_if_phi(&b_, loaded, zero);
+            out.ssa = cast_sysval_to_type(res, inst.type_id);
+            return true;
+        }
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(raytracing: " + name + ")");
+    }
+
+    // 2. IFT / VFT pointer lookup & direct invoke intrinsics
+    if (op == "air.get_function_pointer_intersection_function_table" ||
+        op == "air.intersection_function_table_get_function_pointer") {
+        if (args.size() < 2 || !args[0].is_ptr ||
+            args[0].ptr.kind != PtrKind::IntersectionFuncTable || !args[1].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid IFT operands");
+        }
+        meta_.rt_uses_ift = true;
+        out.is_ptr = true;
+        out.ptr.kind = PtrKind::IntersectionFuncPtr;
+        out.ptr.vft_location = args[0].ptr.vft_location;
+        out.ptr.vft_index = as_u32(args[1].ssa);
+        out.ptr.rt_table_slot_count = args[0].ptr.rt_table_slot_count;
+        out.ptr.rt_is_ift = true;
+        out.ptr.byte_offset = out.ptr.vft_index;
+        return true;
+    }
+    if (op == "air.visible_function_table_get_function_pointer") {
+        if (args.size() < 2 || !args[0].is_ptr ||
+            args[0].ptr.kind != PtrKind::VisibleFuncTable || !args[1].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid VFT operands");
+        }
+        meta_.rt_uses_vft = true;
+        out.is_ptr = true;
+        out.ptr.kind = PtrKind::VisibleFuncPtr;
+        out.ptr.vft_location = args[0].ptr.vft_location;
+        out.ptr.vft_index = as_u32(args[1].ssa);
+        out.ptr.rt_is_ift = false;
+        out.ptr.byte_offset = out.ptr.vft_index;
+        return true;
+    }
+    if (starts_with(op, "air.intersection_function_table_invoke") ||
+        starts_with(op, "air.intersection_function_table_call") ||
+        starts_with(op, "air.visible_function_table_invoke") ||
+        starts_with(op, "air.visible_function_table_call")) {
+        const bool is_ift = starts_with(op, "air.intersection_function_table_");
+        if (args.size() < 2 || !args[0].is_ptr || !args[1].ssa ||
+            args[0].ptr.kind != (is_ift ? PtrKind::IntersectionFuncTable
+                                        : PtrKind::VisibleFuncTable)) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid function table operands");
+        }
+        PointerRef fp;
+        fp.kind = is_ift ? PtrKind::IntersectionFuncPtr : PtrKind::VisibleFuncPtr;
+        fp.vft_location = args[0].ptr.vft_location;
+        fp.vft_index = as_u32(args[1].ssa);
+        fp.rt_table_slot_count = args[0].ptr.rt_table_slot_count;
+        fp.rt_is_ift = is_ift;
+        std::vector<AirVal> call_args(args.begin() + 2, args.end());
+        return lower_rt_indirect_fn_call(fp, inst, call_args, out);
+    }
+
+    // 3. Ray query / intersector creation
+    if (op == "air.ray_query_create" || op == "air.intersector_create" ||
+        starts_with(op, "air.ray_query_create.") || starts_with(op, "air.intersector_create.")) {
+        if (contains(op, "triangle")) meta_.rt_uses_triangle = true;
+        if (contains(op, "bounding_box") || contains(op, "aabb")) meta_.rt_uses_bounding_box = true;
+        if (contains(op, "curve")) meta_.rt_uses_curve = true;
+        if (contains(op, "motion")) meta_.rt_uses_motion = true;
+        if (contains(op, "multi_level") || contains(op, "mlas")) {
+            meta_.rt_uses_multi_level = true;
+            meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
+        }
+        out.is_ptr = true;
+        out.ptr = make_new_rq("q");
+        return true;
+    }
+
+    // 4. Ray query initialization: (rq, accel_struct, flags, cull_mask, origin, tmin, dir, tmax[, time])
+    if (op == "air.ray_initialize" || op == "air.intersector_initialize" ||
+        op == "air.intersect_initialize" || op == "air.ray_query_initialize") {
+        if (args.size() < 8) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " expects >= 8 arguments");
+        }
+        nir_deref_instr *rq = resolve_rq_deref(args[0]);
+        nir_def *as_va = resolve_accel_va(args[1]);
+        if (!rq || !as_va || !args[2].ssa || !args[3].ssa || !args[4].ssa ||
+            !args[5].ssa || !args[6].ssa || !args[7].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid operands");
+        }
+        nir_def *origin = args[4].ssa;
+        nir_def *dir = args[6].ssa;
+        if (origin->num_components < 3u || dir->num_components < 3u) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " origin/direction must be vec3");
+        }
+        if (origin->num_components > 3u) origin = nir_trim_vector(&b_, origin, 3);
+        if (dir->num_components > 3u) dir = nir_trim_vector(&b_, dir, 3);
+        nir_rq_initialize(&b_, &rq->def, as_va, as_u32(args[2].ssa), as_u32(args[3].ssa),
+                          origin, args[5].ssa, dir, args[7].ssa);
+        if (args.size() >= 9 && args[8].ssa && args[0].ptr.rq_motion_time_var) {
+            meta_.rt_uses_motion = true;
+            nir_store_var(&b_, args[0].ptr.rq_motion_time_var, args[8].ssa, 1);
+        }
+        return true;
+    }
+
+    // 5. One-shot intersector::intersect helpers (triangle / bounding_box / curve / motion)
+    if (starts_with(op, "air.intersector_intersect") ||
+        op == "air.intersect_triangle" || op == "air.intersect_bounding_box" ||
+        op == "air.intersect_curve" || starts_with(op, "air.intersect_motion")) {
+        if (args.size() < 7) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " expects >= 7 arguments");
+        }
+        const bool is_bbox = contains(op, "bounding_box") || contains(op, "aabb");
+        const bool is_curve = contains(op, "curve");
+        const bool is_motion = contains(op, "motion");
+        if (is_bbox) meta_.rt_uses_bounding_box = true;
+        else if (is_curve) meta_.rt_uses_curve = true;
+        else meta_.rt_uses_triangle = true;
+        if (is_motion) meta_.rt_uses_motion = true;
+
+        nir_def *as_va = resolve_accel_va(args[0]);
+        if (!as_va || !args[1].ssa || !args[2].ssa || !args[3].ssa ||
+            !args[4].ssa || !args[5].ssa || !args[6].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid operands");
+        }
+        nir_def *origin = args[3].ssa;
+        nir_def *dir = args[5].ssa;
+        if (origin->num_components < 3u || dir->num_components < 3u) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " origin/direction must be vec3");
+        }
+        if (origin->num_components > 3u) origin = nir_trim_vector(&b_, origin, 3);
+        if (dir->num_components > 3u) dir = nir_trim_vector(&b_, dir, 3);
+
+        PointerRef rq_ref = make_new_rq("oneshot");
+        nir_deref_instr *rq = nir_build_deref_var(&b_, rq_ref.rq_var);
+        nir_rq_initialize(&b_, &rq->def, as_va, as_u32(args[1].ssa), as_u32(args[2].ssa),
+                          origin, args[4].ssa, dir, args[6].ssa);
+        if (is_motion && args.size() >= 8 && args[7].ssa) {
+            nir_store_var(&b_, rq_ref.rq_motion_time_var, args[7].ssa, 1);
+        }
+
+        nir_push_loop(&b_);
+        {
+            nir_def *cont = nir_rq_proceed(&b_, 1, &rq->def);
+            nir_push_if(&b_, nir_inot(&b_, cont));
+            nir_jump(&b_, nir_jump_break);
+            nir_pop_if(&b_, nullptr);
+            if (is_bbox || is_curve) {
+                nir_def *cand_t = nir_rq_load(&b_, 1, 32, &rq->def,
+                                              .committed = false,
+                                              .ray_query_value = nir_ray_query_value_intersection_t);
+                nir_rq_generate_intersection(&b_, &rq->def, cand_t);
+            } else {
+                nir_rq_confirm_intersection(&b_, &rq->def);
+            }
+        }
+        nir_pop_loop(&b_, nullptr);
+
+        nir_def *hit_t = nir_rq_load(&b_, 1, 32, &rq->def,
+                                     .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_t);
+        uint32_t rnc = 1u, rbs = 32u;
+        bool rfp = true;
+        get_vec_info(inst.type_id, rnc, rbs, rfp);
+        if (rnc == 4u) {
+            nir_def *htype = nir_rq_load(&b_, 1, 32, &rq->def,
+                                         .committed = true,
+                                         .ray_query_value = nir_ray_query_value_intersection_type);
+            nir_def *bary = nir_rq_load(&b_, 2, 32, &rq->def,
+                                        .committed = true,
+                                        .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+            out.ssa = nir_vec4(&b_, nir_u2f32(&b_, htype), hit_t,
+                               nir_channel(&b_, bary, 0), nir_channel(&b_, bary, 1));
+        } else {
+            out.ssa = hit_t;
+        }
+        return true;
+    }
+
+    // 6. Ray query control & payload query intrinsics (arg[0] is RayQuery)
+    if (args.empty()) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing ray query handle");
+    nir_deref_instr *rq = resolve_rq_deref(args[0]);
+    if (!rq) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid ray query handle");
+
+    if (op == "air.ray_proceed" || op == "air.intersector_proceed" ||
+        op == "air.intersect_proceed" || op == "air.ray_query_proceed") {
+        nir_def *cont = nir_rq_proceed(&b_, 1, &rq->def);
+        out.ssa = cast_sysval_to_type(cont, inst.type_id);
+        return true;
+    }
+    if (op == "air.ray_terminate" || op == "air.intersector_terminate" ||
+        op == "air.intersect_terminate") {
+        nir_rq_terminate(&b_, &rq->def);
+        return true;
+    }
+    if (op == "air.ray_confirm_intersection" || op == "air.intersect_confirm_intersection" ||
+        op == "air.intersector_accept_intersection") {
+        nir_rq_confirm_intersection(&b_, &rq->def);
+        return true;
+    }
+    if (op == "air.ray_generate_intersection" || op == "air.intersect_generate_intersection" ||
+        op == "air.intersector_commit_bounding_box_intersection") {
+        if (args.size() < 2 || !args[1].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing hit distance");
+        }
+        meta_.rt_uses_bounding_box = true;
+        nir_rq_generate_intersection(&b_, &rq->def, args[1].ssa);
+        return true;
+    }
+    if (op == "air.ray_set_motion_time" || op == "air.intersect_set_motion_time") {
+        if (args.size() < 2 || !args[1].ssa || !args[0].ptr.rq_motion_time_var) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid motion time operand");
+        }
+        meta_.rt_uses_motion = true;
+        nir_store_var(&b_, args[0].ptr.rq_motion_time_var, args[1].ssa, 1);
+        return true;
+    }
+    if (op == "air.ray_get_motion_time" || op == "air.intersect_get_motion_time") {
+        meta_.rt_uses_motion = true;
+        out.ssa = args[0].ptr.rq_motion_time_var
+                      ? nir_load_var(&b_, args[0].ptr.rq_motion_time_var)
+                      : nir_imm_float(&b_, 0.0f);
+        return true;
+    }
+
+    const bool committed = !contains(op, "candidate");
+
+    // Multi-level MLAS instance ID query at explicit level
+    if (starts_with(op, "air.intersect_get_instance_id_at_level") ||
+        starts_with(op, "air.ray_get_instance_id_at_level")) {
+        if (args.size() < 2 || !args[1].ssa) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing MLAS level operand");
+        }
+        meta_.rt_uses_multi_level = true;
+        meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
+        nir_def *v = nir_rq_load_at_level_amdx(
+            &b_, 1, 32, &rq->def, as_u32(args[1].ssa),
+            .committed = committed,
+            .ray_query_value = nir_ray_query_value_intersection_instance_id);
+        out.ssa = cast_sysval_to_type(v, inst.type_id);
+        return true;
+    }
+
+    // Standard ray query payload loads
+    auto emit_rq_load = [&](nir_ray_query_value qv, unsigned nc, unsigned bs,
+                            unsigned col = 0u) -> bool {
+        nir_def *v = nir_rq_load(&b_, nc, bs, &rq->def,
+                                 .column = col, .committed = committed,
+                                 .ray_query_value = qv);
+        if (nc == 1u && bs != 32u && cur_mod_->types[inst.type_id].kind == TypeKind::Integer) {
+            out.ssa = cast_sysval_to_type(v, inst.type_id);
+        } else {
+            out.ssa = v;
+        }
+        return true;
+    };
+
+    if (starts_with(op, "air.intersect_get_type") ||
+        starts_with(op, "air.ray_get_intersection_type")) {
+        return emit_rq_load(nir_ray_query_value_intersection_type, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_distance") ||
+        starts_with(op, "air.ray_get_distance")) {
+        return emit_rq_load(nir_ray_query_value_intersection_t, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_barycentric") ||
+        starts_with(op, "air.ray_get_triangle_barycentric")) {
+        meta_.rt_uses_triangle = true;
+        return emit_rq_load(nir_ray_query_value_intersection_barycentrics, 2, 32);
+    }
+    if (starts_with(op, "air.intersect_get_curve_parameter") ||
+        starts_with(op, "air.ray_get_curve_parameter")) {
+        meta_.rt_uses_curve = true;
+        nir_def *bary = nir_rq_load(&b_, 2, 32, &rq->def,
+                                    .committed = committed,
+                                    .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+        out.ssa = nir_fsat(&b_, nir_channel(&b_, bary, 0));
+        return true;
+    }
+    if (starts_with(op, "air.intersect_get_front_facing") ||
+        starts_with(op, "air.ray_get_triangle_front_facing")) {
+        meta_.rt_uses_triangle = true;
+        return emit_rq_load(nir_ray_query_value_intersection_front_face, 1, 1);
+    }
+    if (starts_with(op, "air.intersect_get_primitive_id") ||
+        starts_with(op, "air.ray_get_primitive_id")) {
+        return emit_rq_load(nir_ray_query_value_intersection_primitive_index, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_geometry_id") ||
+        starts_with(op, "air.ray_get_geometry_id")) {
+        return emit_rq_load(nir_ray_query_value_intersection_geometry_index, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_user_instance_id") ||
+        starts_with(op, "air.ray_get_user_instance_id")) {
+        return emit_rq_load(nir_ray_query_value_intersection_instance_custom_index, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_instance_id") ||
+        starts_with(op, "air.ray_get_instance_id")) {
+        return emit_rq_load(nir_ray_query_value_intersection_instance_id, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_instance_level") ||
+        starts_with(op, "air.ray_get_instance_level")) {
+        meta_.rt_uses_multi_level = true;
+        return emit_rq_load(nir_ray_query_value_intersection_instance_level, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_object_ray_origin")) {
+        return emit_rq_load(nir_ray_query_value_intersection_object_ray_origin, 3, 32);
+    }
+    if (starts_with(op, "air.intersect_get_object_ray_direction")) {
+        return emit_rq_load(nir_ray_query_value_intersection_object_ray_direction, 3, 32);
+    }
+    if (starts_with(op, "air.intersect_get_world_ray_origin") ||
+        starts_with(op, "air.ray_get_origin")) {
+        return emit_rq_load(nir_ray_query_value_world_ray_origin, 3, 32);
+    }
+    if (starts_with(op, "air.intersect_get_world_ray_direction") ||
+        starts_with(op, "air.ray_get_direction")) {
+        return emit_rq_load(nir_ray_query_value_world_ray_direction, 3, 32);
+    }
+    if (starts_with(op, "air.ray_get_tmin")) {
+        return emit_rq_load(nir_ray_query_value_tmin, 1, 32);
+    }
+    if (starts_with(op, "air.intersect_get_candidate_aabb_opaque")) {
+        meta_.rt_uses_bounding_box = true;
+        return emit_rq_load(nir_ray_query_value_intersection_candidate_aabb_opaque, 1, 1);
+    }
+    if (starts_with(op, "air.intersect_get_object_to_world") ||
+        starts_with(op, "air.intersect_get_world_to_object")) {
+        uint32_t col = 0u;
+        if (args.size() >= 2 && args[1].ssa) {
+            uint64_t cv = 0;
+            if (eval_const_u64(args[1].ssa, cv) && cv < 4u) col = static_cast<uint32_t>(cv);
+        }
+        const nir_ray_query_value qv =
+            starts_with(op, "air.intersect_get_object_to_world")
+                ? nir_ray_query_value_intersection_object_to_world
+                : nir_ray_query_value_intersection_world_to_object;
+        return emit_rq_load(qv, 3, 32, col);
+    }
+
+    (void)ends_with;
+    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(raytracing: " + name + ")");
+}
+
+} // namespace detail
+#endif // GM_AIR_HAS_MESA
+} // namespace gm::air

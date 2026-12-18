@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+//
+// GFX12 Hardware Ray Tracing Compiler Verification Suite:
+//   1. AIR RT Front-End lowering (triangle, bounding-box, curve, motion, MLAS, IFT, VFT)
+//   2. Single-level HW LDS stack (image_bvh8_intersect_ray + ds_bvh_stack_push8_pop1_rtn_b32)
+//   3. Multi-level MLAS software stack (LDS & 256B odd-interleaved scratch, zero bvh_stack_rtn)
+//   4. Dual-strategy IFT & VFT (small inline switch <= 4 vs large ACO indirect call s_swappc_b64)
+//   5. Fail-closed invalid stack/MLAS/table/ABI rejections
+//   6. GFX1200 & GFX1201 ISA verification + zero SPIR-V magic in serialized NIR blobs
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mesa_aco_bridge.h"
+#include "aco_nir_call_attribs.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace gm::air;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char *label, const std::string &detail = {}) {
+    if (cond) {
+        ++g_pass;
+        std::printf("[PASS] %s\n", label);
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "[FAIL] %s%s%s\n", label,
+                     detail.empty() ? "" : ": ", detail.c_str());
+    }
+}
+
+bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool contains_spirv_magic(const std::vector<uint8_t> &buf) {
+    static constexpr uint8_t kLe[4] = {0x03u, 0x02u, 0x23u, 0x07u};
+    static constexpr uint8_t kBe[4] = {0x07u, 0x23u, 0x02u, 0x03u};
+    if (buf.size() < 4u) return false;
+    for (size_t i = 0; i + 4u <= buf.size(); ++i) {
+        if (std::memcmp(&buf[i], kLe, 4u) == 0 || std::memcmp(&buf[i], kBe, 4u) == 0)
+            return true;
+    }
+    return false;
+}
+
+const AirEntryPointMeta *find_entry(const AirModule &mod, const char *name) {
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == name) return &ep;
+    }
+    return nullptr;
+}
+
+bool has_insn(const std::string &disasm, const char *mnemonic) {
+    return disasm.find(mnemonic) != std::string::npos;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    std::string bc_path = "fixtures/air_m4b_rt.bc";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--bc") == 0) bc_path = argv[i + 1];
+    }
+
+    std::vector<uint8_t> bc;
+    check(read_file_bytes(bc_path, bc), "load AIR RT fixture bitcode", bc_path);
+    if (bc.empty()) return 1;
+
+    auto mod = std::make_shared<AirModule>();
+    std::string perr;
+    check(parse_air_bitcode(bc.data(), bc.size(), *mod, perr), "parse_air_bitcode (RT)", perr);
+    check(parse_air_metadata(*mod, perr), "parse_air_metadata (RT)", perr);
+
+    const AirEntryPointMeta *ep_tri = find_entry(*mod, "rt_triangle_query");
+    const AirEntryPointMeta *ep_bbox = find_entry(*mod, "rt_bbox_custom_query");
+    const AirEntryPointMeta *ep_curve = find_entry(*mod, "rt_curve_motion_query");
+    const AirEntryPointMeta *ep_mlas = find_entry(*mod, "rt_mlas_multi_level_query");
+    const AirEntryPointMeta *ep_ift = find_entry(*mod, "rt_ift_dispatch");
+    const AirEntryPointMeta *ep_vft = find_entry(*mod, "rt_vft_dispatch");
+
+    check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
+    check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
+          "metadata: rt_bbox_custom_query bounding_box");
+    check(ep_curve && ep_curve->uses_rt && ep_curve->rt_uses_curve && ep_curve->rt_uses_motion,
+          "metadata: rt_curve_motion_query curve + motion");
+    check(ep_mlas && ep_mlas->uses_rt && ep_mlas->rt_uses_multi_level &&
+              ep_mlas->rt_max_instancing_levels == 3u,
+          "metadata: rt_mlas_multi_level_query MLAS depth=3");
+    check(ep_ift && ep_ift->uses_rt && ep_ift->rt_uses_ift, "metadata: rt_ift_dispatch uses_ift");
+    check(ep_vft && ep_vft->rt_uses_vft, "metadata: rt_vft_dispatch uses_vft");
+
+    const enum radeon_family families[2] = {CHIP_GFX1200, CHIP_GFX1201};
+
+    for (enum radeon_family fam : families) {
+        const char *fam_tag = (fam == CHIP_GFX1200) ? "GFX1200" : "GFX1201";
+        struct radeon_info rad_info = {};
+        nir_shader_compiler_options nir_opts = {};
+        check(gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts),
+              (std::string("init target ") + fam_tag).c_str());
+
+        GmAirCompilerOptions copts;
+        copts.nir_options = &nir_opts;
+
+        /* 1. Single-level Triangle Ray Query -> HW LDS stack (bvh8 + ds_bvh_stack_push8_pop1_rtn) */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr,
+                  (std::string(fam_tag) + ": lower rt_triangle_query").c_str(), nout.error_detail);
+            check(nout.meta.uses_rt && nout.meta.ray_query_count == 1u && nout.meta.rt_uses_triangle &&
+                      nout.nir->info.ray_queries == 1u,
+                  (std::string(fam_tag) + ": triangle RQ reflection + shader->info.ray_queries").c_str());
+
+            /* Verify zero SPIR-V magic in serialized canonical RT NIR */
+            gm_mesa_cleanup_air_nir(nout.nir);
+            std::vector<uint8_t> blob;
+            std::string serr;
+            check(gm_mesa_serialize_nir(nout.nir, false, blob, serr) && !contains_spirv_magic(blob),
+                  (std::string(fam_tag) + ": rt_triangle_query NIR serialize zero SPIR-V magic").c_str(),
+                  serr);
+
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            aopts.rt_opts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.lowered_ray_queries && res.rt.used_hw_lds_stack &&
+                      !res.rt.used_sw_mlas_stack && res.rt.stack_lds_bytes > 0u,
+                  (std::string(fam_tag) + ": triangle RQ HW LDS stack compile").c_str(), res.error);
+            check(has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                  (std::string(fam_tag) + ": triangle RQ emits image_bvh8_intersect_ray").c_str());
+            check(has_insn(res.disasm, "ds_bvh_stack_push8_pop1_rtn_b32"),
+                  (std::string(fam_tag) + ": triangle RQ emits ds_bvh_stack_push8_pop1_rtn_b32").c_str());
+            ralloc_free(nout.nir);
+        }
+
+        /* 2. Procedural AABB / Bounding-Box Ray Query (HW LDS stack) */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_bbox, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr && nout.meta.rt_uses_bounding_box,
+                  (std::string(fam_tag) + ": lower rt_bbox_custom_query").c_str(), nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.used_hw_lds_stack &&
+                      has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                      has_insn(res.disasm, "ds_bvh_stack_push8_pop1_rtn_b32"),
+                  (std::string(fam_tag) + ": bbox RQ HW LDS stack ISA").c_str(), res.error);
+            ralloc_free(nout.nir);
+        }
+
+        /* 3. Curve & Motion Ray Query (multi-RQ: 2 RQs -> 8 HW stack entries per lane) */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_curve, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                      nout.meta.rt_uses_curve && nout.meta.rt_uses_motion &&
+                      nout.meta.ray_query_count == 2u,
+                  (std::string(fam_tag) + ": lower rt_curve_motion_query").c_str(), nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.used_hw_lds_stack && res.rt.stack_entries == 8u &&
+                      has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                  (std::string(fam_tag) + ": curve+motion dual-RQ compile (8 stack entries)").c_str(),
+                  res.error);
+            ralloc_free(nout.nir);
+        }
+
+        /* 4. Multi-level MLAS Software Stack (explicit scratch stack: 256B odd-interleaved, ZERO HW stack) */
+        {
+            GmAirLoweringOptions lopts;
+            lopts.rt_allow_multi_level = true;
+            lopts.rt_max_instancing_levels = 3u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_mlas, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr && nout.meta.rt_uses_multi_level &&
+                      nout.meta.rt_mlas_levels == 3u,
+                  (std::string(fam_tag) + ": lower rt_mlas_multi_level_query").c_str(), nout.error_detail);
+
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            aopts.rt_opts.stack_mode = GM_GFX12_RT_STACK_SW_MLAS;
+            aopts.rt_opts.allow_multi_level = true;
+            aopts.rt_opts.max_mlas_levels = 3u;
+            aopts.rt_opts.force_scratch_stack = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            const bool odd_256 =
+                res.rt.scratch_odd_stride_bytes > 0u &&
+                (res.rt.scratch_odd_stride_bytes % 256u) == 0u &&
+                (((res.rt.scratch_odd_stride_bytes / 256u) & 1u) == 1u);
+            check(res.ok && res.rt.used_sw_mlas_stack && !res.rt.used_hw_lds_stack &&
+                      res.rt.used_scratch_stack && res.rt.mlas_levels == 3u && odd_256,
+                  (std::string(fam_tag) + ": MLAS scratch stack + 256B odd-interleaved stride").c_str(),
+                  res.error);
+            check(has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                  (std::string(fam_tag) + ": MLAS emits image_bvh8_intersect_ray").c_str());
+            check(!has_insn(res.disasm, "ds_bvh_stack_push8_pop1_rtn_b32") &&
+                      !has_insn(res.disasm, "ds_bvh_stack"),
+                  (std::string(fam_tag) + ": MLAS NEVER emits HW LDS ds_bvh_stack").c_str());
+            ralloc_free(nout.nir);
+        }
+
+        /* 5a. Dual-Strategy IFT: Small table (2 <= GM_NATIVE_RT_IFT_INLINE_MAX) -> inline switch, zero s_swappc_b64 */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirLinkedFunctionTarget t0, t1;
+            t0.module = mod;
+            t0.entry_name = "ift_hit_a";
+            t1.module = mod;
+            t1.entry_name = "ift_hit_b";
+            lopts.intersection_function_tables[1u] = {t0, t1};
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                      nout.meta.rt_uses_ift && !nout.meta.rt_uses_indirect_ift,
+                  (std::string(fam_tag) + ": small IFT inline switch lowering").c_str(),
+                  nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.indirect_call_count == 0u &&
+                      !has_insn(res.disasm, "s_swappc_b64"),
+                  (std::string(fam_tag) + ": small IFT zero indirect call overhead").c_str(), res.error);
+            ralloc_free(nout.nir);
+        }
+
+        /* 5b. Dual-Strategy IFT: Large table (16 > GM_NATIVE_RT_IFT_INLINE_MAX) -> ACO native indirect call */
+        {
+            GmAirLoweringOptions lopts;
+            lopts.ift_slot_counts[1u] = 16u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                      nout.meta.rt_uses_ift && nout.meta.rt_uses_indirect_ift,
+                  (std::string(fam_tag) + ": large IFT ACO indirect call lowering").c_str(),
+                  nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.indirect_call_count == 1u &&
+                      has_insn(res.disasm, "s_swappc_b64"),
+                  (std::string(fam_tag) + ": large IFT emits ACO s_swappc_b64").c_str(), res.error);
+            ralloc_free(nout.nir);
+        }
+
+        /* 6a. Dual-Strategy VFT: Small table (2 <= 4) -> inline switch, zero s_swappc_b64 */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirLinkedFunctionTarget t0, t1;
+            t0.module = mod;
+            t0.entry_name = "vft_shade_a";
+            t1.module = mod;
+            t1.entry_name = "vft_shade_b";
+            lopts.visible_function_tables[0u] = {t0, t1};
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr && !nout.meta.rt_uses_indirect_vft,
+                  (std::string(fam_tag) + ": small VFT inline switch lowering").c_str(),
+                  nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.indirect_call_count == 0u &&
+                      !has_insn(res.disasm, "s_swappc_b64"),
+                  (std::string(fam_tag) + ": small VFT zero indirect call overhead").c_str(), res.error);
+            ralloc_free(nout.nir);
+        }
+
+        /* 6b. Dual-Strategy VFT: Large table (32 > 4) -> ACO native indirect call (s_swappc_b64) */
+        {
+            GmAirLoweringOptions lopts;
+            lopts.vft_slot_counts[0u] = 32u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr && nout.meta.rt_uses_indirect_vft,
+                  (std::string(fam_tag) + ": large VFT ACO indirect call lowering").c_str(),
+                  nout.error_detail);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = fam;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+            check(res.ok && res.rt.indirect_call_count == 1u &&
+                      has_insn(res.disasm, "s_swappc_b64"),
+                  (std::string(fam_tag) + ": large VFT emits ACO s_swappc_b64").c_str(), res.error);
+            ralloc_free(nout.nir);
+        }
+    }
+
+    /* 7. Fail-Closed Rejection Matrix */
+    {
+        struct radeon_info rad_info = {};
+        nir_shader_compiler_options nir_opts = {};
+        gm_mesa_init_gfx12_target(CHIP_GFX1201, &rad_info, &nir_opts);
+        GmAirCompilerOptions copts;
+        copts.nir_options = &nir_opts;
+
+        /* 7a. Invalid MLAS depth (> 3 or 0) */
+        {
+            GmAirLoweringOptions bad;
+            bad.rt_max_instancing_levels = 4u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, bad);
+            check(nout.status == GM_AIR_ERR_INVALID_ARGUMENT && !nout.nir,
+                  "fail-closed: reject rt_max_instancing_levels=4");
+        }
+
+        /* 7b. Invalid IFT inline threshold (0 or > 8) */
+        {
+            GmAirLoweringOptions bad;
+            bad.rt_ift_inline_max = 9u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift, bad);
+            check(nout.status == GM_AIR_ERR_INVALID_ARGUMENT && !nout.nir,
+                  "fail-closed: reject rt_ift_inline_max=9");
+        }
+
+        /* 7c. Unbound 0-slot IFT fails closed */
+        {
+            GmAirLoweringOptions bad;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift, bad);
+            check(nout.status == GM_AIR_ERR_MISSING_LINKED_FUNCTION && !nout.nir,
+                  "fail-closed: reject unbound 0-slot IFT");
+        }
+
+        /* 7d. Excessive IFT slot count (> 65536) fails closed */
+        {
+            GmAirLoweringOptions bad;
+            bad.ift_slot_counts[1u] = 70000u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift, bad);
+            check(nout.status == GM_AIR_ERR_BUDGET_EXCEEDED && !nout.nir,
+                  "fail-closed: reject IFT slot_count > 65536");
+        }
+
+        /* 7e. Mixing HW LDS stack with allow_multi_level fails closed */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr,
+                  "setup nir for HW+MLAS conflict check");
+            gm_gfx12_rt_lower_options ropts;
+            ropts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+            ropts.allow_multi_level = true;
+            gm_gfx12_rt_lower_result rres;
+            check(!gm_mesa_lower_ray_queries_gfx12(nout.nir, &rad_info, ropts, &rres) && !rres.ok,
+                  "fail-closed: reject HW LDS stack combined with allow_multi_level");
+            ralloc_free(nout.nir);
+        }
+
+        /* 7f. Requesting HW LDS stack on MLAS rq_load_at_level_amdx shader fails closed */
+        {
+            GmAirLoweringOptions lopts;
+            lopts.rt_allow_multi_level = true;
+            lopts.rt_max_instancing_levels = 2u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_mlas, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr,
+                  "setup MLAS nir for HW stack rejection check");
+            gm_gfx12_rt_lower_options ropts;
+            ropts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+            ropts.allow_multi_level = false;
+            gm_gfx12_rt_lower_result rres;
+            check(!gm_mesa_lower_ray_queries_gfx12(nout.nir, &rad_info, ropts, &rres) && !rres.ok,
+                  "fail-closed: reject HW LDS stack for MLAS rq_load_at_level_amdx shader");
+            ralloc_free(nout.nir);
+        }
+
+        /* 7g. HW LDS stack fails closed when LDS budget / 16384-dword GFX12 base exceeded */
+        {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr,
+                  "setup nir for HW LDS overflow check");
+            nout.nir->info.shared_size = 64000u; /* leaves < 4096B needed for 64*16*4 */
+            gm_gfx12_rt_lower_options ropts;
+            ropts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+            gm_gfx12_rt_lower_result rres;
+            check(!gm_mesa_lower_ray_queries_gfx12(nout.nir, &rad_info, ropts, &rres) && !rres.ok,
+                  "fail-closed: reject HW LDS stack when LDS capacity exceeded");
+            ralloc_free(nout.nir);
+        }
+
+        /* 7h. Indirect call ABI validator rejects AHIT_ISEC from compute entrypoint */
+        {
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "bad_abi");
+            nir_def *zero64 = nir_imm_int64(&b, 0x10000ull);
+            nir_def *res = gm_mesa_emit_rt_table_indirect_call(
+                &b, zero64, nir_imm_int(&b, 0), 8u, true, {}, 1u, 32u, 0u);
+            check(res != nullptr, "build helper indirect call for negative ABI check");
+            nir_foreach_function (f, b.shader) {
+                if (f->is_exported) {
+                    f->driver_attributes =
+                        static_cast<uint32_t>(ACO_NIR_CALL_ABI_AHIT_ISEC) |
+                        ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+                }
+            }
+            uint32_t cnt = 0;
+            std::string verr;
+            check(!gm_mesa_validate_rt_indirect_calls_gfx12(b.shader, &cnt, &verr),
+                  "fail-closed: reject ACO_NIR_CALL_ABI_AHIT_ISEC from compute entrypoint");
+            ralloc_free(b.shader);
+        }
+    }
+
+    std::printf("\n=== M4b RT Compiler Suite Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -105,7 +105,7 @@ gm_mesa_is_partition_oblivious(const nir_shader *nir)
    if (!nir || nir->info.stage != MESA_SHADER_COMPUTE)
       return false;
    if (nir->info.shared_size > 0 || nir->info.cs.has_cooperative_matrix ||
-       nir->info.api_subgroup_size == 32)
+       nir->info.api_subgroup_size == 32 || nir->info.ray_queries > 0)
       return false;
 
    nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {

@@ -402,6 +402,16 @@ struct AirEntryPointMeta {
     bool is_post_tess_vertex = false;
     AirPatchType patch_type = AirPatchType::None;
     uint32_t patch_control_points = 0;
+    // Hardware Ray Tracing metadata (ray queries, acceleration structures, IFT/VFT, MLAS)
+    bool uses_rt = false;
+    bool rt_uses_triangle = false;
+    bool rt_uses_bounding_box = false;
+    bool rt_uses_curve = false;
+    bool rt_uses_motion = false;
+    bool rt_uses_multi_level = false;
+    bool rt_uses_ift = false;
+    bool rt_uses_vft = false;
+    uint32_t rt_max_instancing_levels = 1;
 };
 
 struct AirModule {

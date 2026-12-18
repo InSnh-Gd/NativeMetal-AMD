@@ -1566,6 +1566,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         const bool wmma_or_tensor_ok = lower_wmma_or_tensor_intrinsic(name, op, inst, args, out, wmma_or_tensor_handled);
         if (wmma_or_tensor_handled) return wmma_or_tensor_ok;
 
+        bool rt_handled = false;
+        const bool rt_ok = lower_rt_intrinsic(name, op, inst, args, out, rt_handled);
+        if (rt_handled) return rt_ok;
+
         if (starts_with(op, "air.simdgroup_matrix_") || starts_with(op, "air.simd_shuffle_and_fill_")) {
             meta_.uses_subgroups = true;
             meta_.requires_simdgroup_32 = true;

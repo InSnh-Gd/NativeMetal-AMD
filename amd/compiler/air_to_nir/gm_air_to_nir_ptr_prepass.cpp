@@ -1237,15 +1237,37 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             cand.is_null_tex = true;
                             have_cand = true;
                             maybe_null = true;
-                        } else if (callee && callee->name == "air.get_function_pointer_visible_function_table" &&
+                        } else if (callee && (callee->name == "air.get_function_pointer_visible_function_table" ||
+                                              callee->name == "air.visible_function_table_get_function_pointer") &&
                                    !inst.operands.empty()) {
                             PointerRef vft_p;
                             if (lookup_ptr_tmpl(inst.operands[0], vft_p) && vft_p.kind == PtrKind::VisibleFuncTable) {
                                 cand.kind = PtrKind::VisibleFuncPtr;
                                 cand.vft_location = vft_p.vft_location;
+                                cand.rt_is_ift = false;
                                 have_cand = true;
                                 collect_ptr_active_bases(cand, cand_bases);
                             }
+                        } else if (callee && (callee->name == "air.get_function_pointer_intersection_function_table" ||
+                                              callee->name == "air.intersection_function_table_get_function_pointer") &&
+                                   !inst.operands.empty()) {
+                            PointerRef ift_p;
+                            if (lookup_ptr_tmpl(inst.operands[0], ift_p) &&
+                                ift_p.kind == PtrKind::IntersectionFuncTable) {
+                                cand.kind = PtrKind::IntersectionFuncPtr;
+                                cand.vft_location = ift_p.vft_location;
+                                cand.rt_table_slot_count = ift_p.rt_table_slot_count;
+                                cand.rt_is_ift = true;
+                                have_cand = true;
+                                collect_ptr_active_bases(cand, cand_bases);
+                            }
+                        } else if (callee && (callee->name == "air.ray_query_create" ||
+                                              callee->name == "air.intersector_create" ||
+                                              starts_with(callee->name, "air.intersector_create.") ||
+                                              starts_with(callee->name, "air.ray_query_create."))) {
+                            cand.kind = PtrKind::RayQuery;
+                            have_cand = true;
+                            collect_ptr_active_bases(cand, cand_bases);
                         } else if (const AirFunction *icallee = resolve_internal_callee(inst)) {
                             if (depth >= 8u || visiting.count(icallee)) { ++alloca_state.cycles_seen; } else {
                             const uint64_t prev_mut = alloca_state.mutations;

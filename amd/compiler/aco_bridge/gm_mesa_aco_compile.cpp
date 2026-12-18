@@ -25,7 +25,22 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    /* 1. Validate initial NIR IR (real validation in Debug Mesa builds). */
    nir_validate_shader(nir, "gm_mesa_compile_compute_nir: entry");
 
-   /* 2. Split struct vars prior to wave-size selection per hoisted policy contract. */
+   /* 1b. Lower any remaining NIR ray queries (rq_*) to GFX12 BVH8 dual-stack traversal. */
+   gm_gfx12_rt_lower_result rt_res;
+   if (opts.enable_rt_lowering) {
+      if (!gm_mesa_lower_ray_queries_gfx12(nir, rad_info, opts.rt_opts, &rt_res)) {
+         result.error = rt_res.error.empty() ? "gm_mesa_lower_ray_queries_gfx12 failed"
+                                             : rt_res.error;
+         result.rt = std::move(rt_res);
+         return result;
+      }
+      if (rt_res.lowered_ray_queries) {
+         nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-rq-lower");
+      }
+   }
+
+   /* 2. Lower shader_temp globals to function_temp and split struct vars prior to wave-size selection. */
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
 
    /* 2b. Optional single-variant software partial_threadgroups lowering (never HW PARTIAL_TG_EN). */
@@ -253,6 +268,19 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    nir_divergence_analysis(nir);
 
+   /* 5b. Validate & normalize ACO native indirect calls (IFT/VFT) right before ACO isel. */
+   {
+      uint32_t call_cnt = 0u;
+      std::string call_err;
+      if (!gm_mesa_validate_rt_indirect_calls_gfx12(nir, &call_cnt, &call_err)) {
+         result.error = call_err.empty() ? "gm_mesa_validate_rt_indirect_calls_gfx12 failed"
+                                         : call_err;
+         result.rt = std::move(rt_res);
+         return result;
+      }
+      rt_res.indirect_call_count = call_cnt;
+   }
+
    /* 6. Validate lowered NIR right before ACO instruction selection. */
    nir_validate_shader(nir, "gm_mesa_compile_compute_nir: pre-aco");
 
@@ -269,7 +297,14 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    aco_info.hw_stage = AC_HW_COMPUTE_SHADER;
    aco_info.wave_size = static_cast<uint8_t>(wave_size);
    aco_info.lds_size = nir->info.shared_size;
-   aco_info.workgroup_size = wg_size ? wg_size : 1024;
+   uint32_t aco_wg_size = wg_size ? wg_size : 1024u;
+   /* Mesa 27 ACO's single-wave LDS VGPR spiller (workgroup_size <= wave_size) does not
+    * reset lds_m0_zero across p_call; keep workgroup_size > wave_size when indirect calls
+    * are present so ACO uses scratch spilling (which properly resets scratch_rsrc at calls). */
+   if (rt_res.indirect_call_count > 0u && aco_wg_size <= wave_size) {
+      aco_wg_size = wave_size * 2u;
+   }
+   aco_info.workgroup_size = aco_wg_size;
    aco_info.cs.uses_full_subgroups = (wg_size > 0 && (wg_size % wave_size) == 0);
 
    void *raw_out = nullptr;
@@ -295,6 +330,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       return result;
    }
 
+   result.rt = std::move(rt_res);
    result.ok = true;
    return result;
 }

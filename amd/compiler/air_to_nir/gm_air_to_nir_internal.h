@@ -81,6 +81,10 @@ enum class PtrKind : uint8_t {
     MeshHandle,  // Metal mesh<...> handle argument in !air.mesh
     MeshGridProps, // Metal mesh_grid_properties argument in !air.object
     PatchControlPoint, // Metal [[patch(...)]] per-control-point / per-patch tessellation input
+    AccelStruct, // Metal raytracing::acceleration_structure<...> Stage Table VA slot
+    IntersectionFuncTable, // Metal raytracing::intersection_function_table<...> Stage Table VA slot
+    IntersectionFuncPtr, // Resolved IFT function handle (table_slot + dynamic index)
+    RayQuery, // Metal raytracing::intersector / ray query opaque NIR variable handle
 };
 
 inline const char *ptr_kind_name(PtrKind k) {
@@ -107,6 +111,10 @@ inline const char *ptr_kind_name(PtrKind k) {
         case PtrKind::MeshHandle: return "MeshHandle";
         case PtrKind::MeshGridProps: return "MeshGridProps";
         case PtrKind::PatchControlPoint: return "PatchControlPoint";
+        case PtrKind::AccelStruct: return "AccelStruct";
+        case PtrKind::IntersectionFuncTable: return "IntersectionFuncTable";
+        case PtrKind::IntersectionFuncPtr: return "IntersectionFuncPtr";
+        case PtrKind::RayQuery: return "RayQuery";
     }
     return "Unknown";
 }
@@ -153,6 +161,12 @@ struct PointerRef {
     bool is_promoted_lsu_ssbo = false;  // True iff promoted as hardware-bounds-checked LSU SSBO (ssbo_load, bypasses saturated TP)
     bool has_folded_dyn_off = false;    // True iff spvDynamicOffsets byte GEP on this promoted ptr is baked into the UBO VA
     bool is_direct_ubo = false;     // True iff lowered to non-bindless hardware direct UBO[desc_slot] (0..13)
+    // Hardware Ray Tracing state
+    nir_variable *rq_var = nullptr;            // Opaque ray query nir_var_shader_temp (data.ray_query = true)
+    nir_variable *rq_motion_time_var = nullptr;// Optional f32 motion time sidecar variable
+    nir_variable *rq_curve_param_var = nullptr;// Optional f32 curve parameter sidecar variable
+    uint32_t rt_table_slot_count = 0;          // Runtime slot count for IFT/VFT indirect call bounds clamp
+    bool rt_is_ift = false;                    // True for IFT dispatch, false for VFT dispatch
 };
 
 inline uint64_t mask_for_bits(unsigned bs) {
@@ -1187,6 +1201,14 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out);
     bool lower_wmma_or_tensor_intrinsic(const std::string &name, const std::string &op, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool validate_rt_options();
+    bool bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
+    bool lower_rt_intrinsic(const std::string &name, const std::string &op, const AirInst &inst,
+                            const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_rt_indirect_fn_call(const PointerRef &fp, const AirInst &inst,
+                                   const std::vector<AirVal> &cargs, AirVal &out_ret);
+    nir_def *load_stage_table_slot_va(uint32_t slot);
+    uint32_t rt_indirect_call_counter_ = 0;
 
     bool emit_stage_outputs(const AirVal &ret_val) {
         return emit_stage_outputs_list(entry_.outputs, ret_val);
@@ -1313,6 +1335,10 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         if (!cur) return true;
         if (cur->kind == PtrKind::Invalid) return true;
         if (cur->is_null_tex && !cand.is_null_tex) return true;
+        if (cur->kind == PtrKind::RayQuery && !cur->rq_var &&
+            cand.kind == PtrKind::RayQuery && cand.rq_var) return true;
+        if (cur->kind == PtrKind::IntersectionFuncPtr && cur->rt_table_slot_count == 0u &&
+            cand.kind == PtrKind::IntersectionFuncPtr && cand.rt_table_slot_count > 0u) return true;
         return false;
     }
 

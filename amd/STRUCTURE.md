@@ -44,6 +44,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir_intrinsics.cpp` | Scalar/vector math, `bfloat16` math intrinsics, bit manipulation, barriers, and subgroup/quad shuffles & reductions. |
 | `gm_air_to_nir_wmma_tensor.cpp` | Bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering and Metal 4 `air.tensor.*` / `matmul2d` lowering. |
 | `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), and `!air.tile` LDS imageblock lowering. |
+| `gm_air_to_nir_rt.cpp` | Metal Hardware Ray Tracing frontend (`air.ray_*`, `air.intersector_*`, `air.intersect_*`, `air.acceleration_structure_*`, IFT/VFT dual-strategy inline vs ACO indirect call lowering). |
 | `gm_air_to_nir_insts.cpp` | Stage output emission and non-terminator LLVM instruction lowering (`BinOp`, `UnOp`, `Cast`, `Cmp`, `Select`, `Shuffle`, `Extract`/`Insert`, `Call`). |
 | `gm_air_to_nir_ptr_prepass.cpp` | Spill-slot construction, constant pointer chain tracing, and pre-CFG pointer provenance analysis (`run_ptr_prepass`). |
 | `gm_air_to_nir_cfg.cpp` | Structured control-flow, reducible loop, switch, and cross-BB PHI reconstruction (`lower_function`). |
@@ -56,6 +57,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_aco_descriptors.cpp` | 16-SGPR compute argument ABI builder and Stage Table / inline-SGPR / Tier-2 clamped descriptor lowering (preserving K$ coherence). |
 | `gm_mesa_aco_compile.cpp` | Compute NIR optimization & ACO lowering pipeline, `nir_serialize`/`nir_deserialize`, and `gm_mesa_opt_wmma_coalesce()`. |
 | `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. |
+| `gm_mesa_aco_rt.cpp` | GFX12 BVH8 dual-stack ray query lowering (single-level HW LDS `bvh_stack_rtn_amd` vs multi-level MLAS software scratch/LDS stack) and ACO native indirect-call IFT/VFT validator & builder. |
 
 ### 5. Mesa NIR/ACO GFX12 Graphics Bridge (`amd/compiler/gfx_bridge/`)
 | Unit | Responsibilities |

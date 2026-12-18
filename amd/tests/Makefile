@@ -35,7 +35,7 @@ MESA_INC_FLAGS = \
 
 MESA_SYS_LIBS ?= -ldrm -ldrm_amdgpu -lz -lzstd -lelf -lpthread -ldl -lm
 
-.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug features-debug features-release graphics-debug graphics-release ai-wmma-debug ai-wmma-release m4a-debug m4a-release clean
+.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug features-debug features-release graphics-debug graphics-release ai-wmma-debug ai-wmma-release m4a-debug m4a-release m4b-debug m4b-release clean
 
 all: test
 
@@ -48,7 +48,10 @@ fixtures/air_m3_ai_wmma_mtl4.bc: fixtures/air_m3_ai_wmma_mtl4.ll
 fixtures/air_m4a_mesh_tess_tile.bc: fixtures/air_m4a_mesh_tess_tile.ll
 	$(LLVM_AS) $< -o $@
 
-fixtures: fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc
+fixtures/air_m4b_rt.bc: fixtures/air_m4b_rt.ll
+	$(LLVM_AS) $< -o $@
+
+fixtures: fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc
 
 test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
 	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -I$(COMPILER_DIR) -o $@ test_air_parser.cpp $(AIR_FRONTEND_SRCS)
@@ -225,6 +228,30 @@ test_m4a_mesh_tess_tile_icb_release: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONT
 m4a-release: test_m4a_mesh_tess_tile_icb_release
 	ACO_DEBUG=validateir,validatera ./test_m4a_mesh_tess_tile_icb_release --bc fixtures/air_m4a_mesh_tess_tile.bc
 
+test_m4b_rt_compiler_debug: test_m4b_rt_compiler.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_m4b_rt.bc
+	$(CXX) -std=gnu++20 -O0 -U_FORTIFY_SOURCE -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_m4b_rt_compiler.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+m4b-debug: test_m4b_rt_compiler_debug
+	ACO_DEBUG=validateir,validatera ./test_m4b_rt_compiler_debug --bc fixtures/air_m4b_rt.bc
+
+test_m4b_rt_compiler_release: test_m4b_rt_compiler.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_m4b_rt.bc
+	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_m4b_rt_compiler.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+m4b-release: test_m4b_rt_compiler_release
+	ACO_DEBUG=validateir,validatera ./test_m4b_rt_compiler_release --bc fixtures/air_m4b_rt.bc
+
 clean:
 	rm -f test_air_parser fuzz_bitcode_reader_standalone fuzz_bitcode_reader_libfuzzer \
 		test_mesa_nir_aco_abi_debug test_mesa_nir_aco_abi_debug.map \
@@ -240,4 +267,6 @@ clean:
 		test_m3_ai_wmma_mtl4_release test_m3_ai_wmma_mtl4_release.map \
 		test_m4a_mesh_tess_tile_icb_debug test_m4a_mesh_tess_tile_icb_debug.map \
 		test_m4a_mesh_tess_tile_icb_release test_m4a_mesh_tess_tile_icb_release.map \
-		fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc
+		test_m4b_rt_compiler_debug test_m4b_rt_compiler_debug.map \
+		test_m4b_rt_compiler_release test_m4b_rt_compiler_release.map \
+		fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc
