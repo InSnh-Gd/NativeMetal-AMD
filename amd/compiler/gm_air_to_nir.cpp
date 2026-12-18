@@ -569,6 +569,9 @@ public:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (stage == MESA_SHADER_FRAGMENT) {
+            b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
+        }
 
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
@@ -3787,8 +3790,27 @@ private:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: indirect_command_buffer)");
             case AirArgKind::Tensor:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: tensor)");
-            case AirArgKind::BarycentricCoord:
-                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: barycentric_coord)");
+            case AirArgKind::BarycentricCoord: {
+                const unsigned imode = (arg.interp == AirInterpMode::NoPerspective)
+                                           ? INTERP_MODE_NOPERSPECTIVE
+                                           : INTERP_MODE_SMOOTH;
+                nir_def *bc = nullptr;
+                if (arg.sample_interp) {
+                    struct _nir_load_barycentric_coord_sample_indices bi{};
+                    bi.interp_mode = imode;
+                    bc = _nir_build_load_barycentric_coord_sample(&b_, 32, bi);
+                } else if (arg.centroid_interp) {
+                    struct _nir_load_barycentric_coord_centroid_indices bi{};
+                    bi.interp_mode = imode;
+                    bc = _nir_build_load_barycentric_coord_centroid(&b_, 32, bi);
+                } else {
+                    struct _nir_load_barycentric_coord_pixel_indices bi{};
+                    bi.interp_mode = imode;
+                    bc = _nir_build_load_barycentric_coord_pixel(&b_, 32, bi);
+                }
+                av.ssa = cast_sysval_to_type(bc, tid);
+                break;
+            }
             case AirArgKind::AmplificationId:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: amplification_id)");
             case AirArgKind::PatchId:
@@ -9102,11 +9124,23 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                 // collides with FRAG_RESULT_DEPTH (0) inside fragment output slot lookup!
                 if (om.kind == AirOutputKind::RenderTarget) {
                     idx.base = static_cast<int>(next_fout++);
-                    idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
-                    idx.io_semantics.dual_source_blend_index = om.rt_color_idx;
+                    if (om.rt_index == 0u && om.rt_color_idx == 1u) {
+                        idx.io_semantics.location = FRAG_RESULT_DUAL_SRC_BLEND;
+                        idx.io_semantics.dual_source_blend_index = 1;
+                    } else {
+                        idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
+                        idx.io_semantics.dual_source_blend_index = om.rt_color_idx;
+                    }
                 } else if (om.kind == AirOutputKind::Depth) {
                     idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_DEPTH;
+                    if (om.depth_qualifier == AirDepthQualifier::Greater) {
+                        b_.shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_GREATER;
+                    } else if (om.depth_qualifier == AirDepthQualifier::Less) {
+                        b_.shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_LESS;
+                    } else {
+                        b_.shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+                    }
                 } else if (om.kind == AirOutputKind::SampleMask) {
                     idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_SAMPLE_MASK;
@@ -10457,6 +10491,9 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (stage == MESA_SHADER_FRAGMENT) {
+            b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
+        }
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
                 (opts_.local_size_override[0] || opts_.local_size_override[1] || opts_.local_size_override[2]);

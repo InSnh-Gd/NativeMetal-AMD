@@ -475,6 +475,36 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
             }
         } else if (key == "air.depth") {
             out.kind = AirOutputKind::Depth;
+            if (i < node.operands.size()) {
+                std::string q;
+                if (md_is_string(mod, node.operands[i], q)) {
+                    if (q == "air.depth_qualifier" && i + 1 < node.operands.size()) {
+                        ++i;
+                        md_is_string(mod, node.operands[i], q);
+                    }
+                    if (q == "greater" || q == "air.depth_greater") {
+                        out.depth_qualifier = AirDepthQualifier::Greater;
+                        ++i;
+                    } else if (q == "less" || q == "air.depth_less") {
+                        out.depth_qualifier = AirDepthQualifier::Less;
+                        ++i;
+                    } else if (q == "any" || q == "air.depth_any") {
+                        out.depth_qualifier = AirDepthQualifier::Any;
+                        ++i;
+                    }
+                }
+            }
+        } else if (key == "air.depth_qualifier") {
+            std::string q;
+            if (i < node.operands.size() && md_is_string(mod, node.operands[i], q)) {
+                if (q == "greater" || q == "air.depth_greater")
+                    out.depth_qualifier = AirDepthQualifier::Greater;
+                else if (q == "less" || q == "air.depth_less")
+                    out.depth_qualifier = AirDepthQualifier::Less;
+                else
+                    out.depth_qualifier = AirDepthQualifier::Any;
+                ++i;
+            }
         } else if (key == "air.stencil") {
             out.kind = AirOutputKind::Stencil;
         } else if (key == "air.sample_mask") {
@@ -548,8 +578,15 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 }
             }
         }
-        // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size)
+        // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size / early_fragment_tests)
         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
+            std::string direct_tag;
+            if (md_is_string(mod, entry_md->operands[k], direct_tag)) {
+                if (direct_tag == "air.early_fragment_tests") {
+                    ep.early_fragment_tests = true;
+                }
+                continue;
+            }
             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
             std::string tag;
@@ -568,6 +605,8 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
                     }
+                } else if (tag == "air.early_fragment_tests") {
+                    ep.early_fragment_tests = true;
                 }
             }
         }

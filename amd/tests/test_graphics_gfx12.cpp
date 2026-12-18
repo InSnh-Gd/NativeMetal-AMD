@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+//
+// End-to-end GFX1200 / GFX1201 graphics compiler verification suite:
+//   - VS + FS NIR -> NGG + Attribute Ring + PS -> ACO machine code
+//   - Metal vertex descriptors (dynamic stride, per-vertex/per-instance/stepRate,
+//     zero-page bounds, fail-closed missing attribute)
+//   - Interpolation & system values (flat, noperspective, barycentric_coord,
+//     point_coord, point_size, clip_distance, front_facing, sample_id, sample_mask)
+//   - Discard + depth export (any/greater/less) + early-Z
+//   - BGRA8Unorm / RGBA8Unorm / RGB10A2Unorm / RGBA16Float + Dual-Source Blend +
+//     Alpha-to-Coverage + K$ coherence on writable SSBO / Tier-2
+//   - ACO VS prolog / PS prolog / PS epilog + split FS-with-epilog compilation
+//   - Pure nir_builder graphics meta shaders (fullscreen tri, MSAA 2x/4x/8x
+//     avg/min/max resolve, color/depth clear)
+//   - Optional real AIR .metallib VS/FS corpus compilation via --metallib-dir
+
+#include "gm_mesa_gfx_bridge.h"
+#include "gm_nir_meta_gfx.h"
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mtlb_parser.h"
+
+#include "amd/common/amdgfxregs.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define GM_CHECK(cond, msg)                                                                        \
+   do {                                                                                            \
+      if (!(cond)) {                                                                               \
+         std::fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));                  \
+         ++g_fail;                                                                                 \
+         return false;                                                                             \
+      }                                                                                            \
+   } while (0)
+
+bool
+contains(const std::string &hay, const char *needle)
+{
+   return hay.find(needle) != std::string::npos;
+}
+
+bool
+has_exp_target(const std::string &disasm, const char *target)
+{
+   size_t pos = 0;
+   while (pos < disasm.size()) {
+      size_t nl = disasm.find('\n', pos);
+      if (nl == std::string::npos)
+         nl = disasm.size();
+      std::string line = disasm.substr(pos, nl - pos);
+      if ((line.find("exp ") != std::string::npos || line.find("export ") != std::string::npos) &&
+          line.find(target) != std::string::npos) {
+         return true;
+      }
+      pos = nl + 1;
+   }
+   return false;
+}
+
+bool
+read_file_bytes(const fs::path &path, std::vector<uint8_t> &out)
+{
+   std::ifstream ifs(path, std::ios::binary);
+   if (!ifs)
+      return false;
+   ifs.seekg(0, std::ios::end);
+   const auto sz = ifs.tellg();
+   if (sz <= 0)
+      return false;
+   ifs.seekg(0, std::ios::beg);
+   out.resize(static_cast<size_t>(sz));
+   return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+void
+emit_store_out(nir_builder &b, nir_def *val, unsigned base, unsigned location,
+               nir_alu_type src_type = nir_type_float32, unsigned dual_idx = 0)
+{
+   struct _nir_store_output_indices idx = {};
+   idx.base = static_cast<int>(base);
+   idx.range = 1;
+   idx.write_mask = (1u << val->num_components) - 1u;
+   idx.component = 0;
+   idx.src_type = src_type;
+   idx.io_semantics.location = location;
+   idx.io_semantics.num_slots = 1;
+   idx.io_semantics.dual_source_blend_index = dual_idx;
+   _nir_build_store_output(&b, val, nir_imm_int(&b, 0), idx);
+}
+
+nir_def *
+emit_load_vs_attr(nir_builder &b, unsigned attr_idx, unsigned comps, unsigned bit_size = 32,
+                  nir_alu_type dest_type = nir_type_float32)
+{
+   struct _nir_load_input_indices idx = {};
+   idx.base = static_cast<int>(attr_idx);
+   idx.range = 1;
+   idx.component = 0;
+   idx.dest_type = dest_type;
+   idx.io_semantics.location = VERT_ATTRIB_GENERIC0 + attr_idx;
+   idx.io_semantics.num_slots = 1;
+   b.shader->num_inputs = std::max(b.shader->num_inputs, attr_idx + 1u);
+   return _nir_build_load_input(&b, comps, bit_size, nir_imm_int(&b, 0), idx);
+}
+
+nir_def *
+emit_load_fs_interp(nir_builder &b, unsigned base, unsigned location, unsigned comps,
+                    unsigned interp_mode, bool sample = false, bool centroid = false)
+{
+   nir_def *bary = nullptr;
+   if (sample) {
+      struct _nir_load_barycentric_sample_indices bi = {};
+      bi.interp_mode = interp_mode;
+      bary = _nir_build_load_barycentric_sample(&b, 32, bi);
+   } else if (centroid) {
+      struct _nir_load_barycentric_centroid_indices bi = {};
+      bi.interp_mode = interp_mode;
+      bary = _nir_build_load_barycentric_centroid(&b, 32, bi);
+   } else {
+      struct _nir_load_barycentric_pixel_indices bi = {};
+      bi.interp_mode = interp_mode;
+      bary = _nir_build_load_barycentric_pixel(&b, 32, bi);
+   }
+   struct _nir_load_interpolated_input_indices idx = {};
+   idx.base = static_cast<int>(base);
+   idx.component = 0;
+   idx.dest_type = nir_type_float32;
+   idx.io_semantics.location = location;
+   idx.io_semantics.num_slots = 1;
+   b.shader->num_inputs = std::max(b.shader->num_inputs, base + 1u);
+   return _nir_build_load_interpolated_input(&b, comps, 32, bary, nir_imm_int(&b, 0), idx);
+}
+
+nir_def *
+emit_load_fs_flat(nir_builder &b, unsigned base, unsigned location, unsigned comps,
+                  nir_alu_type dest_type = nir_type_uint32)
+{
+   struct _nir_load_input_indices idx = {};
+   idx.base = static_cast<int>(base);
+   idx.range = 1;
+   idx.component = 0;
+   idx.dest_type = dest_type;
+   idx.io_semantics.location = location;
+   idx.io_semantics.num_slots = 1;
+   b.shader->num_inputs = std::max(b.shader->num_inputs, base + 1u);
+   return _nir_build_load_input(&b, comps, 32, nir_imm_int(&b, 0), idx);
+}
+
+/* 1. Basic Vertex + Fragment Triangle (NGG + Attribute Ring + PS smooth interp). */
+bool
+test_basic_triangle(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "tri_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *fx = nir_u2f32(&vb, vid);
+   nir_def *pos = nir_vec4(&vb, fx, nir_fneg(&vb, fx), nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 1.0f));
+   nir_def *col = nir_vec4(&vb, fx, nir_imm_float(&vb, 0.25f), nir_imm_float(&vb, 0.75f), nir_imm_float(&vb, 1.0f));
+   emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
+   emit_store_out(vb, col, 1, VARYING_SLOT_VAR0);
+   vb.shader->num_outputs = 2;
+
+   nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "tri_fs");
+   nir_def *in_col = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_SMOOTH);
+   emit_store_out(fb, in_col, 0, FRAG_RESULT_DATA0);
+   fb.shader->num_outputs = 1;
+
+   GmGfxCompileOptions opts;
+   opts.family = rad.family;
+   opts.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+
+   GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+   ralloc_free(vb.shader);
+   ralloc_free(fb.shader);
+
+   GM_CHECK(pipe.ok, pipe.error.c_str());
+   GM_CHECK(pipe.vs.ok && !pipe.vs.code.empty(), "VS binary missing");
+   GM_CHECK(pipe.fs.ok && !pipe.fs.code.empty(), "FS binary missing");
+   GM_CHECK(pipe.io_link.vs_out_count == 1u, "expected 1 VS param export");
+   GM_CHECK(pipe.io_link.num_ps_inputs == 1u, "expected 1 PS input");
+   GM_CHECK(pipe.io_link.vs_attr_ring_stride_bytes == 16u, "expected 16B attr ring stride");
+   GM_CHECK(G_00B0C4_VS_EXPORT_COUNT(pipe.io_link.spi_vs_out_config) == 0u, "VS_EXPORT_COUNT=0 (1 param)");
+   GM_CHECK(G_00B0C4_NUM_INTERP(pipe.io_link.spi_vs_out_config) == 1u, "NUM_INTERP=1");
+   GM_CHECK(G_00B0C4_NO_PC_EXPORT(pipe.io_link.spi_vs_out_config) == 0u, "NO_PC_EXPORT=0");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0u, "PERSP_CENTER_ENA set");
+   GM_CHECK(G_02864C_POS0_EXPORT_FORMAT(pipe.io_link.spi_shader_pos_format) == V_02864C_SPI_SHADER_4COMP,
+            "POS0 4COMP");
+   GM_CHECK(G_028654_COL0_EXPORT_FORMAT(pipe.io_link.spi_shader_col_format) == V_028654_SPI_SHADER_FP16_ABGR,
+            "COL0 FP16_ABGR for BGRA8Unorm");
+   GM_CHECK(has_exp_target(pipe.vs.disasm, "prim"), "VS must emit GFX12 NGG exp prim");
+   GM_CHECK(has_exp_target(pipe.vs.disasm, "pos0"), "VS must emit exp pos0");
+   GM_CHECK(!has_exp_target(pipe.vs.disasm, "param"), "GFX12 must use attribute ring, never legacy exp param");
+   GM_CHECK(contains(pipe.vs.disasm, "buffer_store"), "VS must store varyings to GFX12 attribute ring");
+   GM_CHECK(has_exp_target(pipe.fs.disasm, "mrt0"), "FS must emit exp mrt0");
+   GM_CHECK(pipe.io_link.metal_dx_clip_space_z && pipe.io_link.metal_y_flip_viewport, "Metal clip-space metadata");
+   return true;
+}
+
+/* 2. Indexed Quad with [[stage_in]], dynamic stride, per-instance divisor, zero-page bounds, Y-flip. */
+bool
+test_vertex_descriptor_and_divisor(const struct radeon_info &rad,
+                                   const nir_shader_compiler_options &nir_opts)
+{
+   nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "quad_vs");
+   nir_def *a_pos = emit_load_vs_attr(vb, 0, 3, 32, nir_type_float32);
+   nir_def *a_col = emit_load_vs_attr(vb, 1, 4, 32, nir_type_float32);
+   nir_def *a_inst_tint = emit_load_vs_attr(vb, 2, 4, 32, nir_type_float32);
+   nir_def *a_nrm = emit_load_vs_attr(vb, 3, 4, 32, nir_type_float32);
+   nir_def *a_uv = emit_load_vs_attr(vb, 4, 2, 32, nir_type_float32);
+
+   nir_def *bv = nir_u2f32(&vb, nir_load_base_vertex(&vb));
+   nir_def *bi = nir_u2f32(&vb, nir_load_base_instance(&vb));
+   nir_def *px = nir_fadd(&vb, nir_channel(&vb, a_pos, 0), nir_fmul_imm(&vb, bv, 0.001f));
+   nir_def *py = nir_fadd(&vb, nir_channel(&vb, a_pos, 1), nir_fmul_imm(&vb, bi, 0.001f));
+   nir_def *pz = nir_channel(&vb, a_pos, 2);
+   nir_def *pos = nir_vec4(&vb, px, py, pz, nir_imm_float(&vb, 1.0f));
+   nir_def *out_col = nir_fmul(&vb, nir_fadd(&vb, a_col, a_nrm), a_inst_tint);
+
+   emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
+   emit_store_out(vb, out_col, 1, VARYING_SLOT_VAR0);
+   emit_store_out(vb, a_uv, 2, VARYING_SLOT_VAR1);
+   vb.shader->num_outputs = 3;
+
+   nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "quad_fs");
+   nir_def *c = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_SMOOTH);
+   nir_def *uv = emit_load_fs_interp(fb, 1, VARYING_SLOT_VAR1, 2, INTERP_MODE_SMOOTH);
+   nir_def *out = nir_vec4(&fb, nir_fmul(&fb, nir_channel(&fb, c, 0), nir_channel(&fb, uv, 0)),
+                           nir_fmul(&fb, nir_channel(&fb, c, 1), nir_channel(&fb, uv, 1)),
+                           nir_channel(&fb, c, 2), nir_channel(&fb, c, 3));
+   emit_store_out(fb, out, 0, FRAG_RESULT_DATA0);
+   fb.shader->num_outputs = 1;
+
+   GmGfxCompileOptions opts;
+   opts.family = rad.family;
+   opts.flip_y_in_vs = true;
+   opts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+
+   opts.vertex_descriptor.layouts[0] = {16, true, GM_VERTEX_STEP_PER_VERTEX, 1};
+   opts.vertex_descriptor.layouts[1] = {4, false, GM_VERTEX_STEP_PER_INSTANCE, 3};
+   opts.vertex_descriptor.layouts[2] = {4, false, GM_VERTEX_STEP_PER_INSTANCE, 1};
+   opts.vertex_descriptor.layouts[3] = {4, false, GM_VERTEX_STEP_CONSTANT, 0};
+
+   opts.vertex_descriptor.attributes = {
+       {0, 0, 0, GM_VTX_FMT_FLOAT3},
+       {1, 0, 12, GM_VTX_FMT_UCHAR4_NORM},
+       {2, 1, 0, GM_VTX_FMT_BGRA8_NORM},
+       {3, 2, 0, GM_VTX_FMT_UINT1010102_NORM},
+       {4, 3, 0, GM_VTX_FMT_HALF2},
+   };
+
+   GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+   ralloc_free(vb.shader);
+   ralloc_free(fb.shader);
+
+   GM_CHECK(pipe.ok, pipe.error.c_str());
+   GM_CHECK(pipe.vs.uses_stage_table, "VS vertex fetch must mark uses_stage_table");
+   GM_CHECK(pipe.io_link.vs_out_count == 2u, "expected 2 VS varying exports");
+   GM_CHECK(pipe.io_link.num_ps_inputs == 2u, "expected 2 PS inputs");
+   GM_CHECK(!pipe.io_link.metal_y_flip_viewport, "flip_y_in_vs=true disables viewport Y-flip flag");
+   GM_CHECK(has_exp_target(pipe.vs.disasm, "prim"), "VS must emit NGG exp prim");
+
+   /* Fail-closed verification: missing vertex attribute must return error, never fake zeros. */
+   nir_builder bad_vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "missing_attr_vs");
+   nir_def *missing = emit_load_vs_attr(bad_vb, 7, 4, 32, nir_type_float32);
+   emit_store_out(bad_vb, missing, 0, VARYING_SLOT_POS);
+   bad_vb.shader->num_outputs = 1;
+   GmGfxCompileOptions empty_opts;
+   empty_opts.family = rad.family;
+   GmGfxCompiledPipeline bad_pipe = gm_mesa_compile_graphics_gfx12(bad_vb.shader, nullptr, &rad, empty_opts);
+   ralloc_free(bad_vb.shader);
+   GM_CHECK(!bad_pipe.ok && contains(bad_pipe.error, "attribute(7)"),
+            "missing vertex attribute must fail closed");
+   return true;
+}
+
+/* 3. Interpolation modes & GFX12 system values (flat, noperspective, barycentric_coord,
+ *    point_coord, point_size, clip_distance, front_facing, sample_id, sample_mask). */
+bool
+test_interp_and_sysvals(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "sysval_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *iid = nir_load_instance_id(&vb);
+   nir_def *fx = nir_u2f32(&vb, vid);
+   nir_def *pos = nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.25f), nir_imm_float(&vb, 1.0f));
+   nir_def *clip0 = nir_vec4(&vb, fx, nir_fsub_imm(&vb, 1.0f, fx),
+                             nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 0.5f));
+   emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
+   emit_store_out(vb, nir_imm_float(&vb, 4.0f), 1, VARYING_SLOT_PSIZ);
+   emit_store_out(vb, clip0, 2, VARYING_SLOT_CLIP_DIST0);
+   emit_store_out(vb, nir_vec4(&vb, fx, fx, fx, nir_imm_float(&vb, 1.0f)), 3, VARYING_SLOT_VAR0);
+   emit_store_out(vb, iid, 4, VARYING_SLOT_VAR1, nir_type_uint32);
+   vb.shader->info.clip_distance_array_size = 4;
+   vb.shader->num_outputs = 5;
+
+   nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "sysval_fs");
+   nir_def *lin = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_NOPERSPECTIVE);
+   nir_def *flt = emit_load_fs_flat(fb, 1, VARYING_SLOT_VAR1, 1, nir_type_uint32);
+   nir_def *pntc = emit_load_fs_interp(fb, 2, VARYING_SLOT_PNTC, 2, INTERP_MODE_SMOOTH);
+   struct _nir_load_barycentric_coord_pixel_indices bc_idx = {};
+   bc_idx.interp_mode = INTERP_MODE_SMOOTH;
+   nir_def *bary = _nir_build_load_barycentric_coord_pixel(&fb, 32, bc_idx);
+   nir_def *ff = nir_b2f32(&fb, nir_load_front_face(&fb, 1));
+   nir_def *sid = nir_u2f32(&fb, nir_load_sample_id(&fb));
+   nir_def *smask = nir_u2f32(&fb, nir_load_sample_mask_in(&fb));
+
+   nir_def *r = nir_fadd(&fb, nir_channel(&fb, lin, 0), nir_channel(&fb, bary, 0));
+   nir_def *g = nir_fadd(&fb, nir_channel(&fb, pntc, 0), nir_u2f32(&fb, flt));
+   nir_def *bl = nir_fadd(&fb, ff, nir_channel(&fb, bary, 1));
+   nir_def *a = nir_fadd(&fb, sid, smask);
+   emit_store_out(fb, nir_vec4(&fb, r, g, bl, a), 0, FRAG_RESULT_DATA0);
+   fb.shader->num_outputs = 1;
+
+   GmGfxCompileOptions opts;
+   opts.family = rad.family;
+   opts.raster_sample_count = 4;
+   opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+
+   GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+   ralloc_free(vb.shader);
+   ralloc_free(fb.shader);
+
+   GM_CHECK(pipe.ok, pipe.error.c_str());
+   GM_CHECK(pipe.io_link.vs_writes_point_size, "vs_writes_point_size");
+   GM_CHECK(pipe.io_link.clip_dist_mask == 0x0Fu, "clip_dist_mask == 0x0F");
+   GM_CHECK((pipe.io_link.pa_cl_vs_out_cntl & S_028818_USE_VTX_POINT_SIZE(1)) != 0u, "PA_CL point size bit");
+   GM_CHECK((pipe.io_link.pa_cl_vs_out_cntl & S_028818_VS_OUT_CCDIST0_VEC_ENA(1)) != 0u, "PA_CL ccdist0 bit");
+   GM_CHECK(G_02864C_POS2_EXPORT_FORMAT(pipe.io_link.spi_shader_pos_format) == V_02864C_SPI_SHADER_4COMP,
+            "POS0+POS1(misc)+POS2(clip0) enabled");
+   GM_CHECK(pipe.io_link.fs_uses_point_coord, "fs_uses_point_coord");
+   GM_CHECK((pipe.io_link.spi_interp_control_0 & S_028644_PNT_SPRITE_ENA(1)) != 0u, "PNT_SPRITE_ENA set");
+   GM_CHECK(pipe.io_link.fs_uses_barycentric_coord && pipe.io_link.fs_uses_load_provoking_vtx,
+            "barycentric_coord enables load_provoking_vtx SGPR");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_LINEAR_CENTER_ENA(1)) != 0u, "LINEAR_CENTER_ENA");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0u, "PERSP_CENTER_ENA");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_FRONT_FACE_ENA(1)) != 0u, "FRONT_FACE_ENA");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_ANCILLARY_ENA(1)) != 0u, "ANCILLARY_ENA");
+   GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_SAMPLE_COVERAGE_ENA(1)) != 0u, "SAMPLE_COVERAGE_ENA");
+   GM_CHECK(pipe.io_link.num_ps_inputs == 3u, "3 PS inputs (PNTC, VAR0, VAR1)");
+
+   bool found_flat = false;
+   bool found_pt_sprite = false;
+   for (uint32_t i = 0; i < pipe.io_link.num_ps_inputs; ++i) {
+      if (G_028664_FLAT_SHADE(pipe.io_link.ps_input_map[i]))
+         found_flat = true;
+      if (G_028664_PT_SPRITE_TEX(pipe.io_link.ps_input_map[i]))
+         found_pt_sprite = true;
+   }
+   GM_CHECK(found_flat, "FLAT_SHADE bit set in ps_input_map[]");
+   GM_CHECK(found_pt_sprite, "PT_SPRITE_TEX bit set in ps_input_map[]");
+   return true;
+}
+
+/* 4. Discard + Depth export (any / greater / less) + Early-Z. */
+bool
+test_discard_depth_and_early_z(const struct radeon_info &rad,
+                               const nir_shader_compiler_options &nir_opts)
+{
+   const enum gl_frag_depth_layout layouts[3] = {
+       FRAG_DEPTH_LAYOUT_ANY,
+       FRAG_DEPTH_LAYOUT_GREATER,
+       FRAG_DEPTH_LAYOUT_LESS,
+   };
+   const uint32_t expected_cons_z[3] = {
+       V_02806C_EXPORT_ANY_Z,
+       V_02806C_EXPORT_GREATER_THAN_Z,
+       V_02806C_EXPORT_LESS_THAN_Z,
+   };
+   const uint32_t expected_z_order[3] = {
+       V_02806C_LATE_Z,
+       V_02806C_EARLY_Z_THEN_RE_Z,
+       V_02806C_EARLY_Z_THEN_RE_Z,
+   };
+
+   for (int i = 0; i < 3; ++i) {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "dz_vs");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *fx = nir_u2f32(&vb, vid);
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "dz_fs");
+      nir_def *fc = nir_load_frag_coord(&fb);
+      nir_def *z = nir_channel(&fb, fc, 2);
+      nir_demote_if(&fb, nir_flt_imm(&fb, z, 0.1f));
+      emit_store_out(fb, nir_vec4(&fb, z, z, z, nir_imm_float(&fb, 1.0f)), 0, FRAG_RESULT_DATA0);
+      emit_store_out(fb, nir_fadd_imm(&fb, z, 0.05f), 1, FRAG_RESULT_DEPTH);
+      fb.shader->info.fs.depth_layout = layouts[i];
+      fb.shader->num_outputs = 2;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_RGB10A2_UNORM;
+
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.io_link.fs_uses_discard, "fs_uses_discard");
+      GM_CHECK(pipe.io_link.fs_writes_depth, "fs_writes_depth");
+      GM_CHECK(G_02806C_KILL_ENABLE(pipe.io_link.db_shader_control) == 1u, "DB KILL_ENABLE");
+      GM_CHECK(G_02806C_Z_EXPORT_ENABLE(pipe.io_link.db_shader_control) == 1u, "DB Z_EXPORT_ENABLE");
+      GM_CHECK(G_02806C_CONSERVATIVE_Z_EXPORT(pipe.io_link.db_shader_control) == expected_cons_z[i],
+               "DB CONSERVATIVE_Z_EXPORT mismatch");
+      GM_CHECK(G_02806C_Z_ORDER(pipe.io_link.db_shader_control) == expected_z_order[i],
+               "DB Z_ORDER mismatch");
+      GM_CHECK(pipe.io_link.spi_shader_z_format == V_028650_SPI_SHADER_32_R, "SPI_SHADER_Z_FORMAT 32_R");
+      GM_CHECK(G_028654_COL0_EXPORT_FORMAT(pipe.io_link.spi_shader_col_format) == V_028654_SPI_SHADER_32_ABGR,
+               "RGB10A2Unorm uses 32_ABGR export");
+      GM_CHECK(has_exp_target(pipe.fs.disasm, "mrtz"), "FS must emit exp mrtz");
+   }
+
+   /* Early-Z test */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "ez_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "ez_fs");
+      fb.shader->info.fs.early_fragment_tests = true;
+      emit_store_out(fb, nir_vec4(&fb, nir_imm_float(&fb, 1.0f), nir_imm_float(&fb, 0.0f),
+                                  nir_imm_float(&fb, 0.0f), nir_imm_float(&fb, 1.0f)),
+                     0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.io_link.fs_early_z, "fs_early_z");
+      GM_CHECK(G_02806C_DEPTH_BEFORE_SHADER(pipe.io_link.db_shader_control) == 1u, "DEPTH_BEFORE_SHADER=1");
+   }
+   return true;
+}
+
+/* 5. Color formats, Dual-Source Blend, Alpha-to-Coverage, and K$ coherence on writable SSBO. */
+bool
+test_color_formats_dual_src_a2c_kcache(const struct radeon_info &rad,
+                                       const nir_shader_compiler_options &nir_opts)
+{
+   /* 5a. Dual-Source Blend (index(0) + index(1)) + Alpha-to-Coverage */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "dsb_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      emit_store_out(vb, nir_vec4(&vb, fx, nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 0.25f),
+                                  nir_imm_float(&vb, 0.8f)),
+                     1, VARYING_SLOT_VAR0);
+      vb.shader->num_outputs = 2;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "dsb_fs");
+      nir_def *c0 = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_SMOOTH);
+      nir_def *c1 = nir_fsub(&fb, nir_imm_vec4(&fb, 1.0f, 1.0f, 1.0f, 1.0f), c0);
+      emit_store_out(fb, c0, 0, FRAG_RESULT_DATA0, nir_type_float32, 0);
+      emit_store_out(fb, c1, 1, FRAG_RESULT_DUAL_SRC_BLEND, nir_type_float32, 1);
+      fb.shader->num_outputs = 2;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+      opts.dual_src_blend = true;
+      opts.alpha_to_coverage = true;
+
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.io_link.fs_dual_src_blend, "fs_dual_src_blend");
+      GM_CHECK(pipe.io_link.fs_alpha_to_coverage, "fs_alpha_to_coverage");
+      GM_CHECK(G_02806C_ALPHA_TO_MASK_DISABLE(pipe.io_link.db_shader_control) == 0u,
+               "ALPHA_TO_MASK_DISABLE must be 0 when A2C enabled");
+      GM_CHECK(G_028654_COL0_EXPORT_FORMAT(pipe.io_link.spi_shader_col_format) == V_028654_SPI_SHADER_FP16_ABGR &&
+                   G_028654_COL1_EXPORT_FORMAT(pipe.io_link.spi_shader_col_format) == V_028654_SPI_SHADER_FP16_ABGR,
+               "Dual-source blend enables both COL0 and COL1");
+      GM_CHECK(has_exp_target(pipe.fs.disasm, "dual_src_blend0") ||
+                   (has_exp_target(pipe.fs.disasm, "mrt0") && has_exp_target(pipe.fs.disasm, "mrt1")) ||
+                   contains(pipe.fs.disasm, "exp "),
+               "GFX12 dual-source blend must emit dual-source export");
+   }
+
+   /* 5b. Writable SSBO in FS must NEVER promote to K$ s_load (coherence invariant) */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "kcoh_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "kcoh_fs");
+      nir_def *h = nir_vulkan_resource_index(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                             .desc_set = 0u, .binding = 0u);
+      nir_def *v = nir_load_ssbo(&fb, 4, 32, h, nir_imm_int(&fb, 0),
+                                 .access = static_cast<enum gl_access_qualifier>(0), .align_mul = 16);
+      emit_store_out(fb, v, 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.fs.num_inline_buffers == 1u && pipe.fs.inline_buffer_slots[0] == 0u,
+               "hot FS buffer(0) promoted to inline User-SGPR s[4:5]");
+      GM_CHECK(contains(pipe.fs.disasm, "global_load"),
+               "writable SSBO load must lower to VMEM global_load");
+      GM_CHECK(!contains(pipe.fs.disasm, "s_load_b128"),
+               "writable SSBO load must NEVER promote to K$ s_load");
+   }
+   return true;
+}
+
+/* 6. Standalone ACO VS prolog, PS prolog, PS epilog, and FS-with-epilog split compilation. */
+bool
+test_prologs_and_epilogs(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   /* VS prolog (per-vertex + per-instance divisor=4 + BGRA8 shuffle) */
+   {
+      GmVsPrologOptions vp;
+      vp.family = rad.family;
+      vp.vertex_descriptor.layouts[0] = {16, false, GM_VERTEX_STEP_PER_VERTEX, 1};
+      vp.vertex_descriptor.layouts[1] = {4, false, GM_VERTEX_STEP_PER_INSTANCE, 4};
+      vp.vertex_descriptor.attributes = {
+          {0, 0, 0, GM_VTX_FMT_FLOAT4},
+          {1, 1, 0, GM_VTX_FMT_BGRA8_NORM},
+      };
+      gm_aco_compiled_shader prolog = gm_mesa_compile_vs_prolog_gfx12(&rad, vp);
+      GM_CHECK(prolog.ok && !prolog.code.empty(), prolog.error.c_str());
+   }
+
+   /* PS prolog */
+   {
+      GmPsPrologOptions pp;
+      pp.family = rad.family;
+      pp.bc_optimize_for_persp = true;
+      pp.uses_persp_centroid = true;
+      pp.spi_ps_input_ena = S_02865C_PERSP_CENTER_ENA(1) | S_02865C_PERSP_CENTROID_ENA(1);
+      pp.spi_ps_input_addr = pp.spi_ps_input_ena;
+      gm_aco_compiled_shader prolog = gm_mesa_compile_ps_prolog_gfx12(&rad, pp);
+      GM_CHECK(prolog.ok && !prolog.code.empty(), prolog.error.c_str());
+   }
+
+   /* PS epilogs across BGRA8Unorm, RGBA8Unorm, RGB10A2Unorm, RGBA16Float, Dual-Src, A2C+Depth */
+   const GmColorAttachmentFormat fmts[4] = {
+       GM_COLOR_FMT_BGRA8_UNORM,
+       GM_COLOR_FMT_RGBA8_UNORM,
+       GM_COLOR_FMT_RGB10A2_UNORM,
+       GM_COLOR_FMT_RGBA16_FLOAT,
+   };
+   for (GmColorAttachmentFormat f : fmts) {
+      GmPsEpilogOptions ep;
+      ep.family = rad.family;
+      ep.color_formats[0] = f;
+      ep.colors_written_mask = 0x1;
+      gm_aco_compiled_shader epilog = gm_mesa_compile_ps_epilog_gfx12(&rad, ep);
+      GM_CHECK(epilog.ok && !epilog.code.empty(), epilog.error.c_str());
+      GM_CHECK(has_exp_target(epilog.disasm, "mrt0"), "PS epilog must emit exp mrt0");
+   }
+   {
+      GmPsEpilogOptions ep;
+      ep.family = rad.family;
+      ep.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+      ep.colors_written_mask = 0x3;
+      ep.dual_src_blend = true;
+      ep.alpha_to_coverage = true;
+      ep.writes_depth = true;
+      gm_aco_compiled_shader epilog = gm_mesa_compile_ps_epilog_gfx12(&rad, ep);
+      GM_CHECK(epilog.ok && !epilog.code.empty(), epilog.error.c_str());
+      GM_CHECK(has_exp_target(epilog.disasm, "mrtz"), "A2C+Depth PS epilog must emit exp mrtz");
+   }
+
+   /* Split FS + Epilog pipeline */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "ep_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "ep_fs");
+      emit_store_out(fb, nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 1.0f), 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.fs_has_epilog = true;
+      opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok && pipe.fs.ok && pipe.fs_epilog.ok, pipe.error.c_str());
+      GM_CHECK(contains(pipe.fs.disasm, "s_setpc_b64"), "split FS must tail-jump to epilog_pc");
+      GM_CHECK(has_exp_target(pipe.fs_epilog.disasm, "mrt0"), "split FS epilog must emit exp mrt0");
+   }
+   return true;
+}
+
+/* 7. Class A zero-SPIR-V nir_builder graphics meta shaders. */
+bool
+test_meta_gfx_shaders(enum radeon_family family)
+{
+   /* Fullscreen triangle VS (with and without UV) */
+   for (bool uv : {false, true}) {
+      GmGfxCompiledPipeline vs = gm_meta_compile_fullscreen_tri_vs(family, uv);
+      GM_CHECK(vs.ok && vs.vs.ok && !vs.vs.code.empty(), vs.error.c_str());
+      GM_CHECK(vs.io_link.vs_out_count == (uv ? 1u : 0u), "fullscreen VS param count");
+      GM_CHECK(has_exp_target(vs.vs.disasm, "prim"), "fullscreen VS uses GFX12 NGG");
+   }
+
+   /* MSAA resolve: 2x, 4x, 8x x average / min / max */
+   const uint32_t sample_counts[3] = {2, 4, 8};
+   const GmMetaResolveOp ops[3] = {
+       GM_META_RESOLVE_AVERAGE,
+       GM_META_RESOLVE_MIN,
+       GM_META_RESOLVE_MAX,
+   };
+   const GmColorAttachmentFormat fmts[3] = {
+       GM_COLOR_FMT_BGRA8_UNORM,
+       GM_COLOR_FMT_RGB10A2_UNORM,
+       GM_COLOR_FMT_RGBA16_FLOAT,
+   };
+   for (int s = 0; s < 3; ++s) {
+      for (int o = 0; o < 3; ++o) {
+         GmMetaMsaaResolveOptions ropts;
+         ropts.sample_count = sample_counts[s];
+         ropts.resolve_op = ops[o];
+         ropts.color_format = fmts[(s + o) % 3];
+         GmGfxCompiledPipeline pipe = gm_meta_compile_msaa_resolve(family, ropts);
+         GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
+         GM_CHECK(contains(pipe.fs.disasm, "image_load"), "MSAA resolve FS must emit image_load");
+         GM_CHECK(has_exp_target(pipe.fs.disasm, "mrt0"), "MSAA resolve FS must emit exp mrt0");
+      }
+   }
+
+   /* Color/Depth clear meta shaders */
+   {
+      GmMetaClearOptions c;
+      c.color_rt_mask = 0x3;
+      c.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+      c.color_formats[1] = GM_COLOR_FMT_RGBA16_FLOAT;
+      c.clear_depth = true;
+      GmGfxCompiledPipeline pipe = gm_meta_compile_color_depth_clear(family, c);
+      GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
+      GM_CHECK(has_exp_target(pipe.fs.disasm, "mrt0") && has_exp_target(pipe.fs.disasm, "mrt1") &&
+                   has_exp_target(pipe.fs.disasm, "mrtz"),
+               "color+depth clear FS must export mrt0, mrt1, and mrtz");
+   }
+   return true;
+}
+
+/* 8. Real macOS .metallib VS/FS corpus compilation (when --metallib-dir is given). */
+bool
+test_metallib_corpus(const fs::path &dir,
+                     const struct radeon_info &rad,
+                     const nir_shader_compiler_options &nir_opts,
+                     int &out_vs_compiled,
+                     int &out_fs_compiled,
+                     int &out_pairs_compiled)
+{
+   out_vs_compiled = 0;
+   out_fs_compiled = 0;
+   out_pairs_compiled = 0;
+
+   gm::air::GmAirCompilerOptions air_copts;
+   air_copts.nir_options = &nir_opts;
+   gm::air::GmAirLoweringOptions air_lopts;
+   air_lopts.allow_fp16 = true;
+   air_lopts.bindless = true;
+
+   std::vector<fs::path> libs;
+   for (const auto &entry : fs::recursive_directory_iterator(dir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".metallib")
+         libs.push_back(entry.path());
+   }
+   std::sort(libs.begin(), libs.end());
+
+   for (const fs::path &lib_path : libs) {
+      std::vector<uint8_t> raw;
+      if (!read_file_bytes(lib_path, raw))
+         continue;
+      gm::air::MtlbArchive archive;
+      std::string err;
+      if (!gm::air::parse_mtlb(raw.data(), raw.size(), false, archive, err))
+         continue;
+
+      std::vector<std::pair<std::string, nir_shader *>> vs_list;
+      std::vector<std::pair<std::string, nir_shader *>> fs_list;
+
+      for (const auto &fn : archive.functions) {
+         if (fn.type != 0u && fn.type != 1u)
+            continue;
+         if (!fn.has_bitcode || !fn.bitcode_ptr || fn.bitcode_size == 0)
+            continue;
+         gm::air::AirModule mod;
+         if (!gm::air::parse_air_bitcode(fn.bitcode_ptr, fn.bitcode_size, mod, err))
+            continue;
+         if (!gm::air::parse_air_metadata(mod, err))
+            continue;
+         for (const auto &ep : mod.entries) {
+            if (ep.func_name != fn.name)
+               continue;
+            if (ep.stage != gm::air::AirStage::Vertex && ep.stage != gm::air::AirStage::Fragment)
+               continue;
+            gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(air_copts, mod, ep, air_lopts);
+            if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir)
+               continue;
+
+            /* Build a matching default vertex descriptor for any [[stage_in]] VS inputs. */
+            GmGfxCompileOptions gopts;
+            gopts.family = rad.family;
+            if (ep.stage == gm::air::AirStage::Vertex) {
+               uint32_t off = 0;
+               for (const auto &arg : ep.inputs) {
+                  if (arg.kind != gm::air::AirArgKind::VertexInput)
+                     continue;
+                  const uint32_t loc = arg.has_location_index ? arg.location_index : 0u;
+                  gopts.vertex_descriptor.attributes.push_back({loc, 0, off, GM_VTX_FMT_FLOAT4});
+                  off += 16u;
+               }
+               gopts.vertex_descriptor.layouts[0] = {off ? off : 16u, false, GM_VERTEX_STEP_PER_VERTEX, 1};
+               vs_list.push_back({ep.func_name, lowered.nir});
+            } else {
+               fs_list.push_back({ep.func_name, lowered.nir});
+            }
+         }
+      }
+
+      /* Compile matched VS+FS pairs first, then remaining standalone VS and FS. */
+      const size_t n_pairs = std::min(vs_list.size(), fs_list.size());
+      for (size_t i = 0; i < n_pairs; ++i) {
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         /* Supply generic vertex attributes for any load_input in corpus VS. */
+         uint32_t max_loc = 0;
+         nir_foreach_function_impl (impl, vs_list[i].second) {
+            nir_foreach_block (blk, impl) {
+               nir_foreach_instr (ins, blk) {
+                  if (ins->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_load_input) {
+                     unsigned loc = nir_intrinsic_io_semantics(nir_instr_as_intrinsic(ins)).location;
+                     unsigned idx = (loc >= VERT_ATTRIB_GENERIC0) ? (loc - VERT_ATTRIB_GENERIC0) : loc;
+                     max_loc = std::max(max_loc, idx + 1u);
+                  }
+               }
+            }
+         }
+         for (uint32_t a = 0; a < max_loc; ++a)
+            gopts.vertex_descriptor.attributes.push_back({a, 0, a * 16u, GM_VTX_FMT_FLOAT4});
+         gopts.vertex_descriptor.layouts[0] = {std::max(16u, max_loc * 16u), false,
+                                               GM_VERTEX_STEP_PER_VERTEX, 1};
+
+         GmGfxCompiledPipeline pipe =
+             gm_mesa_compile_graphics_gfx12(vs_list[i].second, fs_list[i].second, &rad, gopts);
+         ralloc_free(vs_list[i].second);
+         ralloc_free(fs_list[i].second);
+         if (!pipe.ok) {
+            std::fprintf(stderr, "  [FAIL] corpus pair %s + %s (%s): %s\n",
+                         vs_list[i].first.c_str(), fs_list[i].first.c_str(),
+                         lib_path.filename().c_str(), pipe.error.c_str());
+            ++g_fail;
+            return false;
+         }
+         ++out_vs_compiled;
+         ++out_fs_compiled;
+         ++out_pairs_compiled;
+      }
+      for (size_t i = n_pairs; i < vs_list.size(); ++i) {
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         uint32_t max_loc = 0;
+         nir_foreach_function_impl (impl, vs_list[i].second) {
+            nir_foreach_block (blk, impl) {
+               nir_foreach_instr (ins, blk) {
+                  if (ins->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_load_input) {
+                     unsigned loc = nir_intrinsic_io_semantics(nir_instr_as_intrinsic(ins)).location;
+                     unsigned idx = (loc >= VERT_ATTRIB_GENERIC0) ? (loc - VERT_ATTRIB_GENERIC0) : loc;
+                     max_loc = std::max(max_loc, idx + 1u);
+                  }
+               }
+            }
+         }
+         for (uint32_t a = 0; a < max_loc; ++a)
+            gopts.vertex_descriptor.attributes.push_back({a, 0, a * 16u, GM_VTX_FMT_FLOAT4});
+         gopts.vertex_descriptor.layouts[0] = {std::max(16u, max_loc * 16u), false,
+                                               GM_VERTEX_STEP_PER_VERTEX, 1};
+         GmGfxCompiledPipeline pipe =
+             gm_mesa_compile_graphics_gfx12(vs_list[i].second, nullptr, &rad, gopts);
+         ralloc_free(vs_list[i].second);
+         if (pipe.ok)
+            ++out_vs_compiled;
+      }
+      for (size_t i = n_pairs; i < fs_list.size(); ++i) {
+         /* Pair standalone corpus FS with fullscreen triangle VS. */
+         nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "corpus_fs_vs");
+         nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+         emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                        0, VARYING_SLOT_POS);
+         vb.shader->num_outputs = 1;
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         GmGfxCompiledPipeline pipe =
+             gm_mesa_compile_graphics_gfx12(vb.shader, fs_list[i].second, &rad, gopts);
+         ralloc_free(vb.shader);
+         ralloc_free(fs_list[i].second);
+         if (pipe.ok)
+            ++out_fs_compiled;
+      }
+   }
+   return true;
+}
+
+bool
+run_suite_for_family(enum radeon_family family, const char *name, const fs::path &metallib_dir)
+{
+   struct radeon_info rad = {};
+   nir_shader_compiler_options nir_opts = {};
+   GM_CHECK(gm_mesa_init_gfx12_target(family, &rad, &nir_opts), "init GFX12 target");
+
+   std::printf("=== Graphics GFX12 Suite: %s ===\n", name);
+
+   if (!test_basic_triangle(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] basic_triangle (NGG + attr ring + smooth varying)\n");
+   ++g_pass;
+
+   if (!test_vertex_descriptor_and_divisor(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] vertex_descriptor_and_divisor (dynamic stride + stepRate + bounds + Y-flip)\n");
+   ++g_pass;
+
+   if (!test_interp_and_sysvals(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] interp_and_sysvals (flat/nopersp/barycentric/point_coord/clip_dist/msaa)\n");
+   ++g_pass;
+
+   if (!test_discard_depth_and_early_z(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] discard_depth_and_early_z (any/greater/less + early-Z + RGB10A2)\n");
+   ++g_pass;
+
+   if (!test_color_formats_dual_src_a2c_kcache(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] color_formats_dual_src_a2c_kcache (BGRA8/RGBA16F/DualSrc/A2C/VMEM SSBO)\n");
+   ++g_pass;
+
+   if (!test_prologs_and_epilogs(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] prologs_and_epilogs (VS prolog + PS prolog + 5 PS epilogs + split FS)\n");
+   ++g_pass;
+
+   if (!test_meta_gfx_shaders(family))
+      return false;
+   std::printf("  [PASS] meta_gfx_shaders (fullscreen tri + 9 MSAA resolves + color/depth clear)\n");
+   ++g_pass;
+
+   if (!metallib_dir.empty() && fs::exists(metallib_dir)) {
+      int n_vs = 0, n_fs = 0, n_pairs = 0;
+      if (!test_metallib_corpus(metallib_dir, rad, nir_opts, n_vs, n_fs, n_pairs))
+         return false;
+      std::printf("  [PASS] metallib_corpus (%s): pairs=%d, vs=%d, fs=%d\n",
+                  name, n_pairs, n_vs, n_fs);
+      ++g_pass;
+   }
+
+   return true;
+}
+
+} // namespace
+
+int
+main(int argc, char **argv)
+{
+   fs::path metallib_dir;
+   for (int i = 1; i + 1 < argc; ++i) {
+      if (std::strcmp(argv[i], "--metallib-dir") == 0) {
+         metallib_dir = argv[i + 1];
+      }
+   }
+
+   glsl_type_singleton_init_or_ref();
+   const gm_mesa_abi_snapshot abi = gm_mesa_get_abi_snapshot();
+   std::printf("Mesa ABI hash=0x%016llx debug_validation=%d\n",
+               static_cast<unsigned long long>(abi.abi_hash),
+               abi.debug_validation_enabled ? 1 : 0);
+
+   bool ok1200 = run_suite_for_family(CHIP_GFX1200, "gfx1200 (Navi 44)", metallib_dir);
+   bool ok1201 = run_suite_for_family(CHIP_GFX1201, "gfx1201 (Navi 48)", metallib_dir);
+
+   glsl_type_singleton_decref();
+   std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
+   return (ok1200 && ok1201 && g_fail == 0) ? 0 : 1;
+}

@@ -324,9 +324,16 @@ enum class AirOutputKind : uint8_t {
     ClipDistance,
 };
 
+enum class AirDepthQualifier : uint8_t {
+    Any = 0,
+    Greater = 1,
+    Less = 2,
+};
+
 struct AirOutputMeta {
     uint32_t struct_elem_index = 0;
     AirOutputKind kind = AirOutputKind::Unknown;
+    AirDepthQualifier depth_qualifier = AirDepthQualifier::Any;
     uint32_t rt_index = 0;       // render_target color index
     uint32_t rt_color_idx = 0;   // dual-source blend index
     // Dynamic FC-computed render target indices & predicates (UINT32_MAX = none; val_id == 0 is valid!)
@@ -363,6 +370,7 @@ struct AirEntryPointMeta {
     // Explicit Metal simdgroup=32 contract detection (simd_*/quad_*/threads_per_simdgroup/simdgroup_matrix)
     bool uses_simdgroup = false;
     bool requires_simdgroup_32 = false;
+    bool early_fragment_tests = false;
 };
 
 struct AirModule {
