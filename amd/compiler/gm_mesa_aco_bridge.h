@@ -92,11 +92,45 @@ struct gm_mesa_abi_snapshot {
    size_t offsetof_glsl_type_cmat_desc;
 };
 
+static constexpr uint32_t kGmGfx12MaxInlineBuffers = 6u;
+static constexpr uint32_t kGmGfx12MaxUserSgprs = 16u;
+static constexpr uint32_t kGmStageTableGridSizeOffset = 400u;
+static constexpr uint32_t kGmStageTableTier2HeapCountOffset = 412u;
+static constexpr uint32_t kGmStageTableNumWorkgroupsOffset = 416u;
+
+/*
+ * GFX12 compute User-Data SGPR ABI (16 user SGPRs s[0..15]):
+ *   s[0:1]  : Stage Binding Table 64-bit GPU VA (always present)
+ *   s[2:3]  : Tier-2 Global Resource Heap 48-bit GPU VA + packed 16-bit heap count
+ *             (s[2] = VA[31:0], s[3][15:0] = VA[47:32], s[3][31:16] = count;
+ *              if count == 0, reads 32-bit count from Stage Table offset 412)
+ *   s[4:15] : Up to 6 inline 64-bit buffer VAs for hot buffer slots 0..5
+ *             (slot mapping reflected in inline_buffer_mask / inline_buffer_slots[6]).
+ * Hardware supplies workgroup IDs in TTMP9/TTMP7 and packed local IDs in v0.
+ */
+struct gm_gfx12_compute_args {
+   struct ac_shader_args ac = {};
+   struct ac_arg stage_table_va = {};
+   struct ac_arg tier2_heap_va = {};
+   struct ac_arg inline_buffer_vas[kGmGfx12MaxInlineBuffers] = {};
+   uint32_t inline_buffer_mask = 0;
+   uint8_t inline_buffer_slots[kGmGfx12MaxInlineBuffers] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+   uint8_t num_inline_buffers = 0;
+   uint8_t num_user_sgprs = 0;
+   bool uses_tg_size_sgpr = false;
+   bool uses_stage_table = false;
+   bool uses_tier2_heap = false;
+};
+
 struct gm_aco_compute_compile_options {
    enum radeon_family family = CHIP_GFX1200;
    bool requires_simdgroup_32 = false;
    bool gfx12_cs_divergent_wave32 = false;
    bool gfx12_cs_private_stack_opt = true;
+   bool partial_threadgroups = false;
+   bool enable_inline_buffer_sgprs = true;
+   uint32_t tier2_desc_heap_count = 0;
+   struct ac_arg stage_table_va_arg = {};
    bool record_asm = true;
    bool record_ir = false;
    unsigned num_inline_user_sgprs = 0;
@@ -106,12 +140,27 @@ struct gm_aco_compiled_shader {
    struct ac_shader_config config = {};
    unsigned wave_size = 0;
    uint32_t exec_size = 0;
+   /* Inline User-SGPR & ABI reflection metadata */
+   uint32_t inline_buffer_mask = 0;
+   uint8_t inline_buffer_slots[kGmGfx12MaxInlineBuffers] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+   uint8_t num_inline_buffers = 0;
+   uint8_t num_user_sgprs = 0;
+   bool uses_tg_size_sgpr = false;
+   bool uses_stage_table = false;
+   bool uses_tier2_heap = false;
+   /* Software partial_threadgroups reflection metadata (never hardware PARTIAL_TG_EN) */
+   bool uses_grid_tiles = false;
+   bool has_partial_tg_guard = false;
+   uint32_t lowered_workgroup_size[3] = {0, 0, 0};
    std::vector<uint32_t> code;
    std::string disasm;
    std::string ir;
    std::string error;
    bool ok = false;
 };
+
+using GmAcoComputeResult = gm_aco_compiled_shader;
+using GmAcoComputeOptions = gm_aco_compute_compile_options;
 
 /* Initialize a standalone radeon_info + NIR compiler options pair for GFX1200 / GFX1201. */
 bool gm_mesa_init_gfx12_target(enum radeon_family family,
@@ -142,11 +191,47 @@ unsigned gm_mesa_choose_compute_wave_size(nir_shader *nir,
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
 
 /*
- * Lower backend-neutral NIR resource handles (nir_intrinsic_vulkan_resource_index
- * + load_ssbo/store_ssbo/load_ubo) emitted by gm_air_to_nir into GFX12 global
- * memory accesses routed through the Stage Binding Table VA in `stage_table_va_arg`.
- * Preserves K$ coherence by never adding ACCESS_CAN_REORDER to device SSBO loads.
+ * Analyze whether a compute NIR shader is partition-oblivious (no shared memory,
+ * no barriers, no subgroup/quad ops, no local/workgroup-id or workgroup-size
+ * dependence) so ragged dispatches can run on fixed [256,1,1] grid tiles.
  */
+bool gm_mesa_is_partition_oblivious(const nir_shader *nir);
+
+/*
+ * Single-variant software partial_threadgroups lowering (never hardware PARTIAL_TG_EN):
+ * - Partition-oblivious (*out_uses_grid_tiles = true): sets [256,1,1] workgroup,
+ *   reconstructs 3D (gx,gy,gz) from dispatch_grid_dims in Stage Binding Table
+ *   (offset 400), and early-returns out-of-grid threads.
+ * - Partition-observing (*out_uses_grid_tiles = false): preserves nominal workgroup
+ *   size, predicates global side-effects/loads on active = (g < grid_dims), keeps
+ *   threadgroup_barrier() uniform/convergent, and masks subgroup ballots/reductions.
+ */
+bool gm_mesa_lower_partial_threadgroups(nir_shader *nir,
+                                        const struct ac_shader_args *args,
+                                        struct ac_arg stage_table_va_arg,
+                                        bool *out_uses_grid_tiles);
+
+/*
+ * Inspect a compute NIR shader and populate the GFX12 16-SGPR compute argument ABI
+ * (s[0:1] Stage Table, s[2:3] Tier-2 Heap, s[4:15] up to 6 inline buffer VAs).
+ */
+bool gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
+                                      const struct radeon_info *rad_info,
+                                      bool enable_inline_buffers,
+                                      gm_gfx12_compute_args *out_args);
+
+/*
+ * Lower backend-neutral NIR resource handles (nir_intrinsic_vulkan_resource_index
+ * + load_ssbo/store_ssbo/load_ubo/tex/bindless_image) emitted by gm_air_to_nir into
+ * GFX12 inline User-SGPRs (for inlined buffer slots 0..5), Tier-2 Global Resource
+ * Heap (s[2:3] with min(id, heap_count - 1) clamping), and Stage Binding Table
+ * (s[0:1]) accesses. Preserves K$ coherence by never adding ACCESS_CAN_REORDER to
+ * device SSBO or Tier-2 data loads.
+ */
+bool gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
+                                              const gm_gfx12_compute_args *gargs,
+                                              uint32_t tier2_desc_heap_count = 0);
+
 bool gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
                                            const struct ac_shader_args *args,
                                            struct ac_arg stage_table_va_arg);
@@ -159,6 +244,16 @@ gm_aco_compiled_shader gm_mesa_compile_compute_nir(
     nir_shader *nir,
     const struct radeon_info *rad_info,
     const struct ac_shader_args *args,
+    const gm_aco_compute_compile_options &opts);
+
+/*
+ * High-level GFX12 compute compilation entry point using the full 16-SGPR Inline
+ * User-SGPR ABI, optional software partial_threadgroups lowering, Tier-2 heap
+ * clamping, and complete GmAcoComputeResult reflection metadata.
+ */
+gm_aco_compiled_shader gm_mesa_compile_compute_nir_gfx12(
+    nir_shader *nir,
+    const struct radeon_info *rad_info,
     const gm_aco_compute_compile_options &opts);
 
 #endif /* GM_MESA_ACO_BRIDGE_H */

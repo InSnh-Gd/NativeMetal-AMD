@@ -757,6 +757,101 @@ public:
             b_.shader->info.api_subgroup_size = sg_sz;
         }
 
+        if (stage == MESA_SHADER_COMPUTE && opts_.partial_threadgroups) {
+            bool partition_oblivious =
+                !meta_.uses_shared_mem && !meta_.uses_subgroups && !meta_.requires_simdgroup_32 &&
+                b_.shader->info.shared_size == 0u && !b_.shader->info.cs.has_cooperative_matrix;
+            if (partition_oblivious) {
+                nir_foreach_variable_with_modes (var, b_.shader, nir_var_mem_shared) {
+                    (void)var;
+                    partition_oblivious = false;
+                    break;
+                }
+            }
+            if (partition_oblivious) {
+                nir_foreach_function_impl (impl, b_.shader) {
+                    nir_foreach_block (block, impl) {
+                        nir_foreach_instr (instr, block) {
+                            if (instr->type != nir_instr_type_intrinsic) continue;
+                            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                                case nir_intrinsic_load_local_invocation_id:
+                                case nir_intrinsic_load_local_invocation_index:
+                                case nir_intrinsic_load_workgroup_id:
+                                case nir_intrinsic_load_workgroup_size:
+                                case nir_intrinsic_load_num_workgroups:
+                                case nir_intrinsic_barrier:
+                                case nir_intrinsic_load_shared:
+                                case nir_intrinsic_store_shared:
+                                case nir_intrinsic_shared_atomic:
+                                case nir_intrinsic_shared_atomic_swap:
+                                case nir_intrinsic_load_subgroup_size:
+                                case nir_intrinsic_load_subgroup_invocation:
+                                case nir_intrinsic_load_subgroup_id:
+                                case nir_intrinsic_load_num_subgroups:
+                                case nir_intrinsic_ballot:
+                                case nir_intrinsic_ballot_relaxed:
+                                case nir_intrinsic_vote_all:
+                                case nir_intrinsic_vote_any:
+                                case nir_intrinsic_vote_feq:
+                                case nir_intrinsic_vote_ieq:
+                                case nir_intrinsic_elect:
+                                case nir_intrinsic_first_invocation:
+                                case nir_intrinsic_last_invocation:
+                                case nir_intrinsic_read_first_invocation:
+                                case nir_intrinsic_read_invocation:
+                                case nir_intrinsic_shuffle:
+                                case nir_intrinsic_shuffle_xor:
+                                case nir_intrinsic_shuffle_up:
+                                case nir_intrinsic_shuffle_down:
+                                case nir_intrinsic_rotate:
+                                case nir_intrinsic_quad_broadcast:
+                                case nir_intrinsic_quad_swap_horizontal:
+                                case nir_intrinsic_quad_swap_vertical:
+                                case nir_intrinsic_quad_swap_diagonal:
+                                case nir_intrinsic_reduce:
+                                case nir_intrinsic_inclusive_scan:
+                                case nir_intrinsic_exclusive_scan:
+                                    partition_oblivious = false;
+                                    break;
+                                default:
+                                    break;
+                            }
+                            if (!partition_oblivious) break;
+                        }
+                        if (!partition_oblivious) break;
+                    }
+                    if (!partition_oblivious) break;
+                }
+            }
+            meta_.uses_grid_tiles = partition_oblivious;
+            meta_.has_partial_tg_guard = true;
+            meta_.uses_grid_size = true;
+            meta_.uses_stage_table = true;
+            if (!uses_buffer_va_table_) {
+                uses_buffer_va_table_ = true;
+                GmAirBinding vb{};
+                vb.kind = GM_AIR_BIND_STAGE_TABLE;
+                vb.access = GM_AIR_ACCESS_READ;
+                vb.metal_index = kGmStageTableSlot;
+                vb.desc_set = stage_desc_set();
+                vb.desc_slot = kGmStageTableSlot;
+                vb.address_space = 2u;
+                vb.buffer_size = kGmStageTableTotalBytes;
+                vb.type_size = imageblock_stride_;
+                std::snprintf(vb.name, sizeof(vb.name), "%s", "__gm_stage_table");
+                meta_.bindings.push_back(vb);
+            }
+            if (partition_oblivious) {
+                b_.shader->info.workgroup_size[0] = 256u;
+                b_.shader->info.workgroup_size[1] = 1u;
+                b_.shader->info.workgroup_size[2] = 1u;
+                b_.shader->info.workgroup_size_variable = false;
+                meta_.local_size[0] = 256u;
+                meta_.local_size[1] = 1u;
+                meta_.local_size[2] = 1u;
+            }
+        }
+
         out.status = GM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
@@ -3594,9 +3689,7 @@ private:
                 break;
             }
             case AirArgKind::ThreadPosInGrid: {
-                nir_def *gid = nir_iadd(&b_,
-                                        nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
-                                        nir_load_local_invocation_id(&b_));
+                nir_def *gid = nir_load_global_invocation_id(&b_, 32);
                 av.ssa = cast_sysval_to_type(gid, tid);
                 break;
             }
@@ -3661,10 +3754,7 @@ private:
             }
             case AirArgKind::GridSize: {
                 meta_.uses_grid_size = true;
-                nir_def *nwg = nir_load_num_workgroups(&b_);
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
-                nir_def *grid_sz = uniform_grid;
+                nir_def *grid_sz = nullptr;
                 if (opts_.bindless && entry_.stage == AirStage::Compute) {
                     uses_buffer_va_table_ = true;
                     meta_.uses_stage_table = true;
@@ -3676,7 +3766,15 @@ private:
                     idx.range = kGmStageTableTotalBytes;
                     nir_def *tbl_grid = _nir_build_load_ubo(
                         &b_, 3, 32, tbl, nir_imm_int(&b_, static_cast<int>(kGmStageTableGridSizeBase)), idx);
-                    grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, tbl_grid, 0), tbl_grid, uniform_grid);
+                    if (opts_.partial_threadgroups) {
+                        grid_sz = tbl_grid;
+                    } else {
+                        nir_def *uniform_grid = nir_imul(&b_, nir_load_num_workgroups(&b_),
+                                                         nir_load_workgroup_size(&b_));
+                        grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, tbl_grid, 0), tbl_grid, uniform_grid);
+                    }
+                } else {
+                    grid_sz = nir_imul(&b_, nir_load_num_workgroups(&b_), nir_load_workgroup_size(&b_));
                 }
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
                 break;

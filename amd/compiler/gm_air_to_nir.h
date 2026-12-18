@@ -102,7 +102,9 @@ inline constexpr uint32_t kGmStageTableBufVaBase = 0u;
 inline constexpr uint32_t kGmStageTableDynTgOffBase = 256u;
 inline constexpr uint32_t kGmStageTableImageblockBase = 384u;
 inline constexpr uint32_t kGmStageTableGridSizeBase = 400u;
-inline constexpr uint32_t kGmStageTableTotalBytes = 416u;
+inline constexpr uint32_t kGmStageTableTier2HeapCountBase = 412u;
+inline constexpr uint32_t kGmStageTableNumWorkgroupsBase = 416u;
+inline constexpr uint32_t kGmStageTableTotalBytes = 432u;
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;
@@ -209,6 +211,7 @@ struct GmAirLoweringOptions {
     bool fs_desc_set_1 = false;
     bool single_sample = false;
     bool tier2_argbuf = false;
+    bool partial_threadgroups = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
@@ -218,6 +221,8 @@ struct GmAirLoweringOptions {
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0;
 };
+
+using GmAirCompileOptions = GmAirLoweringOptions;
 
 struct GmAirReflectionMeta {
     std::vector<GmAirBinding> bindings;
@@ -239,6 +244,8 @@ struct GmAirReflectionMeta {
     bool uses_stage_table = false;
     bool uses_grid_size = false;
     bool uses_tier2_heap = false;
+    bool uses_grid_tiles = false;
+    bool has_partial_tg_guard = false;
 };
 
 struct GmAirNirOutput {

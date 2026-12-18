@@ -19,6 +19,7 @@ AIR_FRONTEND_SRCS := \
 	$(COMPILER_DIR)/gm_air_to_nir.cpp
 
 BRIDGE_SRC := $(COMPILER_DIR)/gm_mesa_aco_bridge.cpp
+META_SRC := $(COMPILER_DIR)/gm_nir_meta_compute.cpp
 
 MESA_INC_FLAGS = \
 	-isystem $(1) \
@@ -37,7 +38,7 @@ MESA_INC_FLAGS = \
 
 MESA_SYS_LIBS ?= -ldrm -ldrm_amdgpu -lz -lzstd -lelf -lpthread -ldl -lm
 
-.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug clean
+.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug features-debug features-release clean
 
 all: test
 
@@ -125,6 +126,30 @@ test_corpus_and_oracle_debug: test_corpus_and_oracle.cpp $(AIR_FRONTEND_SRCS) $(
 
 corpus-debug: test_corpus_and_oracle_debug
 
+test_compute_m1_features_debug: test_compute_m1_features.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_e2e_kernels.bc
+	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_compute_m1_features.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+features-debug: test_compute_m1_features_debug
+	ACO_DEBUG=validateir,validatera ./test_compute_m1_features_debug --bc fixtures/air_e2e_kernels.bc
+
+test_compute_m1_features_release: test_compute_m1_features.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_e2e_kernels.bc
+	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_compute_m1_features.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+features-release: test_compute_m1_features_release
+	ACO_DEBUG=validateir,validatera ./test_compute_m1_features_release --bc fixtures/air_e2e_kernels.bc
+
 clean:
 	rm -f test_air_parser fuzz_bitcode_reader_standalone fuzz_bitcode_reader_libfuzzer \
 		test_mesa_nir_aco_abi_debug test_mesa_nir_aco_abi_debug.map \
@@ -132,4 +157,6 @@ clean:
 		test_air_to_aco_e2e_debug test_air_to_aco_e2e_debug.map \
 		test_air_to_aco_e2e_release test_air_to_aco_e2e_release.map \
 		test_corpus_and_oracle_debug test_corpus_and_oracle_debug.map \
+		test_compute_m1_features_debug test_compute_m1_features_debug.map \
+		test_compute_m1_features_release test_compute_m1_features_release.map \
 		fixtures/air_e2e_kernels.bc
