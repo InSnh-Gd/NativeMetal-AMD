@@ -222,12 +222,24 @@ test_nir_serialize_and_compile(enum radeon_family family,
       return;
    }
    CHECK(r_direct.code == r_deser.code, "direct vs deserialized ISA mismatch!");
+   CHECK(r_deser.config.lds_size <= 65536u, "compute LDS size exceeded GFX12 64 KiB cap!");
+   CHECK(r_deser.config.spilled_vgprs == 0u, "unexpected VGPR spill in pure-native meta shader!");
    if (require_wave32)
       CHECK(r_deser.wave_size == 32, "expected Wave32");
    if (expected_isa && r_deser.disasm.find(expected_isa) == std::string::npos) {
       std::fprintf(stderr, "FAIL [%s %s]: expected '%s' in disasm\n", fam_name, label, expected_isa);
       ++g_fail;
       return;
+   }
+   const std::string lbl_s(label);
+   if (lbl_s == "mlx_gemm_f16_nt_128x128" || lbl_s == "mlx_gemm_bf16_nt_128x128" ||
+       lbl_s == "mlx_gemm_i8_nt_128x128" || lbl_s == "mlx_gemm_u8_nt_128x128") {
+      CHECK(r_deser.disasm.find("ds_write_b128") != std::string::npos, "expected ds_write_b128 in BK=128B NT WMMA!");
+   }
+   if (lbl_s == "mlx_gemm_f16_nn_128x128" || lbl_s == "mlx_gemm_bf16_nn_128x128") {
+      CHECK(r_deser.disasm.find("global_load_tr_b128") != std::string::npos, "expected global_load_tr_b128 in 16-bit NN WMMA!");
+      CHECK(r_deser.disasm.find("ds_write_b128") != std::string::npos, "expected ds_write_b128 in 16-bit NN WMMA!");
+      CHECK(r_deser.disasm.find("ds_load_tr") == std::string::npos, "forbidden ds_load_tr emitted!");
    }
    std::printf("  [PASS] [%s] %-36s nir=%5zuB wave=%u vgpr=%3u lds=%5u code_dw=%4zu\n",
                fam_name, label, blob.size(), r_deser.wave_size, r_deser.config.num_vgprs,
