@@ -440,6 +440,33 @@ int main(int argc, char **argv) {
                 const bool lowered = gm_mesa_lower_fsr3_nir_for_gfx12(fsr_deser, {}, &lerr);
                 check(lowered, (std::string("gm_mesa_lower_fsr3_nir_for_gfx12 ") + ftag).c_str(), lerr);
                 if (lowered) {
+                    /* Regression check: every vulkan_resource_index must carry its
+                     * mapped Stage Table slot in src[0] (read by decode_vulkan_res_index). */
+                    bool vri_slots_ok = true;
+                    unsigned vri_seen = 0;
+                    unsigned vri_nonzero_slot = 0;
+                    nir_foreach_function_impl (impl, fsr_deser) {
+                        nir_foreach_block (block, impl) {
+                            nir_foreach_instr (instr, block) {
+                                if (instr->type != nir_instr_type_intrinsic)
+                                    continue;
+                                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                                if (intr->intrinsic != nir_intrinsic_vulkan_resource_index)
+                                    continue;
+                                ++vri_seen;
+                                const uint32_t bind = nir_intrinsic_binding(intr);
+                                if (!nir_src_is_const(intr->src[0]) ||
+                                    nir_src_as_uint(intr->src[0]) != bind) {
+                                    vri_slots_ok = false;
+                                }
+                                if (bind > 0)
+                                    ++vri_nonzero_slot;
+                            }
+                        }
+                    }
+                    check(vri_slots_ok && vri_seen >= 3 && vri_nonzero_slot >= 2,
+                          (std::string("FSR3 vulkan_resource_index src[0] slot parity ") + ftag).c_str());
+
                     gm_aco_compute_compile_options aco_opts;
                     aco_opts.family = fam;
                     auto res = gm_mesa_compile_compute_nir_gfx12(fsr_deser, &rad_info, aco_opts);
