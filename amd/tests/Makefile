@@ -40,14 +40,17 @@ MESA_INC_FLAGS = \
 
 MESA_SYS_LIBS ?= -ldrm -ldrm_amdgpu -lz -lzstd -lelf -lpthread -ldl -lm
 
-.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug features-debug features-release graphics-debug graphics-release clean
+.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug features-debug features-release graphics-debug graphics-release ai-wmma-debug ai-wmma-release clean
 
 all: test
 
 fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
 	$(LLVM_AS) $< -o $@
 
-fixtures: fixtures/air_e2e_kernels.bc
+fixtures/air_m3_ai_wmma_mtl4.bc: fixtures/air_m3_ai_wmma_mtl4.ll
+	$(LLVM_AS) $< -o $@
+
+fixtures: fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc
 
 test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
 	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -I$(COMPILER_DIR) -o $@ test_air_parser.cpp $(AIR_FRONTEND_SRCS)
@@ -176,6 +179,30 @@ test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRID
 graphics-release: test_graphics_gfx12_release
 	ACO_DEBUG=validateir,validatera ./test_graphics_gfx12_release
 
+test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc
+	$(CXX) -std=gnu++20 -O0 -U_FORTIFY_SOURCE -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+ai-wmma-debug: test_m3_ai_wmma_mtl4_debug
+	ACO_DEBUG=validateir,validatera ./test_m3_ai_wmma_mtl4_debug --bc fixtures/air_m3_ai_wmma_mtl4.bc
+
+test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc
+	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+ai-wmma-release: test_m3_ai_wmma_mtl4_release
+	ACO_DEBUG=validateir,validatera ./test_m3_ai_wmma_mtl4_release --bc fixtures/air_m3_ai_wmma_mtl4.bc
+
 clean:
 	rm -f test_air_parser fuzz_bitcode_reader_standalone fuzz_bitcode_reader_libfuzzer \
 		test_mesa_nir_aco_abi_debug test_mesa_nir_aco_abi_debug.map \
@@ -187,4 +214,6 @@ clean:
 		test_compute_m1_features_release test_compute_m1_features_release.map \
 		test_graphics_gfx12_debug test_graphics_gfx12_debug.map \
 		test_graphics_gfx12_release test_graphics_gfx12_release.map \
-		fixtures/air_e2e_kernels.bc
+		test_m3_ai_wmma_mtl4_debug test_m3_ai_wmma_mtl4_debug.map \
+		test_m3_ai_wmma_mtl4_release test_m3_ai_wmma_mtl4_release.map \
+		fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc

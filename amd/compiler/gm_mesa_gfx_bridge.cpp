@@ -898,11 +898,13 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_cse);
          NIR_PASS(progress, s, nir_opt_algebraic);
+         NIR_PASS(progress, s, nir_lower_pack);
       }
       bool late_progress = true;
       for (int iter = 0; late_progress && iter < 8; ++iter) {
          late_progress = false;
          NIR_PASS(late_progress, s, nir_opt_algebraic_late);
+         NIR_PASS(late_progress, s, nir_lower_pack);
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_copy_prop);
          NIR_PASS(_, s, nir_opt_dce);

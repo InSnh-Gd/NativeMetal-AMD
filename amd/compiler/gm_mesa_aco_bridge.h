@@ -129,6 +129,7 @@ struct gm_aco_compute_compile_options {
    bool gfx12_cs_private_stack_opt = true;
    bool partial_threadgroups = false;
    bool enable_inline_buffer_sgprs = true;
+   bool enable_wmma_coalesce = true; /* Kill-switch: GARNET_NO_SIMD_WMMA=1 sets false */
    uint32_t tier2_desc_heap_count = 0;
    struct ac_arg stage_table_va_arg = {};
    bool record_asm = true;
@@ -255,5 +256,27 @@ gm_aco_compiled_shader gm_mesa_compile_compute_nir_gfx12(
     nir_shader *nir,
     const struct radeon_info *rad_info,
     const gm_aco_compute_compile_options &opts);
+
+/*
+ * Serialize/deserialize a canonical nir_shader using Mesa nir_serialize /
+ * nir_deserialize (used by build-time GMNIRB1 baking and zero-SPIR-V runtime loading).
+ */
+bool gm_mesa_serialize_nir(const nir_shader *nir,
+                           bool strip,
+                           std::vector<uint8_t> &out_bytes,
+                           std::string &out_error);
+
+nir_shader *gm_mesa_deserialize_nir(const uint8_t *bytes,
+                                    size_t len,
+                                    const nir_shader_compiler_options *nir_opts,
+                                    std::string &out_error);
+
+/*
+ * Cooperative-matrix optimization / coalescing pass for GFX12 WMMA compute shaders.
+ * Respects GARNET_NO_SIMD_WMMA=1 via enable_wmma_coalesce=false.
+ */
+bool gm_mesa_opt_wmma_coalesce(nir_shader *nir,
+                               enum amd_gfx_level gfx_level,
+                               bool enable_wmma_coalesce);
 
 #endif /* GM_MESA_ACO_BRIDGE_H */

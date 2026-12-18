@@ -89,4 +89,85 @@ gm_aco_compiled_shader gm_meta_compile_tex2d_to_buf(enum radeon_family family,
 gm_aco_compiled_shader gm_meta_compile_tex2d_copy(enum radeon_family family,
                                                   const gm_meta_compile_options &opts = {});
 
+/* ---- Class A & Class B Pure nir_builder Shaders (Zero SPIR-V Even at Build Time) ---- */
+
+enum gm_wmma_gemm_dtype : uint8_t {
+   GM_WMMA_DTYPE_FP16 = 0,
+   GM_WMMA_DTYPE_BF16 = 1,
+   GM_WMMA_DTYPE_INT8 = 2,
+   GM_WMMA_DTYPE_UINT8 = 3,
+   GM_WMMA_DTYPE_FP8_E4M3 = 4,
+   GM_WMMA_DTYPE_FP8_E5M2 = 5,
+};
+
+struct gm_mlx_wmma_nir_key {
+   gm_wmma_gemm_dtype dtype = GM_WMMA_DTYPE_FP16;
+   bool trans_a = false;
+   bool trans_b = false;
+   bool aligned_64x64x32 = false;
+   bool output_fp32 = false; /* false: write dtype (FP16/BF16/INT32); true: write FP32 */
+   bool has_bias = false;    /* true: add FP32 bias[gn] from slot 4 before activation */
+   bool apply_relu = false;  /* true: clamp output >= 0.0f (FP32/FP16/BF16) */
+};
+
+/*
+ * Class A: 1-thread Metal 4 indirect thread-grid -> threadgroup-grid expander.
+ * Replaces garnet_mtl4_indirect_spv.h with zero SPIR-V.
+ * Canonical NIR slots:
+ *   slot 0 (params UBO/SSBO, 32B): { uint64 src_addr; uint64 dst_addr; uint32 local_override[3]; uint32 pad; }
+ */
+nir_shader *gm_meta_build_mtl4_indirect_threads_nir(const nir_shader_compiler_options *nir_opts);
+gm_aco_compiled_shader gm_meta_compile_mtl4_indirect_threads(enum radeon_family family,
+                                                             const gm_meta_compile_options &opts = {});
+
+/*
+ * Class A: Native argument-summary compaction shader (slot 0 = src args, slot 1 = dst summary,
+ * slot 2 = params { uint32 count; uint32 stride_dw; }).
+ */
+nir_shader *gm_meta_build_arg_summary_nir(const nir_shader_compiler_options *nir_opts);
+gm_aco_compiled_shader gm_meta_compile_arg_summary(enum radeon_family family,
+                                                   const gm_meta_compile_options &opts = {});
+
+/*
+ * Class B (build-time nir_serialize or direct ACO):
+ * High-performance GFX12 Wave32 16x16x16 cooperative-matrix 64x64 GEMM
+ * (local_size_x = 128 = 4 Wave32 subgroups, bank-conflict-free LDS 40/72 stride).
+ * Canonical NIR buffer slots:
+ *   slot 0: A buffer, slot 1: B buffer, slot 2: D buffer,
+ *   slot 3: 64-byte gm_mlx_wmma_push_t params { m, n, k, lda, ldb, ldd, a_base_el, b_base_el,
+ *           d_base_el, batch_stride_a, batch_stride_b, batch_stride_d, tiles_m, tiles_n, pad0, pad1 }.
+ */
+nir_shader *gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
+                                            const gm_mlx_wmma_nir_key &key);
+gm_aco_compiled_shader gm_meta_compile_mlx_gemm_wmma(enum radeon_family family,
+                                                     const gm_mlx_wmma_nir_key &key,
+                                                     const gm_meta_compile_options &opts = {});
+
+/*
+ * Class B: MLFG Wave32 16x16x16 WMMA refinement block (FP16 or FP8) matching
+ * src/garnet-fx/shaders/mlfg_wmma_block_{f16,fp8}.comp without SPIR-V.
+ * Canonical NIR slots: 0=InFeat, 1=Weights, 2=Bias, 3=OutFeat, 4=WmmaPC (32B).
+ */
+nir_shader *gm_meta_build_mlfg_wmma_block_nir(const nir_shader_compiler_options *nir_opts,
+                                              bool fp8_weights);
+
+/*
+ * Class B: Spatial (5x5 edge-stopping) and Temporal denoiser compute shaders for
+ * pure-native garnet-fx / MetalFX without SPIR-V.
+ * Canonical NIR slots: 0=Params, 1=Color/In, 2=History/Guide, 3=Out (RGBA16F linear buffer).
+ */
+nir_shader *gm_meta_build_spatial_denoise_nir(const nir_shader_compiler_options *nir_opts);
+nir_shader *gm_meta_build_temporal_denoise_nir(const nir_shader_compiler_options *nir_opts);
+
+/*
+ * Class B: MPS 1x1 / im2col 2D Convolution Wave32 16x16x16 WMMA kernel (FP16/BF16).
+ * Canonical NIR slots: 0=A(Src/im2col), 1=B(Weights), 2=D(Out), 3=Params(64B),
+ *                      4=Bias (FP32[N], used when epilogue_mode & 2u).
+ * epilogue_mode bits: bit 0 = ReLU clamp (>= 0), bit 1 = add FP32 per-channel bias[gn],
+ *                     bit 2 = write FP32 output (else FP16/BF16).
+ */
+nir_shader *gm_meta_build_mps_conv2d_wmma_nir(const nir_shader_compiler_options *nir_opts,
+                                              bool bfloat16,
+                                              uint32_t epilogue_mode);
+
 #endif /* GM_NIR_META_COMPUTE_H */

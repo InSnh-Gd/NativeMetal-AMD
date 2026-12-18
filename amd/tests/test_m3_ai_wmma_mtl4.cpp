@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+//
+// GFX12 AI / WMMA / bfloat16 / Metal 4 / serialized-NIR verification suite:
+//   1. Full bfloat16 AIR -> NIR -> ACO lowering (arithmetic, casts, bitcast, fcmp, fma/fabs)
+//   2. Bounds-safe 8x8 air.simdgroup_matrix_8x8_* WMMA (f16, bf16, i8) + GARNET_NO_SIMD_WMMA
+//   3. Metal 4 air.tensor descriptor ops + air.tensor_ops.matmul2d (f16, bf16, fp8, i8)
+//   4. Class A & B pure nir_builder shaders (mtl4_indirect, arg_summary, mlx_gemm_wmma across
+//      FP16/BF16/INT8/UINT8/FP8_E4M3/FP8_E5M2 x NN/NT/TN/TT x aligned/general, mlfg_wmma_block,
+//      spatial_denoise, temporal_denoise, mps_conv2d_wmma)
+//   5. gm_mesa_serialize_nir / gm_mesa_deserialize_nir round-trip parity & zero SPIR-V magic check.
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mesa_aco_bridge.h"
+#include "gm_nir_meta_compute.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                                           \
+   do {                                                                                            \
+      if (!(cond)) {                                                                               \
+         std::fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__);                            \
+         ++g_fail;                                                                                 \
+         return;                                                                                   \
+      }                                                                                            \
+   } while (0)
+
+bool
+read_file_bytes(const std::string &path, std::vector<uint8_t> &out)
+{
+   std::ifstream ifs(path, std::ios::binary);
+   if (!ifs)
+      return false;
+   ifs.seekg(0, std::ios::end);
+   const auto sz = ifs.tellg();
+   if (sz <= 0)
+      return false;
+   ifs.seekg(0, std::ios::beg);
+   out.resize(static_cast<size_t>(sz));
+   return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool
+contains_spirv_magic(const std::vector<uint8_t> &bytes)
+{
+   static constexpr uint8_t kSpvLe[4] = {0x03, 0x02, 0x23, 0x07};
+   static constexpr uint8_t kSpvBe[4] = {0x07, 0x23, 0x02, 0x03};
+   if (bytes.size() < 4)
+      return false;
+   for (size_t i = 0; i + 4 <= bytes.size(); ++i) {
+      if (std::memcmp(bytes.data() + i, kSpvLe, 4) == 0 ||
+          std::memcmp(bytes.data() + i, kSpvBe, 4) == 0) {
+         return true;
+      }
+   }
+   return false;
+}
+
+const gm::air::AirEntryPointMeta *
+find_entry(const std::vector<gm::air::AirEntryPointMeta> &entries, const char *name)
+{
+   for (const auto &e : entries) {
+      if (e.func_name == name)
+         return &e;
+   }
+   return nullptr;
+}
+
+gm_aco_compiled_shader
+compile_air_kernel(enum radeon_family family,
+                   const gm::air::AirModule &mod,
+                   const gm::air::AirEntryPointMeta &entry,
+                   bool enable_wmma_coalesce = true)
+{
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   gm_aco_compiled_shader fail_res;
+   if (!gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts)) {
+      fail_res.error = "init target failed";
+      return fail_res;
+   }
+   gm::air::GmAirCompilerOptions c_opts;
+   c_opts.nir_options = &nir_opts;
+   gm::air::GmAirLoweringOptions lopts;
+   gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(c_opts, mod, entry, lopts);
+   if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
+      fail_res.error = "lower_air_to_nir failed: " + lowered.error_detail;
+      return fail_res;
+   }
+   gm_aco_compute_compile_options copts;
+   copts.family = family;
+   copts.requires_simdgroup_32 = lowered.meta.requires_simdgroup_32;
+   copts.enable_wmma_coalesce = enable_wmma_coalesce;
+   copts.record_asm = true;
+   gm_aco_compiled_shader compiled = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &rad_info, copts);
+   ralloc_free(lowered.nir);
+   return compiled;
+}
+
+void
+test_air_kernels_for_family(enum radeon_family family,
+                            const char *fam_name,
+                            const gm::air::AirModule &mod,
+                            const std::vector<gm::air::AirEntryPointMeta> &entries)
+{
+   auto run_one = [&](const char *kname,
+                      const char *expected_isa,
+                      bool expect_wave32,
+                      bool enable_wmma_coalesce = true) {
+      const auto *e = find_entry(entries, kname);
+      CHECK(e != nullptr, kname);
+      gm_aco_compiled_shader res = compile_air_kernel(family, mod, *e, enable_wmma_coalesce);
+      if (!res.ok) {
+         std::fprintf(stderr, "FAIL [%s %s]: %s\n", fam_name, kname, res.error.c_str());
+         ++g_fail;
+         return;
+      }
+      CHECK(!res.code.empty(), "empty ISA code");
+      if (expect_wave32)
+         CHECK(res.wave_size == 32, "expected Wave32");
+      if (expected_isa && res.disasm.find(expected_isa) == std::string::npos) {
+         std::fprintf(stderr, "FAIL [%s %s]: expected '%s' in disasm:\n%s\n",
+                      fam_name, kname, expected_isa, res.disasm.c_str());
+         ++g_fail;
+         return;
+      }
+      std::printf("  [PASS] [%s] %s (wave=%u vgpr=%u sgpr=%u lds=%u code_dw=%zu)\n",
+                  fam_name, kname, res.wave_size, res.config.num_vgprs, res.config.num_sgprs,
+                  res.config.lds_size, res.code.size());
+      ++g_pass;
+   };
+
+   run_one("bf16_math_kernel", nullptr, false);
+   run_one("simd_matrix_8x8_f16_kernel", "v_wmma_f32_16x16x16_f16", true, true);
+   run_one("simd_matrix_8x8_f16_kernel", "v_wmma_f32_16x16x16_f16", true, false); /* GARNET_NO_SIMD_WMMA */
+   run_one("simd_matrix_8x8_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true, true);
+   run_one("simd_matrix_8x8_i8_kernel", "v_wmma_i32_16x16x16_iu8", true, true);
+   run_one("mtl4_tensor_rw_kernel", nullptr, false);
+   run_one("mtl4_tensor_matmul2d_f16_kernel", "v_wmma_f32_16x16x16_f16", true);
+   run_one("mtl4_tensor_matmul2d_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true);
+   run_one("mtl4_tensor_matmul2d_fp8_kernel", "v_wmma_f32_16x16x16_fp8_fp8", true);
+   run_one("mtl4_tensor_matmul2d_i8_kernel", "v_wmma_i32_16x16x16_iu8", true);
+}
+
+void
+test_nir_serialize_and_compile(enum radeon_family family,
+                               const char *fam_name,
+                               const char *label,
+                               nir_shader *nir,
+                               bool require_wave32,
+                               const char *expected_isa)
+{
+   CHECK(nir != nullptr, label);
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   CHECK(gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts), "init_gfx12_target");
+
+   std::vector<uint8_t> blob;
+   std::string ser_err;
+   const bool ser_ok = gm_mesa_serialize_nir(nir, /*strip=*/true, blob, ser_err);
+   if (!ser_ok) {
+      std::fprintf(stderr, "FAIL [%s %s] serialize: %s\n", fam_name, label, ser_err.c_str());
+      ralloc_free(nir);
+      ++g_fail;
+      return;
+   }
+   CHECK(!blob.empty(), "empty serialized NIR blob");
+   CHECK(!contains_spirv_magic(blob), "SPIR-V magic detected in serialized NIR blob!");
+
+   std::string deser_err;
+   nir_shader *deser = gm_mesa_deserialize_nir(blob.data(), blob.size(), &nir_opts, deser_err);
+   if (!deser) {
+      std::fprintf(stderr, "FAIL [%s %s] deserialize: %s\n", fam_name, label, deser_err.c_str());
+      ralloc_free(nir);
+      ++g_fail;
+      return;
+   }
+
+   gm_aco_compute_compile_options copts;
+   copts.family = family;
+   copts.requires_simdgroup_32 = require_wave32;
+   copts.record_asm = true;
+
+   gm_aco_compiled_shader r_direct = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+   gm_aco_compiled_shader r_deser = gm_mesa_compile_compute_nir_gfx12(deser, &rad_info, copts);
+   ralloc_free(nir);
+   ralloc_free(deser);
+
+   if (!r_direct.ok || !r_deser.ok) {
+      std::fprintf(stderr, "FAIL [%s %s]: direct='%s' deser='%s'\n",
+                   fam_name, label, r_direct.error.c_str(), r_deser.error.c_str());
+      ++g_fail;
+      return;
+   }
+   CHECK(r_direct.code == r_deser.code, "direct vs deserialized ISA mismatch!");
+   if (require_wave32)
+      CHECK(r_deser.wave_size == 32, "expected Wave32");
+   if (expected_isa && r_deser.disasm.find(expected_isa) == std::string::npos) {
+      std::fprintf(stderr, "FAIL [%s %s]: expected '%s' in disasm\n", fam_name, label, expected_isa);
+      ++g_fail;
+      return;
+   }
+   std::printf("  [PASS] [%s] %-36s nir=%5zuB wave=%u vgpr=%3u lds=%5u code_dw=%4zu\n",
+               fam_name, label, blob.size(), r_deser.wave_size, r_deser.config.num_vgprs,
+               r_deser.config.lds_size, r_deser.code.size());
+   ++g_pass;
+}
+
+void
+test_class_ab_builders(enum radeon_family family, const char *fam_name)
+{
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   CHECK(gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts), "init_gfx12_target");
+
+   test_nir_serialize_and_compile(family, fam_name, "mtl4_indirect_threads",
+                                  gm_meta_build_mtl4_indirect_threads_nir(&nir_opts), false, nullptr);
+   test_nir_serialize_and_compile(family, fam_name, "arg_summary",
+                                  gm_meta_build_arg_summary_nir(&nir_opts), false, nullptr);
+
+   struct DTypeCase {
+      gm_wmma_gemm_dtype dt;
+      const char *name;
+      const char *isa;
+   };
+   static constexpr DTypeCase kDTypes[] = {
+       {GM_WMMA_DTYPE_FP16, "f16", "v_wmma_f32_16x16x16_f16"},
+       {GM_WMMA_DTYPE_BF16, "bf16", "v_wmma_f32_16x16x16_bf16"},
+       {GM_WMMA_DTYPE_INT8, "i8", "v_wmma_i32_16x16x16_iu8"},
+       {GM_WMMA_DTYPE_UINT8, "u8", "v_wmma_i32_16x16x16_iu8"},
+       {GM_WMMA_DTYPE_FP8_E4M3, "fp8_e4m3", "v_wmma_f32_16x16x16_fp8_fp8"},
+       {GM_WMMA_DTYPE_FP8_E5M2, "fp8_e5m2", "v_wmma_f32_16x16x16_bf8_bf8"},
+   };
+   for (const auto &dc : kDTypes) {
+      for (int aligned = 0; aligned <= 1; ++aligned) {
+         for (int tb = 0; tb <= 1; ++tb) {
+            gm_mlx_wmma_nir_key key;
+            key.dtype = dc.dt;
+            key.trans_a = false;
+            key.trans_b = (tb != 0);
+            key.aligned_64x64x32 = (aligned != 0);
+            std::string lbl = std::string("mlx_gemm_") + dc.name + (tb ? "_nt" : "_nn") +
+                              (aligned ? "_aligned" : "_general");
+            test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
+                                           gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
+                                           true, dc.isa);
+         }
+      }
+   }
+   /* Also verify TN and TT layouts */
+   for (int tb = 0; tb <= 1; ++tb) {
+      gm_mlx_wmma_nir_key key;
+      key.dtype = GM_WMMA_DTYPE_FP16;
+      key.trans_a = true;
+      key.trans_b = (tb != 0);
+      key.aligned_64x64x32 = false;
+      std::string lbl = std::string("mlx_gemm_f16_") + (tb ? "tt" : "tn") + "_general";
+      test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
+                                     gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
+                                     true, "v_wmma_f32_16x16x16_f16");
+   }
+
+   test_nir_serialize_and_compile(family, fam_name, "mlfg_wmma_block_f16",
+                                  gm_meta_build_mlfg_wmma_block_nir(&nir_opts, false),
+                                  true, "v_wmma_f32_16x16x16_f16");
+   test_nir_serialize_and_compile(family, fam_name, "mlfg_wmma_block_fp8",
+                                  gm_meta_build_mlfg_wmma_block_nir(&nir_opts, true),
+                                  true, "v_wmma_f32_16x16x16_f16");
+   test_nir_serialize_and_compile(family, fam_name, "spatial_denoise",
+                                  gm_meta_build_spatial_denoise_nir(&nir_opts), false, nullptr);
+   test_nir_serialize_and_compile(family, fam_name, "temporal_denoise",
+                                  gm_meta_build_temporal_denoise_nir(&nir_opts), false, nullptr);
+   test_nir_serialize_and_compile(family, fam_name, "mps_conv2d_wmma_f16",
+                                  gm_meta_build_mps_conv2d_wmma_nir(&nir_opts, false, 3u),
+                                  true, "v_wmma_f32_16x16x16_f16");
+   test_nir_serialize_and_compile(family, fam_name, "mps_conv2d_wmma_bf16",
+                                  gm_meta_build_mps_conv2d_wmma_nir(&nir_opts, true, 4u),
+                                  true, "v_wmma_f32_16x16x16_bf16");
+}
+
+} // namespace
+
+int
+main(int argc, char **argv)
+{
+   std::string bc_path = "fixtures/air_m3_ai_wmma_mtl4.bc";
+   for (int i = 1; i + 1 < argc; ++i) {
+      if (std::strcmp(argv[i], "--bc") == 0)
+         bc_path = argv[++i];
+   }
+
+   std::vector<uint8_t> bc;
+   if (!read_file_bytes(bc_path, bc)) {
+      std::fprintf(stderr, "FATAL: failed to read %s\n", bc_path.c_str());
+      return 1;
+   }
+
+   gm::air::AirModule mod;
+   std::string perr;
+   if (!gm::air::parse_air_bitcode(bc.data(), bc.size(), mod, perr)) {
+      std::fprintf(stderr, "FATAL: parse_air_bitcode failed: %s\n", perr.c_str());
+      return 1;
+   }
+   if (!gm::air::parse_air_metadata(mod, perr)) {
+      std::fprintf(stderr, "FATAL: parse_air_metadata failed: %s\n", perr.c_str());
+      return 1;
+   }
+
+   std::printf("=== M3 AIR -> NIR -> ACO Suite (GFX1200 + GFX1201) ===\n");
+   test_air_kernels_for_family(CHIP_GFX1200, "gfx1200", mod, mod.entries);
+   test_air_kernels_for_family(CHIP_GFX1201, "gfx1201", mod, mod.entries);
+
+   std::printf("=== M3 Pure nir_builder + nir_serialize Round-Trip Suite ===\n");
+   test_class_ab_builders(CHIP_GFX1200, "gfx1200");
+   test_class_ab_builders(CHIP_GFX1201, "gfx1201");
+
+   std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
+   return (g_fail == 0) ? 0 : 1;
+}

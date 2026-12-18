@@ -8,10 +8,13 @@
 
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "compiler/nir/nir_control_flow.h"
+#include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_worklist.h"
+#include "util/blob.h"
 
 namespace {
 
@@ -119,6 +122,9 @@ gm_mesa_init_gfx12_target(enum radeon_family family,
       return false;
    if (family != CHIP_GFX1200 && family != CHIP_GFX1201)
       return false;
+
+   static std::once_flag glsl_once;
+   std::call_once(glsl_once, []() { glsl_type_singleton_init_or_ref(); });
 
    std::memset(out_rad_info, 0, sizeof(*out_rad_info));
    out_rad_info->gfx_level = GFX12;
@@ -1059,17 +1065,33 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
        nir, rad_info, opts.requires_simdgroup_32,
        opts.gfx12_cs_divergent_wave32, opts.gfx12_cs_private_stack_opt);
 
-   /* 4. Lower cooperative matrices if present (shared hoisted pass). */
+   /* 4. Lower cooperative matrices if present (shared hoisted pass + LDS explicit IO). */
    if (nir->info.cs.has_cooperative_matrix) {
       NIR_PASS(_, nir, ac_nir_lower_cooperative_matrix, rad_info->gfx_level, wave_size);
       NIR_PASS(_, nir, nir_opt_deref);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      NIR_PASS(_, nir, ac_nir_opt_cooperative_matrix, rad_info->gfx_level);
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
+               glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
+               UINT32_MAX);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      if (opts.enable_wmma_coalesce) {
+         NIR_PASS(_, nir, gm_mesa_opt_wmma_coalesce, rad_info->gfx_level, true);
+      }
       NIR_PASS(_, nir, nir_remove_dead_variables,
-               nir_var_function_temp | nir_var_shader_temp, nullptr);
+               static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
+               nullptr);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_dce);
    } else {
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
@@ -1206,11 +1228,13 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_cse);
          NIR_PASS(progress, s, nir_opt_algebraic);
+         NIR_PASS(progress, s, nir_lower_pack);
       }
       bool late_progress = true;
       for (int iter = 0; late_progress && iter < 8; ++iter) {
          late_progress = false;
          NIR_PASS(late_progress, s, nir_opt_algebraic_late);
+         NIR_PASS(late_progress, s, nir_lower_pack);
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_copy_prop);
          NIR_PASS(_, s, nir_opt_dce);
@@ -1345,4 +1369,65 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
    result.uses_grid_tiles = uses_grid_tiles;
    result.has_partial_tg_guard = has_partial_tg;
    return result;
+}
+
+bool
+gm_mesa_serialize_nir(const nir_shader *nir,
+                      bool strip,
+                      std::vector<uint8_t> &out_bytes,
+                      std::string &out_error)
+{
+   out_bytes.clear();
+   if (!nir) {
+      out_error = "gm_mesa_serialize_nir: null nir_shader";
+      return false;
+   }
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, nir, strip);
+   if (b.out_of_memory || b.size == 0) {
+      blob_finish(&b);
+      out_error = "gm_mesa_serialize_nir: nir_serialize failed or produced empty blob";
+      return false;
+   }
+   out_bytes.assign(b.data, b.data + b.size);
+   blob_finish(&b);
+   return true;
+}
+
+nir_shader *
+gm_mesa_deserialize_nir(const uint8_t *bytes,
+                        size_t len,
+                        const nir_shader_compiler_options *nir_opts,
+                        std::string &out_error)
+{
+   if (!bytes || len == 0 || !nir_opts) {
+      out_error = "gm_mesa_deserialize_nir: invalid buffer or nir_opts";
+      return nullptr;
+   }
+   struct blob_reader reader;
+   blob_reader_init(&reader, bytes, len);
+   nir_shader *nir = nir_deserialize(nullptr, nir_opts, &reader);
+   if (!nir || reader.overrun) {
+      if (nir)
+         ralloc_free(nir);
+      out_error = "gm_mesa_deserialize_nir: corrupt or ABI-mismatched NIR blob";
+      return nullptr;
+   }
+   return nir;
+}
+
+bool
+gm_mesa_opt_wmma_coalesce(nir_shader *nir,
+                          enum amd_gfx_level gfx_level,
+                          bool enable_wmma_coalesce)
+{
+   if (!nir || !enable_wmma_coalesce)
+      return false;
+   bool progress = false;
+   progress |= ac_nir_opt_cooperative_matrix(nir, gfx_level);
+   progress |= nir_opt_copy_prop(nir);
+   progress |= nir_opt_cse(nir);
+   progress |= nir_opt_dce(nir);
+   return progress;
 }
