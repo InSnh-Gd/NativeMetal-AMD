@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+//
+// GFX12 compiler verification suite for:
+//   1. Object (!air.object / MESA_SHADER_TASK) & Mesh (!air.mesh / MESA_SHADER_MESH)
+//      including Metal 512-primitive -> GFX12 256-primitive split & limit enforcement
+//   2. Post-Tessellation Vertex (MESA_SHADER_TESS_EVAL, triangle & quad patches)
+//   3. Metal 3 Tile / Imageblock (!air.tile)
+//   4. Class A pure nir_builder GPU ICB Expanders ("icb_expand_compute", "icb_expand_draw")
+//   5. FSR 3.1.6 pre-ACO deref-to-Stage-Table adapter (gm_mesa_lower_fsr3_nir_for_gfx12)
+//   6. Zero SPIR-V magic (0x07230203 LE/BE) across all serialized NIR blobs
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mesa_aco_bridge.h"
+#include "gm_mesa_gfx_bridge.h"
+#include "gm_nir_meta_compute.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace gm::air;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char *label, const std::string &detail = {}) {
+    if (cond) {
+        ++g_pass;
+        std::printf("[PASS] %s\n", label);
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "[FAIL] %s%s%s\n", label,
+                     detail.empty() ? "" : ": ", detail.c_str());
+    }
+}
+
+bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool contains_spirv_magic(const std::vector<uint8_t> &buf) {
+    static constexpr uint8_t kLe[4] = {0x03u, 0x02u, 0x23u, 0x07u};
+    static constexpr uint8_t kBe[4] = {0x07u, 0x23u, 0x02u, 0x03u};
+    if (buf.size() < 4u) return false;
+    for (size_t i = 0; i + 4u <= buf.size(); ++i) {
+        if (std::memcmp(&buf[i], kLe, 4u) == 0 || std::memcmp(&buf[i], kBe, 4u) == 0)
+            return true;
+    }
+    return false;
+}
+
+const AirEntryPointMeta *find_entry(const AirModule &mod, const char *name) {
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == name) return &ep;
+    }
+    return nullptr;
+}
+
+/* Build a synthetic deref-based compute shader matching FSR 3.1.6 NIR conventions:
+ * UBO (binding 128), SSBO (binding 129), workgroup shared mem, SampledImage2D (binding 0),
+ * Sampler (binding 192), StorageImage2D (binding 64). */
+nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options *nir_opts) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                   "fsr3_deref_smoke");
+    b.shader->info.workgroup_size[0] = 8;
+    b.shader->info.workgroup_size[1] = 8;
+    b.shader->info.workgroup_size[2] = 1;
+    b.shader->info.workgroup_size_variable = false;
+
+    /* UBO struct { float4 scale; } at binding 128 -> Stage Table buffer slot 0 */
+    struct glsl_struct_field ubo_field = {};
+    ubo_field.type = glsl_vec4_type();
+    ubo_field.name = "scale";
+    ubo_field.offset = 0;
+    const struct glsl_type *ubo_type =
+        glsl_interface_type(&ubo_field, 1, GLSL_INTERFACE_PACKING_STD140, false, "cbFSR3");
+    nir_variable *ubo_var = nir_variable_create(b.shader, nir_var_mem_ubo, ubo_type, "cb0");
+    ubo_var->data.descriptor_set = 0;
+    ubo_var->data.binding = 128;
+
+    /* SSBO struct { float data[64]; } at binding 129 -> Stage Table buffer slot 1 */
+    const struct glsl_type *ssbo_arr = glsl_array_type(glsl_float_type(), 64, 4);
+    struct glsl_struct_field ssbo_field = {};
+    ssbo_field.type = ssbo_arr;
+    ssbo_field.name = "vals";
+    ssbo_field.offset = 0;
+    const struct glsl_type *ssbo_type =
+        glsl_interface_type(&ssbo_field, 1, GLSL_INTERFACE_PACKING_STD430, false, "rwBuf");
+    nir_variable *ssbo_var = nir_variable_create(b.shader, nir_var_mem_ssbo, ssbo_type, "ssbo0");
+    ssbo_var->data.descriptor_set = 0;
+    ssbo_var->data.binding = 129;
+
+    /* Shared array float lds[64] */
+    nir_variable *sh_var =
+        nir_variable_create(b.shader, nir_var_mem_shared, glsl_array_type(glsl_float_type(), 64, 0), "lds");
+
+    /* Sampled texture2D (binding 0 -> tex slot 32) + sampler (binding 192 -> sampler slot 160) */
+    const struct glsl_type *tex2d_type =
+        glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+    nir_variable *tex_var = nir_variable_create(b.shader, nir_var_uniform, tex2d_type, "r_input_color");
+    tex_var->data.descriptor_set = 0;
+    tex_var->data.binding = 0;
+
+    nir_variable *samp_var =
+        nir_variable_create(b.shader, nir_var_uniform, glsl_bare_sampler_type(), "s_linear");
+    samp_var->data.descriptor_set = 0;
+    samp_var->data.binding = 192;
+
+    /* Storage image2D (binding 64 -> tex slot 96) */
+    const struct glsl_type *img2d_type =
+        glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+    nir_variable *img_var = nir_variable_create(b.shader, nir_var_image, img2d_type, "rw_output");
+    img_var->data.descriptor_set = 0;
+    img_var->data.binding = 64;
+    img_var->data.image.format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+
+    /* Build deref-based UBO load via vulkan_resource_index + load_vulkan_descriptor (32x2) */
+    nir_def *ubo_vri = nir_vulkan_resource_index(
+        &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 128,
+        .desc_type = static_cast<nir_descriptor_type>(6u));
+    nir_def *ubo_desc = nir_load_vulkan_descriptor(&b, 2, 32, ubo_vri);
+    nir_deref_instr *ubo_deref =
+        nir_build_deref_cast(&b, ubo_desc, nir_var_mem_ubo, ubo_type, 0);
+    nir_deref_instr *ubo_fld = nir_build_deref_struct(&b, ubo_deref, 0);
+    nir_def *scale = nir_load_deref(&b, ubo_fld);
+
+    /* Sample texture2D with separate texture & sampler derefs */
+    nir_def *gid = nir_load_global_invocation_id(&b, 32);
+    nir_def *lid = nir_load_local_invocation_index(&b);
+    nir_def *uv = nir_fmul_imm(&b, nir_u2f32(&b, nir_trim_vector(&b, gid, 2)), 0.015625f);
+    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+    tex->op = nir_texop_txl;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->dest_type = nir_type_float32;
+    tex->coord_components = 2;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(&b, tex_var)->def);
+    tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &nir_build_deref_var(&b, samp_var)->def);
+    nir_def_init(&tex->instr, &tex->def, 4, 32);
+    nir_builder_instr_insert(&b, &tex->instr);
+
+    /* Round-trip lane 0 through workgroup shared deref */
+    nir_deref_instr *sh_arr = nir_build_deref_array(&b, nir_build_deref_var(&b, sh_var), lid);
+    nir_store_deref(&b, sh_arr, nir_channel(&b, &tex->def, 0), 1);
+    nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+    nir_def *sh_v = nir_load_deref(&b, sh_arr);
+
+    /* Write SSBO via deref + storage image via image_deref_store */
+    nir_def *ssbo_vri = nir_vulkan_resource_index(
+        &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 129,
+        .desc_type = static_cast<nir_descriptor_type>(7u));
+    nir_def *ssbo_desc = nir_load_vulkan_descriptor(&b, 2, 32, ssbo_vri);
+    nir_deref_instr *ssbo_deref =
+        nir_build_deref_cast(&b, ssbo_desc, nir_var_mem_ssbo, ssbo_type, 0);
+    nir_deref_instr *ssbo_el =
+        nir_build_deref_array(&b, nir_build_deref_struct(&b, ssbo_deref, 0), lid);
+    nir_store_deref(&b, ssbo_el, sh_v, 1);
+
+    nir_def *out_col = nir_fmul(&b, &tex->def, scale);
+    nir_def *coord4 = nir_vec4(&b, nir_channel(&b, gid, 0), nir_channel(&b, gid, 1),
+                               nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+    nir_image_deref_store(&b, &nir_build_deref_var(&b, img_var)->def, coord4,
+                          nir_imm_int(&b, 0), out_col, nir_imm_int(&b, 0));
+
+    return b.shader;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    std::string bc_path = "fixtures/air_m4a_mesh_tess_tile.bc";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--bc") == 0)
+            bc_path = argv[i + 1];
+    }
+
+    std::vector<uint8_t> bc;
+    check(read_file_bytes(bc_path, bc), "load AIR fixture bitcode", bc_path);
+    if (bc.empty()) return 1;
+
+    AirModule mod;
+    std::string perr;
+    check(parse_air_bitcode(bc.data(), bc.size(), mod, perr), "parse_air_bitcode", perr);
+    check(parse_air_metadata(mod, perr), "parse_air_metadata", perr);
+
+    const enum radeon_family kFamilies[2] = {CHIP_GFX1200, CHIP_GFX1201};
+
+    for (enum radeon_family fam : kFamilies) {
+        const char *ftag = (fam == CHIP_GFX1200) ? "gfx1200" : "gfx1201";
+        struct radeon_info rad_info = {};
+        nir_shader_compiler_options nir_opts = {};
+        check(gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts),
+              (std::string("gm_mesa_init_gfx12_target ") + ftag).c_str());
+
+        GmAirCompilerOptions copts;
+        copts.nir_options = &nir_opts;
+
+        /* 1. Object (!air.object -> MESA_SHADER_TASK -> GFX12 ACE compute ISA) */
+        {
+            const AirEntryPointMeta *ep = find_entry(mod, "obj_cull_launch");
+            check(ep && ep->stage == AirStage::Object && ep->object_payload_size == 64u,
+                  (std::string("metadata !air.object ") + ftag).c_str());
+            if (ep) {
+                GmAirLoweringOptions lopts;
+                auto nir_out = lower_air_to_nir(copts, mod, *ep, lopts);
+                check(nir_out.status == GM_AIR_OK && nir_out.nir &&
+                          nir_out.nir->info.stage == MESA_SHADER_TASK,
+                      (std::string("lower !air.object to MESA_SHADER_TASK ") + ftag).c_str(),
+                      nir_out.error_detail);
+                if (nir_out.nir) {
+                    nir_validate_shader(nir_out.nir, "test_m4a: task");
+                    GmTaskCompileOptions topts;
+                    topts.family = fam;
+                    auto compiled = gm_mesa_compile_task_gfx12(nir_out.nir, &rad_info, topts);
+                    check(compiled.ok && !compiled.code.empty(),
+                          (std::string("ACO compile Task shader ") + ftag).c_str(), compiled.error);
+                    ralloc_free(nir_out.nir);
+                }
+            }
+        }
+
+        /* 2. Mesh (!air.mesh -> MESA_SHADER_MESH + paired FS -> GFX12 NGG MS + PS ISA) */
+        {
+            const AirEntryPointMeta *mep = find_entry(mod, "mesh_tri_basic");
+            const AirEntryPointMeta *fep = find_entry(mod, "mesh_frag_color");
+            check(mep && mep->stage == AirStage::Mesh && mep->mesh_max_vertices == 64u &&
+                      mep->mesh_max_primitives == 64u && mep->mesh_has_object_stage,
+                  (std::string("metadata !air.mesh basic ") + ftag).c_str());
+            if (mep && fep) {
+                GmAirLoweringOptions lopts;
+                auto m_out = lower_air_to_nir(copts, mod, *mep, lopts);
+                auto f_out = lower_air_to_nir(copts, mod, *fep, lopts);
+                check(m_out.status == GM_AIR_OK && m_out.nir &&
+                          m_out.nir->info.stage == MESA_SHADER_MESH &&
+                          !m_out.meta.mesh_requires_prim_split,
+                      (std::string("lower !air.mesh basic ") + ftag).c_str(), m_out.error_detail);
+                if (m_out.nir && f_out.nir) {
+                    GmMeshCompileOptions mopts;
+                    mopts.family = fam;
+                    mopts.has_task_shader = true;
+                    auto pipe = gm_mesa_compile_mesh_gfx12(m_out.nir, f_out.nir, &rad_info, mopts);
+                    check(pipe.ok && pipe.mesh.ok && pipe.fs.ok && !pipe.mesh.code.empty(),
+                          (std::string("ACO compile Mesh+FS pipeline ") + ftag).c_str(), pipe.error);
+                }
+                if (m_out.nir) ralloc_free(m_out.nir);
+                if (f_out.nir) ralloc_free(f_out.nir);
+            }
+        }
+
+        /* 3. Metal 512-primitive -> GFX12 256-primitive split & limit contract */
+        {
+            const AirEntryPointMeta *mep512 = find_entry(mod, "mesh_tri_512");
+            check(mep512 && mep512->mesh_max_primitives == 512u,
+                  (std::string("metadata !air.mesh 512-prim ") + ftag).c_str());
+            if (mep512) {
+                /* 3a. Fail-closed when splitting disabled */
+                GmAirLoweringOptions no_split;
+                no_split.allow_mesh_prim_split = false;
+                auto rej = lower_air_to_nir(copts, mod, *mep512, no_split);
+                check(rej.status == GM_AIR_ERR_BUDGET_EXCEEDED && rej.nir == nullptr,
+                      (std::string("fail-closed 512-prim without split ") + ftag).c_str(),
+                      rej.error_detail);
+
+                /* 3b. Split pass 0 [0..255] and pass 1 [256..511] both compile cleanly to GFX12 NGG MS */
+                for (uint32_t pass = 0; pass < 2u; ++pass) {
+                    GmAirLoweringOptions sp;
+                    sp.allow_mesh_prim_split = true;
+                    sp.mesh_prim_pass_index = pass;
+                    auto sp_out = lower_air_to_nir(copts, mod, *mep512, sp);
+                    check(sp_out.status == GM_AIR_OK && sp_out.nir &&
+                              sp_out.meta.mesh_requires_prim_split &&
+                              sp_out.meta.mesh_prim_split_passes == 2u &&
+                              sp_out.nir->info.mesh.max_primitives_out == 256u,
+                          (std::string("lower 512->256 split pass ") + std::to_string(pass) + " " + ftag).c_str(),
+                          sp_out.error_detail);
+                    if (sp_out.nir) {
+                        /* Verify GFX12 bridge rejects >256 if caller mutates past HW cap */
+                        if (pass == 0) {
+                            sp_out.nir->info.mesh.max_primitives_out = 512u;
+                            GmMeshCompileOptions bad_opts;
+                            bad_opts.family = fam;
+                            auto bad_res = gm_mesa_compile_mesh_gfx12(sp_out.nir, nullptr, &rad_info, bad_opts);
+                            check(!bad_res.ok,
+                                  (std::string("GFX12 bridge fail-closed >256 prims ") + ftag).c_str());
+                            sp_out.nir->info.mesh.max_primitives_out = 256u;
+                        }
+                        GmMeshCompileOptions mopts;
+                        mopts.family = fam;
+                        mopts.has_task_shader = false;
+                        auto pipe = gm_mesa_compile_mesh_gfx12(sp_out.nir, nullptr, &rad_info, mopts);
+                        check(pipe.ok && pipe.mesh.ok && !pipe.mesh.code.empty(),
+                              (std::string("ACO compile 512->256 mesh pass ") + std::to_string(pass) + " " + ftag).c_str(),
+                              pipe.error);
+                        ralloc_free(sp_out.nir);
+                    }
+                }
+            }
+        }
+
+        /* 4. Post-Tessellation Vertex (triangle + quad patches -> MESA_SHADER_TESS_EVAL -> GFX12 NGG TES) */
+        {
+            const char *tes_names[2] = {"post_tess_tri_vert", "post_tess_quad_vert"};
+            const uint32_t cp_counts[2] = {3u, 4u};
+            const AirEntryPointMeta *fep = find_entry(mod, "mesh_frag_color");
+            for (int ti = 0; ti < 2; ++ti) {
+                const AirEntryPointMeta *tep = find_entry(mod, tes_names[ti]);
+                check(tep && tep->is_post_tess_vertex && tep->patch_control_points == cp_counts[ti],
+                      (std::string("metadata post-tess ") + tes_names[ti] + " " + ftag).c_str());
+                if (tep && fep) {
+                    GmAirLoweringOptions lopts;
+                    auto t_out = lower_air_to_nir(copts, mod, *tep, lopts);
+                    auto f_out = lower_air_to_nir(copts, mod, *fep, lopts);
+                    check(t_out.status == GM_AIR_OK && t_out.nir &&
+                              t_out.nir->info.stage == MESA_SHADER_TESS_EVAL &&
+                              t_out.meta.is_post_tess_vertex,
+                          (std::string("lower post-tess ") + tes_names[ti] + " " + ftag).c_str(),
+                          t_out.error_detail);
+                    if (t_out.nir && f_out.nir) {
+                        GmTessCompileOptions topts;
+                        topts.family = fam;
+                        topts.patch_control_points = cp_counts[ti];
+                        auto pipe = gm_mesa_compile_tess_eval_gfx12(t_out.nir, f_out.nir, &rad_info, topts);
+                        check(pipe.ok && pipe.vs.ok && pipe.fs.ok && !pipe.vs.code.empty(),
+                              (std::string("ACO compile TES+FS ") + tes_names[ti] + " " + ftag).c_str(),
+                              pipe.error);
+                    }
+                    if (t_out.nir) ralloc_free(t_out.nir);
+                    if (f_out.nir) ralloc_free(f_out.nir);
+                }
+            }
+        }
+
+        /* 5. Metal 3 Tile / Imageblock (!air.tile -> GFX12 ACO ISA, zero IR3 assumptions) */
+        {
+            const AirEntryPointMeta *tile_ep = find_entry(mod, "tile_imageblock_rw");
+            check(tile_ep && tile_ep->stage == AirStage::Tile,
+                  (std::string("metadata !air.tile ") + ftag).c_str());
+            if (tile_ep) {
+                GmAirLoweringOptions lopts;
+                auto tile_out = lower_air_to_nir(copts, mod, *tile_ep, lopts);
+                check(tile_out.status == GM_AIR_OK && tile_out.nir &&
+                          tile_out.meta.is_tile_shader && tile_out.meta.imageblock_stride == 16u,
+                      (std::string("lower !air.tile imageblock ") + ftag).c_str(), tile_out.error_detail);
+                if (tile_out.nir) {
+                    nir_validate_shader(tile_out.nir, "test_m4a: tile_imageblock");
+                    gm_aco_compute_compile_options aco_opts;
+                    aco_opts.family = fam;
+                    auto compiled = gm_mesa_compile_compute_nir_gfx12(tile_out.nir, &rad_info, aco_opts);
+                    check(compiled.ok && !compiled.code.empty(),
+                          (std::string("ACO compile !air.tile imageblock ") + ftag).c_str(),
+                          compiled.error);
+                    ralloc_free(tile_out.nir);
+                }
+            }
+        }
+
+        /* 6. Class A nir_builder GPU ICB Expanders ("icb_expand_compute", "icb_expand_draw") */
+        {
+            nir_shader *cs_icb = gm_meta_build_icb_expand_compute_nir(&nir_opts);
+            check(cs_icb != nullptr && std::strcmp(cs_icb->info.name, "icb_expand_compute") == 0,
+                  (std::string("build icb_expand_compute NIR ") + ftag).c_str());
+            if (cs_icb) {
+                nir_validate_shader(cs_icb, "icb_expand_compute: raw");
+                std::vector<uint8_t> blob;
+                std::string serr;
+                check(gm_mesa_serialize_nir(cs_icb, false, blob, serr) && !contains_spirv_magic(blob),
+                      (std::string("serialize icb_expand_compute zero-SPIR-V ") + ftag).c_str(), serr);
+                nir_shader *deser = gm_mesa_deserialize_nir(blob.data(), blob.size(), &nir_opts, serr);
+                check(deser != nullptr,
+                      (std::string("deserialize icb_expand_compute ") + ftag).c_str(), serr);
+                if (deser) {
+                    nir_validate_shader(deser, "icb_expand_compute: deser");
+                    gm_aco_compute_compile_options aco_opts;
+                    aco_opts.family = fam;
+                    auto res = gm_mesa_compile_compute_nir_gfx12(deser, &rad_info, aco_opts);
+                    check(res.ok && !res.code.empty(),
+                          (std::string("ACO compile icb_expand_compute ") + ftag).c_str(), res.error);
+                    ralloc_free(deser);
+                }
+                ralloc_free(cs_icb);
+            }
+
+            nir_shader *dr_icb = gm_meta_build_icb_expand_draw_nir(&nir_opts);
+            check(dr_icb != nullptr && std::strcmp(dr_icb->info.name, "icb_expand_draw") == 0,
+                  (std::string("build icb_expand_draw NIR ") + ftag).c_str());
+            if (dr_icb) {
+                nir_validate_shader(dr_icb, "icb_expand_draw: raw");
+                std::vector<uint8_t> blob;
+                std::string serr;
+                check(gm_mesa_serialize_nir(dr_icb, false, blob, serr) && !contains_spirv_magic(blob),
+                      (std::string("serialize icb_expand_draw zero-SPIR-V ") + ftag).c_str(), serr);
+                nir_shader *deser = gm_mesa_deserialize_nir(blob.data(), blob.size(), &nir_opts, serr);
+                check(deser != nullptr,
+                      (std::string("deserialize icb_expand_draw ") + ftag).c_str(), serr);
+                if (deser) {
+                    nir_validate_shader(deser, "icb_expand_draw: deser");
+                    gm_aco_compute_compile_options aco_opts;
+                    aco_opts.family = fam;
+                    auto res = gm_mesa_compile_compute_nir_gfx12(deser, &rad_info, aco_opts);
+                    check(res.ok && !res.code.empty(),
+                          (std::string("ACO compile icb_expand_draw ") + ftag).c_str(), res.error);
+                    ralloc_free(deser);
+                }
+                ralloc_free(dr_icb);
+            }
+        }
+
+        /* 7. FSR 3.1.6 pre-ACO deref-to-Stage-Table adapter round-trip */
+        {
+            nir_shader *fsr_raw = build_fsr3_style_deref_compute_nir(&nir_opts);
+            nir_validate_shader(fsr_raw, "fsr3_deref: raw");
+            std::vector<uint8_t> blob;
+            std::string serr;
+            check(gm_mesa_serialize_nir(fsr_raw, false, blob, serr) && !contains_spirv_magic(blob),
+                  (std::string("serialize FSR3 deref NIR zero-SPIR-V ") + ftag).c_str(), serr);
+            ralloc_free(fsr_raw);
+
+            nir_shader *fsr_deser = gm_mesa_deserialize_nir(blob.data(), blob.size(), &nir_opts, serr);
+            check(fsr_deser != nullptr,
+                  (std::string("deserialize FSR3 deref NIR ") + ftag).c_str(), serr);
+            if (fsr_deser) {
+                nir_validate_shader(fsr_deser, "fsr3_deref: post-deser");
+                std::string lerr;
+                const bool lowered = gm_mesa_lower_fsr3_nir_for_gfx12(fsr_deser, {}, &lerr);
+                check(lowered, (std::string("gm_mesa_lower_fsr3_nir_for_gfx12 ") + ftag).c_str(), lerr);
+                if (lowered) {
+                    gm_aco_compute_compile_options aco_opts;
+                    aco_opts.family = fam;
+                    auto res = gm_mesa_compile_compute_nir_gfx12(fsr_deser, &rad_info, aco_opts);
+                    check(res.ok && !res.code.empty(),
+                          (std::string("ACO compile FSR3 lowered NIR ") + ftag).c_str(), res.error);
+                }
+                ralloc_free(fsr_deser);
+            }
+        }
+    }
+
+    std::printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

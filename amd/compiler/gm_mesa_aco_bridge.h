@@ -279,4 +279,24 @@ bool gm_mesa_opt_wmma_coalesce(nir_shader *nir,
                                enum amd_gfx_level gfx_level,
                                bool enable_wmma_coalesce);
 
+/*
+ * Pre-ACO deref-to-Stage-Table lowering adapter for deserialized FSR 3.1.6 compute NIR
+ * shaders (zero libvtn, zero SPIR-V at runtime):
+ *   - Lowers UBO/SSBO/shared derefs via nir_lower_explicit_io
+ *   - Unwraps 32x2 load_vulkan_descriptor(vulkan_resource_index) into Stage Table buffer slots
+ *   - Remaps texture/sampler derefs and image_deref_* intrinsics into bindless Stage Table
+ *     handles matching NativeMetal-AMD's GFX12 descriptor layout
+ */
+struct gm_fsr3_stage_table_map {
+   uint32_t ubo_ssbo_binding_offset = 128u; /* Bindings >= 128 map to buffer slots (bind - 128) */
+   uint32_t sampled_image_slot_base = 32u;  /* Stage Table texture base slot (32 + bind) */
+   uint32_t storage_image_slot_base = 32u;  /* Stage Table storage image base slot (32 + bind) */
+   uint32_t sampler_binding_base = 192u;    /* Sampler bindings >= 192 map to sampler slots */
+   uint32_t sampler_slot_base = 160u;       /* Stage Table sampler base slot (160 + (bind - 192)) */
+};
+
+bool gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
+                                      const gm_fsr3_stage_table_map &map = {},
+                                      std::string *out_error = nullptr);
+
 #endif /* GM_MESA_ACO_BRIDGE_H */

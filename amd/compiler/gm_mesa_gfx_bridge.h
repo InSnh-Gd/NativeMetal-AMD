@@ -351,4 +351,100 @@ struct GmPsPrologOptions {
 gm_aco_compiled_shader gm_mesa_compile_ps_prolog_gfx12(const struct radeon_info *rad_info,
                                                        const GmPsPrologOptions &opts);
 
+/* ---- GFX12 Task / Mesh (NGG MS) & Post-Tessellation Vertex (NGG TES) Compilation ---- */
+
+static constexpr uint32_t kGmGfx12HardwareMaxMeshVertices = 256u;
+static constexpr uint32_t kGmGfx12HardwareMaxMeshPrimitives = 256u;
+
+struct GmTaskCompileOptions {
+   enum radeon_family family = CHIP_GFX1200;
+   bool requires_simdgroup_32 = false;
+   bool enable_inline_buffer_sgprs = true;
+   uint32_t tier2_desc_heap_count = 0;
+   bool record_asm = true;
+   bool record_ir = false;
+};
+
+struct GmMeshCompileOptions {
+   enum radeon_family family = CHIP_GFX1200;
+   bool has_task_shader = false;
+   std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> color_formats = {
+       GM_COLOR_FMT_BGRA8_UNORM, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE,
+       GM_COLOR_FMT_NONE,        GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE,
+   };
+   uint8_t color_write_masks[kGmGfx12MaxColorTargets] = {
+       0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
+   };
+   uint32_t raster_sample_count = 1;
+   bool enable_inline_buffer_sgprs = true;
+   bool ms_wave32 = false;
+   bool fs_wave32 = false;
+   bool ms_requires_simdgroup_32 = false;
+   bool fs_requires_simdgroup_32 = false;
+   uint32_t tier2_desc_heap_count = 0;
+   bool record_asm = true;
+   bool record_ir = false;
+};
+
+struct GmMeshCompiledPipeline {
+   gm_aco_compiled_shader mesh;
+   gm_aco_compiled_shader fs;
+   GmGfxIoLinkInfo io_link;
+   bool needs_scratch_ring = false;
+   uint32_t hw_workgroup_size = 0;
+   bool ok = false;
+   std::string error;
+};
+
+struct GmTessCompileOptions {
+   enum radeon_family family = CHIP_GFX1200;
+   uint32_t num_tess_patches = 32;
+   uint32_t patch_control_points = 3;
+   uint32_t num_vertices_per_primitive = 3;
+   std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> color_formats = {
+       GM_COLOR_FMT_BGRA8_UNORM, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE,
+       GM_COLOR_FMT_NONE,        GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE, GM_COLOR_FMT_NONE,
+   };
+   uint8_t color_write_masks[kGmGfx12MaxColorTargets] = {
+       0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
+   };
+   uint32_t raster_sample_count = 1;
+   bool enable_inline_buffer_sgprs = true;
+   bool tes_wave32 = false;
+   bool fs_wave32 = false;
+   bool tes_requires_simdgroup_32 = false;
+   bool fs_requires_simdgroup_32 = false;
+   uint32_t tier2_desc_heap_count = 0;
+   bool record_asm = true;
+   bool record_ir = false;
+};
+
+/*
+ * Compile a Metal Object shader (MESA_SHADER_TASK) to GFX12 ACE compute ISA via
+ * ac_nir_lower_task_outputs_to_mem + ACO.
+ */
+gm_aco_compiled_shader gm_mesa_compile_task_gfx12(nir_shader *task_nir,
+                                                  const struct radeon_info *rad_info,
+                                                  const GmTaskCompileOptions &opts);
+
+/*
+ * Compile a Metal Mesh shader (MESA_SHADER_MESH) (+ optional paired FS) to GFX12 NGG MS
+ * ISA via ac_nir_lower_mesh_inputs_to_mem + ac_nir_lower_ngg_mesh + ACO (wgp_mode = false).
+ * Strictly enforces GFX12 hardware limits (<= 256 vertices, <= 256 primitives per pass).
+ */
+GmMeshCompiledPipeline gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
+                                                  nir_shader *fs_nir,
+                                                  const struct radeon_info *rad_info,
+                                                  const GmMeshCompileOptions &opts);
+
+/*
+ * Compile a Metal Post-Tessellation Vertex shader (MESA_SHADER_TESS_EVAL) (+ optional FS)
+ * to GFX12 NGG TES ISA via ac_nir_lower_tes_inputs_to_mem + ac_nir_lower_ngg_nogs + ACO
+ * (wgp_mode = false).
+ */
+GmGfxCompiledPipeline gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
+                                                      nir_shader *fs_nir,
+                                                      const struct radeon_info *rad_info,
+                                                      const GmTessCompileOptions &opts);
+
 #endif /* GM_MESA_GFX_BRIDGE_H */

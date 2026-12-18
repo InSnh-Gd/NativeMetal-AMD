@@ -111,6 +111,16 @@ inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;
 inline constexpr uint32_t kGmFbFetchSlotBase = 192u;
 inline constexpr uint32_t kGmTier1ArgbufSlotBase = 256u;
 
+// Hardware GFX12 NGG mesh limits vs Metal 3 mesh limits:
+// Metal permits up to 512 primitives per mesh threadgroup; GFX12 NGG hardware
+// caps each workgroup at 256 vertices and 256 primitives. Shaders exceeding 256
+// primitives either split across two 256-primitive passes (mesh_prim_pass_index
+// 0 and 1) or fail closed when splitting is disabled.
+inline constexpr uint32_t kGmGfx12MaxMeshVertices = 256u;
+inline constexpr uint32_t kGmGfx12MaxMeshPrimitives = 256u;
+inline constexpr uint32_t kGmMetalMaxMeshPrimitives = 512u;
+inline constexpr uint32_t kGmGfx12MaxObjectPayloadBytes = 16384u;
+
 struct GmAirBinding {
     uint32_t kind = GM_AIR_BIND_BUFFER_DEVICE;
     uint32_t metal_index = 0;
@@ -214,6 +224,12 @@ struct GmAirLoweringOptions {
     bool partial_threadgroups = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    // Metal 512-primitive -> GFX12 256-primitive mesh split contract:
+    // When allow_mesh_prim_split is true and mesh_max_primitives in (256, 512],
+    // mesh_prim_pass_index selects pass 0 ([0..255]) or pass 1 ([256..511]).
+    // When allow_mesh_prim_split is false, max_primitives > 256 fails closed.
+    bool allow_mesh_prim_split = true;
+    uint32_t mesh_prim_pass_index = 0u;
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
@@ -246,6 +262,19 @@ struct GmAirReflectionMeta {
     bool uses_tier2_heap = false;
     bool uses_grid_tiles = false;
     bool has_partial_tg_guard = false;
+    // Mesh / Object / Post-Tessellation Vertex / Tile reflection metadata
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    uint32_t mesh_topology = 0; // 1=point, 2=line, 3=triangle
+    uint32_t object_payload_size = 0;
+    bool mesh_has_object_stage = false;
+    bool mesh_requires_prim_split = false;
+    uint32_t mesh_prim_split_passes = 1;
+    bool is_post_tess_vertex = false;
+    uint32_t patch_type = 0; // 1=triangle, 2=quad
+    uint32_t patch_control_points = 0;
+    bool is_tile_shader = false;
+    uint32_t imageblock_stride = 0;
 };
 
 struct GmAirNirOutput {

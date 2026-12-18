@@ -93,4 +93,29 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
                          uint8_t &out_is_int8,
                          uint8_t &out_is_int10);
 
+void
+lower_gfx_stage_table_descriptors(nir_shader *nir,
+                                  const struct ac_shader_args *args,
+                                  struct ac_arg stage_table_va_arg,
+                                  struct ac_arg tier2_heap_va_arg,
+                                  uint32_t inline_buffer_mask,
+                                  const uint8_t *inline_buffer_slots,
+                                  const struct ac_arg *inline_buffer_vas,
+                                  uint8_t num_inline_buffers,
+                                  uint32_t tier2_desc_heap_count);
+
+void
+run_gfx12_common_nir_backend_passes(nir_shader *nir,
+                                    const struct radeon_info *rad_info,
+                                    const struct ac_shader_args *args,
+                                    enum ac_hw_stage hw_stage,
+                                    unsigned wave_size,
+                                    unsigned workgroup_size);
+
+void
+lower_fs_metal_pre_link_intrinsics(nir_shader *fs_nir, bool &out_uses_barycentric_coord);
+
+void
+lower_fs_provoking_vtx_arg(nir_shader *fs_nir, const gm_gfx12_fs_args &fs_args);
+
 } // namespace gm::gfx_detail

@@ -171,4 +171,26 @@ nir_shader *gm_meta_build_mps_conv2d_wmma_nir(const nir_shader_compiler_options 
                                               bool bfloat16,
                                               uint32_t epilogue_mode);
 
+/*
+ * Class A: Pure nir_builder GPU Indirect Command Buffer (ICB) PM4 expanders
+ * (zero SPIR-V even at build time), matching Garnet's GFX12 ICB ABI:
+ *   - "icb_expand_compute": expands NativeIcbComputeSlot (384B) + NativeIcbComputePsoMirror (64B)
+ *     into fixed 56-dw GFX12 compute PM4 windows (SET_SH_REG, optional L0 barrier,
+ *     DISPATCH_DIRECT with PARTIAL_TG_EN=0, multi-dw NOP for invalid/empty slots, IB chain tail).
+ *   - "icb_expand_draw": expands NativeIcbDrawSlot (640B) + NativeIcbRenderPsoMirror (96B)
+ *     into fixed 96-dw GFX12 graphics PM4 windows (GS/PS SH regs, UCONFIG prim/index/offset regs,
+ *     DRAW_INDEX_AUTO / DRAW_INDEX_2, optional VRS BOP WA, multi-dw NOP, IB chain tail).
+ * Canonical NIR slots:
+ *   slot 0: NativeIcbRangeParams (128B)
+ *   slot 1: optional parent compute/vertex buffer VA table (31 x uint64)
+ *   slot 2: optional parent fragment buffer VA table (31 x uint64, draw only)
+ */
+nir_shader *gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts);
+gm_aco_compiled_shader gm_meta_compile_icb_expand_compute(enum radeon_family family,
+                                                          const gm_meta_compile_options &opts = {});
+
+nir_shader *gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts);
+gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family family,
+                                                       const gm_meta_compile_options &opts = {});
+
 #endif /* GM_NIR_META_COMPUTE_H */

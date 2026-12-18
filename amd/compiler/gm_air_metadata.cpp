@@ -213,6 +213,29 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::PatchId;
         } else if (key == "air.position_in_patch") {
             arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_control_point" || key == "air.patch_input") {
+            arg.kind = AirArgKind::PatchControlPoint;
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                arg.location_index = static_cast<uint32_t>(v);
+                arg.has_location_index = true;
+                ++i;
+            }
+        } else if (key == "air.object_data" || key == "air.payload") {
+            arg.kind = AirArgKind::ObjectPayload;
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                arg.type_size = static_cast<uint32_t>(v);
+                ++i;
+            }
+        } else if (key == "air.mesh_grid_properties") {
+            arg.kind = AirArgKind::MeshGridProperties;
+        } else if (key == "air.mesh") {
+            arg.kind = AirArgKind::Mesh;
+        } else if (key == "air.thread_position_in_tile") {
+            arg.kind = AirArgKind::ThreadPosInTile;
+        } else if (key == "air.threads_per_tile") {
+            arg.kind = AirArgKind::ThreadsPerTile;
+        } else if (key == "air.thread_index_in_tile") {
+            arg.kind = AirArgKind::ThreadIndexInTile;
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
                 const uint32_t md_id = node.operands[i++];
@@ -573,12 +596,30 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                             ep.uses_simdgroup = true;
                             ep.requires_simdgroup_32 = true;
                         }
+                        if (arg.kind == AirArgKind::PositionInPatch || arg.kind == AirArgKind::PatchId ||
+                            arg.kind == AirArgKind::PatchControlPoint) {
+                            ep.is_post_tess_vertex = true;
+                        }
+                        if (arg.kind == AirArgKind::ObjectPayload) {
+                            if (arg.type_size > ep.object_payload_size)
+                                ep.object_payload_size = arg.type_size;
+                            if (stage == AirStage::Mesh)
+                                ep.mesh_has_object_stage = true;
+                        }
+                        if (arg.kind == AirArgKind::Mesh && !arg.type_name.empty()) {
+                            if (arg.type_name.find("point") != std::string::npos)
+                                ep.mesh_topology = AirMeshTopology::Point;
+                            else if (arg.type_name.find("line") != std::string::npos)
+                                ep.mesh_topology = AirMeshTopology::Line;
+                            else if (arg.type_name.find("triangle") != std::string::npos)
+                                ep.mesh_topology = AirMeshTopology::Triangle;
+                        }
                         ep.inputs.push_back(std::move(arg));
                     }
                 }
             }
         }
-        // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size / early_fragment_tests)
+        // Check extra entry tags (e.g. reqd_workgroup_size, early_fragment_tests, air.patch, air.mesh)
         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
             std::string direct_tag;
             if (md_is_string(mod, entry_md->operands[k], direct_tag)) {
@@ -607,6 +648,67 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     }
                 } else if (tag == "air.early_fragment_tests") {
                     ep.early_fragment_tests = true;
+                } else if (tag == "air.patch") {
+                    ep.is_post_tess_vertex = true;
+                    for (size_t pi = 1; pi < extra->operands.size(); ++pi) {
+                        std::string ps;
+                        uint64_t pv = 0;
+                        if (md_is_string(mod, extra->operands[pi], ps)) {
+                            if (ps == "triangle" || ps == "air.patch_triangle")
+                                ep.patch_type = AirPatchType::Triangle;
+                            else if (ps == "quad" || ps == "air.patch_quad")
+                                ep.patch_type = AirPatchType::Quad;
+                        } else if (md_is_uint(mod, extra->operands[pi], pv) && pv <= 32u) {
+                            ep.patch_control_points = static_cast<uint32_t>(pv);
+                        }
+                    }
+                } else if (tag == "air.mesh_properties" || tag == "air.mesh") {
+                    for (size_t mi = 1; mi < extra->operands.size(); ++mi) {
+                        std::string mk;
+                        if (!md_is_string(mod, extra->operands[mi], mk)) continue;
+                        uint64_t mv = 0;
+                        std::string ms;
+                        if ((mk == "air.max_vertices" || mk == "max_vertices") &&
+                            mi + 1 < extra->operands.size() && md_is_uint(mod, extra->operands[mi + 1], mv)) {
+                            ep.mesh_max_vertices = static_cast<uint32_t>(mv);
+                            ++mi;
+                        } else if ((mk == "air.max_primitives" || mk == "max_primitives") &&
+                                   mi + 1 < extra->operands.size() && md_is_uint(mod, extra->operands[mi + 1], mv)) {
+                            ep.mesh_max_primitives = static_cast<uint32_t>(mv);
+                            ++mi;
+                        } else if ((mk == "air.topology" || mk == "topology") &&
+                                   mi + 1 < extra->operands.size() && md_is_string(mod, extra->operands[mi + 1], ms)) {
+                            if (ms == "point") ep.mesh_topology = AirMeshTopology::Point;
+                            else if (ms == "line") ep.mesh_topology = AirMeshTopology::Line;
+                            else if (ms == "triangle") ep.mesh_topology = AirMeshTopology::Triangle;
+                            ++mi;
+                        } else if ((mk == "air.payload_size" || mk == "payload_size") &&
+                                   mi + 1 < extra->operands.size() && md_is_uint(mod, extra->operands[mi + 1], mv)) {
+                            ep.object_payload_size = static_cast<uint32_t>(mv);
+                            ++mi;
+                        } else if (mk == "air.has_object_stage") {
+                            ep.mesh_has_object_stage = true;
+                        }
+                    }
+                } else if (tag == "air.max_vertices" && extra->operands.size() >= 2) {
+                    uint64_t mv = 0;
+                    if (md_is_uint(mod, extra->operands[1], mv))
+                        ep.mesh_max_vertices = static_cast<uint32_t>(mv);
+                } else if (tag == "air.max_primitives" && extra->operands.size() >= 2) {
+                    uint64_t mp = 0;
+                    if (md_is_uint(mod, extra->operands[1], mp))
+                        ep.mesh_max_primitives = static_cast<uint32_t>(mp);
+                } else if (tag == "air.topology" && extra->operands.size() >= 2) {
+                    std::string ms;
+                    if (md_is_string(mod, extra->operands[1], ms)) {
+                        if (ms == "point") ep.mesh_topology = AirMeshTopology::Point;
+                        else if (ms == "line") ep.mesh_topology = AirMeshTopology::Line;
+                        else if (ms == "triangle") ep.mesh_topology = AirMeshTopology::Triangle;
+                    }
+                } else if (tag == "air.object_payload_size" && extra->operands.size() >= 2) {
+                    uint64_t ps = 0;
+                    if (md_is_uint(mod, extra->operands[1], ps))
+                        ep.object_payload_size = static_cast<uint32_t>(ps);
                 }
             }
         }
@@ -749,6 +851,7 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.mesh", AirStage::Mesh);
     parse_entry_list(mod, "air.object", AirStage::Object);
     parse_entry_list(mod, "air.intersection", AirStage::Intersection);
+    parse_entry_list(mod, "air.tile", AirStage::Tile);
 
     return true;
 }

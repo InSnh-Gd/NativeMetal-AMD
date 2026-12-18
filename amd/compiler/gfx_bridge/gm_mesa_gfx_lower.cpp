@@ -4,7 +4,7 @@
 
 using namespace gm::gfx_detail;
 
-namespace {
+namespace gm::gfx_detail {
 
 void
 lower_gfx_stage_table_descriptors(nir_shader *nir,
@@ -30,6 +30,10 @@ lower_gfx_stage_table_descriptors(nir_shader *nir,
    }
    gm_mesa_lower_stage_table_descriptors_ex(nir, &adapter, tier2_desc_heap_count);
 }
+
+} // namespace gm::gfx_detail
+
+namespace {
 
 uint32_t
 vertex_format_byte_size(GmVertexFormat fmt)
@@ -479,6 +483,10 @@ lower_vs_ngg_abi_intrinsics(nir_shader *vs_nir,
    }
 }
 
+} // namespace
+
+namespace gm::gfx_detail {
+
 void
 lower_fs_metal_pre_link_intrinsics(nir_shader *fs_nir, bool &out_uses_barycentric_coord)
 {
@@ -777,8 +785,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    nir_divergence_analysis(nir);
 }
 
-
-} // namespace
+} // namespace gm::gfx_detail
 
 
 GmGfxCompiledPipeline

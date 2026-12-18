@@ -11,8 +11,21 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         out.type_id = inst.type_id;
 
         if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
-            starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
-            return lower_imageblock_call(name,inst,args,out);
+            starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_")) {
+            bool ext_handled = false;
+            if (!lower_tile_imageblock_ext(name, inst, args, out, ext_handled)) return false;
+            if (ext_handled) return true;
+            return lower_imageblock_call(name, inst, args, out);
+        }
+
+        if (starts_with(name, "air.mesh.") || starts_with(name, "air.set_mesh_") ||
+            starts_with(name, "air.mesh_grid_properties.") ||
+            starts_with(name, "air.set_threadgroups_per_grid") ||
+            starts_with(name, "air.object.")) {
+            bool mesh_handled = false;
+            if (!lower_mesh_object_call(name, inst, args, out, mesh_handled)) return false;
+            if (mesh_handled) return true;
+        }
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||

@@ -43,6 +43,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir_tex_img.cpp` | Texture sample/fetch/read/write/query lowering (`1D`/`2D`/`2DArray`/`3D`/`Cube`/`Buffer`) and tile imageblock ops. |
 | `gm_air_to_nir_intrinsics.cpp` | Scalar/vector math, `bfloat16` math intrinsics, bit manipulation, barriers, and subgroup/quad shuffles & reductions. |
 | `gm_air_to_nir_wmma_tensor.cpp` | Bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering and Metal 4 `air.tensor.*` / `matmul2d` lowering. |
+| `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), and `!air.tile` LDS imageblock lowering. |
 | `gm_air_to_nir_insts.cpp` | Stage output emission and non-terminator LLVM instruction lowering (`BinOp`, `UnOp`, `Cast`, `Cmp`, `Select`, `Shuffle`, `Extract`/`Insert`, `Call`). |
 | `gm_air_to_nir_ptr_prepass.cpp` | Spill-slot construction, constant pointer chain tracing, and pre-CFG pointer provenance analysis (`run_ptr_prepass`). |
 | `gm_air_to_nir_cfg.cpp` | Structured control-flow, reducible loop, switch, and cross-BB PHI reconstruction (`lower_function`). |
@@ -54,6 +55,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_aco_target_partial.cpp` | GFX12 target init (`glsl_type_singleton_init_or_ref`), ABI snapshot, wave-size policy, post-AIR NIR cleanup, and software partial-threadgroup lowering. |
 | `gm_mesa_aco_descriptors.cpp` | 16-SGPR compute argument ABI builder and Stage Table / inline-SGPR / Tier-2 clamped descriptor lowering (preserving K$ coherence). |
 | `gm_mesa_aco_compile.cpp` | Compute NIR optimization & ACO lowering pipeline, `nir_serialize`/`nir_deserialize`, and `gm_mesa_opt_wmma_coalesce()`. |
+| `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. |
 
 ### 5. Mesa NIR/ACO GFX12 Graphics Bridge (`amd/compiler/gfx_bridge/`)
 | Unit | Responsibilities |
@@ -61,6 +63,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_gfx_internal.h` | Internal graphics callback struct and VS/PS argument/lowering helpers. |
 | `gm_mesa_gfx_abi_io.cpp` | ACO binary callback, GFX12 NGG VS / PS argument layouts, `SPI_SHADER_COL_FORMAT` mapping, and VS-to-PS I/O linking. |
 | `gm_mesa_gfx_lower.cpp` | GFX12 NGG vertex & pixel shader NIR lowering and full paired `gm_mesa_compile_graphics_gfx12()` compilation (`wgp_mode = false`). |
+| `gm_mesa_gfx_mesh_tess.cpp` | GFX12 Task (`ac_nir_lower_task_outputs_to_mem`), NGG Mesh (`ac_nir_lower_mesh_inputs_to_mem` + `ac_nir_lower_ngg_mesh`, 256-prim cap), and NGG TES (`ac_nir_lower_tes_inputs_to_mem`) compilation. |
 | `gm_mesa_gfx_parts.cpp` | Standalone GFX12 VS prolog, PS prolog, and PS epilog part compilation. |
 
 ### 6. Pure `nir_builder` Meta Shaders (`amd/compiler/meta_compute/` & `gm_nir_meta_gfx.cpp`)
@@ -70,6 +73,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `meta_compute/gm_nir_meta_blit.cpp` | Vectorized `buffer_copy`, `buffer_fill`, `buf_to_tex2d`, `tex2d_to_buf`, and `tex2d_copy` compute meta shaders. |
 | `meta_compute/gm_nir_meta_mtl4.cpp` | Metal 4 `mtl4_indirect_threads` (24B -> 12B) and `arg_summary` canonical `nir_builder` shaders. |
 | `meta_compute/gm_nir_meta_ai_fx.cpp` | GFX12 Wave32 16x16x16 WMMA `mlx_gemm_wmma` (FP16/BF16/INT8/UINT8/FP8 E4M3/FP8 E5M2, NN/NT/TN/TT, bias+ReLU), `mlfg_wmma_block`, `spatial_denoise`, `temporal_denoise`, and `mps_conv2d_wmma`. |
+| `meta_compute/gm_nir_meta_icb.cpp` | Class A pure `nir_builder` GPU ICB PM4 expanders (`icb_expand_compute` 56-dw / `icb_expand_draw` 96-dw, `PARTIAL_TG_EN=0`, multi-dw `NOP` fail-closed slots, IB chain tail). |
 | `gm_nir_meta_gfx.cpp` | Fullscreen triangle, MSAA resolve, and color/depth clear graphics meta shaders. |
 
 ## Verification & Governance (`amd/tests/`, `amd/docs/`, `amd/tools/`)

@@ -24,18 +24,18 @@ GmAirNirOutput AirToNirLowerer::run() {
             out.error_detail = "compiler_opts.nir_options must be populated via ac_nir_set_options()";
             return out;
         }
-        if (entry_.stage == AirStage::Mesh || entry_.stage == AirStage::Object ||
-            entry_.stage == AirStage::Intersection) {
-            const char *sname = (entry_.stage == AirStage::Mesh) ? "mesh"
-                              : (entry_.stage == AirStage::Object ? "object" : "intersection");
+        if (entry_.stage == AirStage::Intersection) {
             out.status = GM_AIR_ERR_UNSUPPORTED_STAGE;
-            out.error_detail = std::string("UNSUPPORTED(stage: ") + sname + ")";
+            out.error_detail = "UNSUPPORTED(stage: intersection)";
             return out;
         }
 
         mesa_shader_stage stage = MESA_SHADER_COMPUTE;
-        if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
-        else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+        if (!configure_mesh_object_tess_tile_stage(stage)) {
+            out.status = (status_ != GM_AIR_OK) ? status_ : GM_AIR_ERR_UNSUPPORTED_STAGE;
+            out.error_detail = err_;
+            return out;
+        }
 
         b_ = nir_builder_init_simple_shader(stage, compiler_opts_.nir_options,
                                             "%s", entry_.func_name.c_str());
@@ -47,8 +47,9 @@ GmAirNirOutput AirToNirLowerer::run() {
         if (stage == MESA_SHADER_FRAGMENT) {
             b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
         }
+        apply_stage_info_post_init(stage);
 
-        if (stage == MESA_SHADER_COMPUTE) {
+        if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
             const bool has_fixed_ls =
                 (opts_.local_size_override[0] || opts_.local_size_override[1] || opts_.local_size_override[2]) ||
                 (entry_.reqd_workgroup_size[0] || entry_.reqd_workgroup_size[1] || entry_.reqd_workgroup_size[2]);
@@ -60,6 +61,17 @@ GmAirNirOutput AirToNirLowerer::run() {
                     b_.shader->info.workgroup_size[i] = static_cast<uint16_t>(ls);
                     meta_.local_size[i] = ls;
                 }
+                b_.shader->info.workgroup_size_variable = false;
+            } else if (stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
+                const uint32_t def_wg = entry_.max_total_threads_per_threadgroup
+                                            ? std::min(entry_.max_total_threads_per_threadgroup, 128u)
+                                            : 32u;
+                b_.shader->info.workgroup_size[0] = static_cast<uint16_t>(def_wg);
+                b_.shader->info.workgroup_size[1] = 1;
+                b_.shader->info.workgroup_size[2] = 1;
+                meta_.local_size[0] = def_wg;
+                meta_.local_size[1] = 1;
+                meta_.local_size[2] = 1;
                 b_.shader->info.workgroup_size_variable = false;
             } else {
                 // Metal compute kernels receive threadsPerThreadgroup dynamically at dispatch time

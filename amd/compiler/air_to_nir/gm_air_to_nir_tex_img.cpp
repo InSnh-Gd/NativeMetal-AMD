@@ -854,10 +854,14 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
         args[1].ptr.address_space!=4 || !vec2(3) || !vec2(5) || !args[6].ssa ||
         !zero(7))
         return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock operation "+name);
-    const unsigned count=contains(name,".v4f16") ? 4 : contains(name,".v2f16") ? 2 :
-                         contains(name,".f16") ? 1 : 0;
+    const bool is_f32 = contains(name, ".v4f32") || contains(name, ".v2f32") || contains(name, ".f32");
+    const unsigned elem_bits = is_f32 ? 32u : 16u;
+    const unsigned count = (contains(name, ".v4f16") || contains(name, ".v4f32")) ? 4u
+                         : (contains(name, ".v2f16") || contains(name, ".v2f32")) ? 2u
+                         : (contains(name, ".f16") || contains(name, ".f32"))     ? 1u
+                                                                                  : 0u;
     uint64_t region=0;
-    if (!count || count*2>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
+    if (!count || count*(elem_bits/8u)>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
         (region && !vec2(4)))
         return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid imageblock copy type or extent");
     nir_def *w=imageblock_parameter(0);
@@ -889,8 +893,8 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
     nir_def *index=nir_iadd(&b_,nir_channel(&b_,src,0),nir_imul(&b_,nir_channel(&b_,src,1),w));
     nir_def *address=nir_iadd(&b_,base,nir_imul_imm(&b_,index,imageblock_stride_));
     struct _nir_load_shared_indices load{};
-    load.align_mul=2;
-    nir_def *v=_nir_build_load_shared(&b_,count,16,address,load);
+    load.align_mul=elem_bits/8u;
+    nir_def *v=_nir_build_load_shared(&b_,count,elem_bits,address,load);
     nir_def *color=resize_vec(v->bit_size == 32 ? v : nir_f2f32(&b_,v),4);
     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
     struct _nir_bindless_image_store_indices write{};

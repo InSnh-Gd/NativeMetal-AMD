@@ -204,6 +204,20 @@ enum class AirStage : uint8_t {
     Mesh,
     Object,
     Intersection,
+    Tile,
+};
+
+enum class AirMeshTopology : uint8_t {
+    Unknown = 0,
+    Point = 1,
+    Line = 2,
+    Triangle = 3,
+};
+
+enum class AirPatchType : uint8_t {
+    None = 0,
+    Triangle = 1,
+    Quad = 2,
 };
 
 enum class AirArgKind : uint8_t {
@@ -253,6 +267,13 @@ enum class AirArgKind : uint8_t {
     AmplificationId,
     PatchId,
     PositionInPatch,
+    PatchControlPoint,
+    ObjectPayload,
+    MeshGridProperties,
+    Mesh,
+    ThreadPosInTile,
+    ThreadsPerTile,
+    ThreadIndexInTile,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -371,6 +392,16 @@ struct AirEntryPointMeta {
     bool uses_simdgroup = false;
     bool requires_simdgroup_32 = false;
     bool early_fragment_tests = false;
+    // Mesh / Object stage metadata (!air.mesh / !air.object)
+    uint32_t mesh_max_vertices = 0;
+    uint32_t mesh_max_primitives = 0;
+    AirMeshTopology mesh_topology = AirMeshTopology::Unknown;
+    uint32_t object_payload_size = 0;
+    bool mesh_has_object_stage = false;
+    // Post-tessellation vertex metadata (!air.patch / [[position_in_patch]] / [[patch_id]])
+    bool is_post_tess_vertex = false;
+    AirPatchType patch_type = AirPatchType::None;
+    uint32_t patch_control_points = 0;
 };
 
 struct AirModule {

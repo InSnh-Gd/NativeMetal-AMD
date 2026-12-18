@@ -933,6 +933,12 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             out.ssa = v;
             return true;
         }
+        if (ptr.kind == PtrKind::TaskPayload) {
+            return lower_task_payload_load(ptr, res_tid, eff_align, out);
+        }
+        if (ptr.kind == PtrKind::PatchControlPoint) {
+            return lower_patch_cp_load(ptr, res_tid, out);
+        }
         if (ptr.kind == PtrKind::Selected && ptr.sel_cond && ptr.sel_true && ptr.sel_false) {
             bool bv = false;
             if (eval_const_bool(ptr.sel_cond, bv)) {
@@ -1013,6 +1019,8 @@ bool AirToNirLowerer::ptr_tree_has_scalar_readable_leaf(const PointerRef &p, int
             case PtrKind::GlobalAddr:
             case PtrKind::DeviceBuffer:
             case PtrKind::ThreadgroupBuffer:
+            case PtrKind::TaskPayload:
+            case PtrKind::PatchControlPoint:
             case PtrKind::PredicatedOff:
                 return !p.is_resource_array_ptr;
             case PtrKind::Invalid:
@@ -1032,6 +1040,7 @@ bool AirToNirLowerer::ptr_tree_has_writable_leaf(const PointerRef &p, int depth)
             case PtrKind::GlobalAddr:
             case PtrKind::DeviceBuffer:
             case PtrKind::ThreadgroupBuffer:
+            case PtrKind::TaskPayload:
                 return true;
             case PtrKind::Selected:
                 return (p.sel_true && ptr_tree_has_writable_leaf(*p.sel_true, depth + 1)) ||
@@ -1298,6 +1307,9 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             idx.align_offset = 0;
             _nir_build_store_shared(&b_, sv, sh_off, idx);
             return true;
+        }
+        if (ptr.kind == PtrKind::TaskPayload) {
+            return lower_task_payload_store(ptr, val, eff_align);
         }
         if (ptr.kind == PtrKind::Selected && ptr.sel_cond && ptr.sel_true && ptr.sel_false) {
             bool bv = false;

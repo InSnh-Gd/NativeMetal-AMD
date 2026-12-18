@@ -849,20 +849,24 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
 
         switch (arg.kind) {
             case AirArgKind::Imageblock: {
-                if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
-                    !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||
-                    arg.type_name.find("layout_explicit") == std::string::npos) {
+                const bool is_tile = (entry_.stage == AirStage::Tile);
+                const bool is_compute = (entry_.stage == AirStage::Compute);
+                const bool explicit_layout = (arg.type_name.find("layout_explicit") != std::string::npos);
+                if ((!is_compute && !is_tile) || !opts_.bindless || imageblock_stride_ ||
+                    !arg.type_size || arg.type_size > 32768 || arg.address_space > 4 ||
+                    (is_compute && !explicit_layout)) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
                 }
                 imageblock_stride_ = arg.type_size;
+                meta_.imageblock_stride = arg.type_size;
                 uses_buffer_va_table_ = true;
                 meta_.uses_bindless = true;
-                // air.imageblock_data addresses this implicit block. It
-                // is not a texture argument or a host buffer binding.
+                meta_.uses_shared_mem = true;
+                // air.imageblock_data / read / write address this LDS imageblock.
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::ThreadgroupBuffer;
                 av.ptr.address_space = 4;
-                av.ptr.byte_offset = nir_imm_int(&b_,0);
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 break;
             }
             case AirArgKind::Buffer: {
@@ -1326,9 +1330,16 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::AmplificationId:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: amplification_id)");
             case AirArgKind::PatchId:
-                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: patch_id)");
             case AirArgKind::PositionInPatch:
-                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: position_in_patch)");
+            case AirArgKind::PatchControlPoint:
+            case AirArgKind::ObjectPayload:
+            case AirArgKind::MeshGridProperties:
+            case AirArgKind::Mesh:
+            case AirArgKind::ThreadPosInTile:
+            case AirArgKind::ThreadsPerTile:
+            case AirArgKind::ThreadIndexInTile:
+                if (!bind_mesh_tess_tile_arg(arg, tid, av)) return false;
+                break;
             case AirArgKind::VertexInput: {
                 uint32_t nc = 1, bs = 32;
                 bool fp = false;

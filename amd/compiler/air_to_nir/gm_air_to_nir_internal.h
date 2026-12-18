@@ -77,6 +77,10 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    TaskPayload, // Metal object_data payload shared between !air.object (TASK) and !air.mesh (MESH)
+    MeshHandle,  // Metal mesh<...> handle argument in !air.mesh
+    MeshGridProps, // Metal mesh_grid_properties argument in !air.object
+    PatchControlPoint, // Metal [[patch(...)]] per-control-point / per-patch tessellation input
 };
 
 inline const char *ptr_kind_name(PtrKind k) {
@@ -99,6 +103,10 @@ inline const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::TaskPayload: return "TaskPayload";
+        case PtrKind::MeshHandle: return "MeshHandle";
+        case PtrKind::MeshGridProps: return "MeshGridProps";
+        case PtrKind::PatchControlPoint: return "PatchControlPoint";
     }
     return "Unknown";
 }
@@ -551,6 +559,11 @@ private:
     const std::unordered_map<uint32_t, GmAirFuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
+    uint32_t mesh_prim_pass_base_ = 0;
+    uint32_t mesh_prim_pass_cap_ = kGmGfx12MaxMeshPrimitives;
+    uint32_t mesh_max_verts_ = 0;
+    uint32_t mesh_max_prims_total_ = 0;
+    uint32_t mesh_verts_per_prim_ = 3;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     GmAirReflectionMeta meta_;
@@ -1156,6 +1169,17 @@ nir_def *imageblock_parameter(unsigned field) {
 
 bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                            const std::vector<AirVal> &args, AirVal &out);
+
+    bool configure_mesh_object_tess_tile_stage(mesa_shader_stage &stage);
+    void apply_stage_info_post_init(mesa_shader_stage stage);
+    bool bind_mesh_tess_tile_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
+    bool lower_mesh_object_call(const std::string &name, const AirInst &inst,
+                                const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_tile_imageblock_ext(const std::string &name, const AirInst &inst,
+                                   const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_task_payload_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out);
+    bool lower_task_payload_store(const PointerRef &ptr, const AirVal &val, uint32_t align);
+    bool lower_patch_cp_load(const PointerRef &ptr, uint32_t res_tid, AirVal &out);
 
 
     bool lower_intrinsic_call(const std::string &name,

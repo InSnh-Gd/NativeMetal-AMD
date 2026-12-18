@@ -373,9 +373,11 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
          *out_err = "null vs_nir or out_link";
       return false;
    }
-   if (vs_nir->info.stage != MESA_SHADER_VERTEX) {
+   if (vs_nir->info.stage != MESA_SHADER_VERTEX &&
+       vs_nir->info.stage != MESA_SHADER_TESS_EVAL &&
+       vs_nir->info.stage != MESA_SHADER_MESH) {
       if (out_err)
-         *out_err = "vs_nir must have MESA_SHADER_VERTEX stage";
+         *out_err = "pre-raster shader must be MESA_SHADER_VERTEX, MESA_SHADER_TESS_EVAL, or MESA_SHADER_MESH";
       return false;
    }
    if (fs_nir && fs_nir->info.stage != MESA_SHADER_FRAGMENT) {
@@ -444,12 +446,13 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       pos_fmt |= S_02864C_POS3_EXPORT_FORMAT(V_02864C_SPI_SHADER_4COMP);
    out_link->spi_shader_pos_format = pos_fmt;
 
-   /* Deterministic VS output parameter slot assignment (VARYING_SLOT_VAR0..VAR31, etc.) */
+   /* Deterministic pre-raster output parameter slot assignment (VARYING_SLOT_VAR0..VAR31, etc.) */
    uint32_t param_count = 0;
    uint64_t param_mask = vs_written & ~(VARYING_BIT_POS | VARYING_BIT_PSIZ | VARYING_BIT_LAYER |
                                         VARYING_BIT_VIEWPORT | VARYING_BIT_CLIP_DIST0 |
                                         VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 |
-                                        VARYING_BIT_CULL_DIST1);
+                                        VARYING_BIT_CULL_DIST1 | VARYING_BIT_PRIMITIVE_INDICES |
+                                        VARYING_BIT_PRIMITIVE_COUNT | VARYING_BIT_CULL_PRIMITIVE);
 
    if (fs_nir) {
       const uint64_t fs_reads = fs_nir->info.inputs_read;
