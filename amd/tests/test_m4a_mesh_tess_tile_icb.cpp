@@ -441,7 +441,8 @@ int main(int argc, char **argv) {
                 check(lowered, (std::string("gm_mesa_lower_fsr3_nir_for_gfx12 ") + ftag).c_str(), lerr);
                 if (lowered) {
                     /* Regression check: every vulkan_resource_index must carry its
-                     * mapped Stage Table slot in src[0] (read by decode_vulkan_res_index). */
+                     * mapped Stage Table slot in src[0] and clear .binding = 0 so
+                     * downstream passes can never double-count the slot offset. */
                     bool vri_slots_ok = true;
                     unsigned vri_seen = 0;
                     unsigned vri_nonzero_slot = 0;
@@ -454,18 +455,17 @@ int main(int argc, char **argv) {
                                 if (intr->intrinsic != nir_intrinsic_vulkan_resource_index)
                                     continue;
                                 ++vri_seen;
-                                const uint32_t bind = nir_intrinsic_binding(intr);
-                                if (!nir_src_is_const(intr->src[0]) ||
-                                    nir_src_as_uint(intr->src[0]) != bind) {
+                                if (nir_intrinsic_binding(intr) != 0u ||
+                                    !nir_src_is_const(intr->src[0])) {
                                     vri_slots_ok = false;
-                                }
-                                if (bind > 0)
+                                } else if (nir_src_as_uint(intr->src[0]) > 0u) {
                                     ++vri_nonzero_slot;
+                                }
                             }
                         }
                     }
                     check(vri_slots_ok && vri_seen >= 3 && vri_nonzero_slot >= 2,
-                          (std::string("FSR3 vulkan_resource_index src[0] slot parity ") + ftag).c_str());
+                          (std::string("FSR3 vulkan_resource_index src[0] slot parity & binding==0 ") + ftag).c_str());
 
                     gm_aco_compute_compile_options aco_opts;
                     aco_opts.family = fam;

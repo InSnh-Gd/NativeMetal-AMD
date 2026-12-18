@@ -78,7 +78,7 @@ gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
             nir_def *arr_idx = vri->src[0].ssa ? vri->src[0].ssa : nir_imm_int(&b, 0);
             nir_def *slot_idx = buf_slot ? nir_iadd_imm(&b, arr_idx, buf_slot) : arr_idx;
             nir_def *idx1 = nir_vulkan_resource_index(
-                &b, 1, 32, slot_idx, .desc_set = 0, .binding = buf_slot,
+                &b, 1, 32, slot_idx, .desc_set = 0, .binding = 0,
                 .desc_type = nir_intrinsic_desc_type(vri));
             nir_def *pair = nir_vec2(&b, idx1, nir_imm_int(&b, 0));
             nir_def_rewrite_uses(&intr->def, pair);
@@ -131,7 +131,7 @@ gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
                   nir_def *arr_idx = extract_deref_array_index(b, deref);
                   nir_def *slot_idx = mapped_slot ? nir_iadd_imm(&b, arr_idx, mapped_slot) : arr_idx;
                   nir_def *idx = nir_vulkan_resource_index(
-                      &b, 1, 32, slot_idx, .desc_set = 0, .binding = mapped_slot,
+                      &b, 1, 32, slot_idx, .desc_set = 0, .binding = 0,
                       .desc_type = static_cast<nir_descriptor_type>(is_sampler ? 0u : 2u));
                   tex->src[i].src_type = is_sampler ? nir_tex_src_sampler_handle
                                                     : nir_tex_src_texture_handle;
@@ -169,7 +169,7 @@ gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
             nir_def *arr_idx = extract_deref_array_index(b, deref);
             nir_def *slot_idx = mapped_slot ? nir_iadd_imm(&b, arr_idx, mapped_slot) : arr_idx;
             nir_def *idx = nir_vulkan_resource_index(
-                &b, 1, 32, slot_idx, .desc_set = 0, .binding = mapped_slot,
+                &b, 1, 32, slot_idx, .desc_set = 0, .binding = 0,
                 .desc_type = static_cast<nir_descriptor_type>(3u));
             intr->intrinsic = new_op;
             nir_src_rewrite(&intr->src[0], idx);
