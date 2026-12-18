@@ -284,6 +284,14 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    /* 6. Validate lowered NIR right before ACO instruction selection. */
    nir_validate_shader(nir, "gm_mesa_compile_compute_nir: pre-aco");
 
+   /* GFX12 hardware per-workgroup LDS ceiling is 64 KiB; fail closed before ACO/HW dispatch. */
+   static constexpr uint32_t kGfx12MaxComputeLdsBytes = 65536u;
+   if (nir->info.shared_size > kGfx12MaxComputeLdsBytes) {
+      result.error = "compute shader LDS size (" + std::to_string(nir->info.shared_size) +
+                     " B) exceeds GFX12 65536 B per-workgroup hardware limit";
+      return result;
+   }
+
    /* 7. Invoke ACO backend directly. */
    struct aco_compiler_options aco_opts = {};
    aco_opts.compiler_info = &rad_info->compiler_info;
@@ -327,6 +335,13 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    if (result.code.empty() || result.exec_size == 0) {
       result.error = "aco_compile_shader produced empty binary";
+      return result;
+   }
+   if (result.config.lds_size > kGfx12MaxComputeLdsBytes) {
+      result.code.clear();
+      result.exec_size = 0;
+      result.error = "ACO final LDS size (" + std::to_string(result.config.lds_size) +
+                     " B) exceeds GFX12 65536 B per-workgroup hardware limit";
       return result;
    }
 

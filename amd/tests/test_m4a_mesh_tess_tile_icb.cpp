@@ -476,6 +476,24 @@ int main(int argc, char **argv) {
                 ralloc_free(fsr_deser);
             }
         }
+
+        /* 8. Fail-closed GFX12 64 KiB per-workgroup LDS ceiling guard */
+        {
+            nir_shader *oversize = build_fsr3_style_deref_compute_nir(&nir_opts);
+            std::string lerr;
+            const bool lowered = gm_mesa_lower_fsr3_nir_for_gfx12(oversize, {}, &lerr);
+            check(lowered, (std::string("prep oversize-LDS shader ") + ftag).c_str(), lerr);
+            if (lowered) {
+                oversize->info.shared_size = 73728u;
+                gm_aco_compute_compile_options aco_opts;
+                aco_opts.family = fam;
+                auto res = gm_mesa_compile_compute_nir_gfx12(oversize, &rad_info, aco_opts);
+                check(!res.ok && res.error.find("65536") != std::string::npos,
+                      (std::string("fail-closed compute LDS > 65536 B ") + ftag).c_str(),
+                      res.error);
+            }
+            ralloc_free(oversize);
+        }
     }
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
