@@ -696,6 +696,10 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
         {{"global_load_dwordx4", "global_load_b128"},
          {"global_store_dwordx4", "global_store_b128"},
          {"global_store_byte", "global_store_b8"}}},
+       {"buf_copy_plane4", gm_meta_compile_buf_copy_plane4, 2u, {64, 1, 1},
+        {{"s_load_dwordx8", "s_load_b256", "s_load_dwordx4", "s_load_b128"},
+         {"global_load_dword", "global_load_b32"},
+         {"global_store_dword", "global_store_b32"}}},
        {"buffer_fill", gm_meta_compile_buffer_fill, 5u, {64, 1, 1},
         {{"global_store_dwordx4", "global_store_b128"},
          {"global_store_byte", "global_store_b8"}}},
@@ -720,25 +724,53 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
          }
       }
       if (!res.ok || res.wave_size != 64u || res.config.lds_size != 0u ||
-          res.config.scratch_bytes_per_wave != 0u || res.num_user_sgprs != mc.expect_user_sgprs ||
+          res.config.scratch_bytes_per_wave != 0u || res.config.spilled_vgprs != 0u ||
+          res.num_user_sgprs != mc.expect_user_sgprs ||
           res.lowered_workgroup_size[0] != mc.expect_wg[0] ||
           res.lowered_workgroup_size[1] != mc.expect_wg[1] ||
           res.lowered_workgroup_size[2] != mc.expect_wg[2] || !isa_ok) {
          std::fprintf(stderr,
-                      "FAIL: %s meta %s: ok=%d wave=%u lds=%u scratch=%u usgpr=%u wg=[%u,%u,%u] "
-                      "isa_ok=%d err=%s\n%s\n",
+                      "FAIL: %s meta %s: ok=%d wave=%u lds=%u scratch=%u spV=%u usgpr=%u "
+                      "wg=[%u,%u,%u] isa_ok=%d err=%s\n%s\n",
                       family_name, mc.name, res.ok, res.wave_size, res.config.lds_size,
-                      res.config.scratch_bytes_per_wave, res.num_user_sgprs,
-                      res.lowered_workgroup_size[0], res.lowered_workgroup_size[1],
-                      res.lowered_workgroup_size[2], isa_ok, res.error.c_str(),
-                      res.disasm.c_str());
+                      res.config.scratch_bytes_per_wave, res.config.spilled_vgprs,
+                      res.num_user_sgprs, res.lowered_workgroup_size[0],
+                      res.lowered_workgroup_size[1], res.lowered_workgroup_size[2], isa_ok,
+                      res.error.c_str(), res.disasm.c_str());
          return 1;
       }
       std::printf("PASS [%s meta %s]: wave=%u wg=[%u,%u,%u] usgpr=%u vgpr=%u sgpr=%u "
-                  "scratch=0 code_dw=%zu\n",
+                  "spV=%u scratch=0 code_dw=%zu\n",
                   family_name, mc.name, res.wave_size, res.lowered_workgroup_size[0],
                   res.lowered_workgroup_size[1], res.lowered_workgroup_size[2],
-                  res.num_user_sgprs, res.config.num_vgprs, res.config.num_sgprs, res.code.size());
+                  res.num_user_sgprs, res.config.num_vgprs, res.config.num_sgprs,
+                  res.config.spilled_vgprs, res.code.size());
+   }
+
+   /* Verify direct NIR builder entrypoint produces valid NIR with zero spills ABI. */
+   {
+      struct radeon_info rad = {};
+      nir_shader_compiler_options nir_opts = {};
+      if (!gm_mesa_init_gfx12_target(family, &rad, &nir_opts)) {
+         std::fprintf(stderr, "FAIL: %s init target for buf_copy_plane4 NIR check\n", family_name);
+         return 1;
+      }
+      struct ac_shader_args ac = {};
+      nir_shader *nir = gm_nir_meta_build_buf_copy_plane4(&nir_opts, &rad, &ac);
+      if (!nir) {
+         std::fprintf(stderr, "FAIL: %s gm_nir_meta_build_buf_copy_plane4 returned null\n", family_name);
+         return 1;
+      }
+      nir_validate_shader(nir, "test_meta_shaders: buf_copy_plane4");
+      const bool ok_nir = (nir->info.stage == MESA_SHADER_COMPUTE) &&
+                          (nir->info.workgroup_size[0] == 64u) &&
+                          (nir->info.workgroup_size[1] == 1u) &&
+                          (nir->info.workgroup_size[2] == 1u);
+      ralloc_free(nir);
+      if (!ok_nir) {
+         std::fprintf(stderr, "FAIL: %s buf_copy_plane4 NIR metadata mismatch\n", family_name);
+         return 1;
+      }
    }
    return 0;
 }

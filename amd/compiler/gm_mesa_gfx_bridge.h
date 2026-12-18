@@ -32,7 +32,12 @@
  *   [5632..5759] : 32 x 4B dynamic vertex buffer strides (buffer_index * 4)
  *   [6144..]     : extended / Tier-1 argument buffer descriptors
  */
+static constexpr uint32_t kGmStageTableNggcSettingsOffset = 432u;
+static constexpr uint32_t kGmStageTableNggcViewportOffset = 448u;
 static constexpr uint32_t kGmStageTableVertexStrideBase = 5632u;
+static constexpr uint32_t kGmNggcCullFaceNegativeDet = 1u << 0;
+static constexpr uint32_t kGmNggcCullFacePositiveDet = 1u << 1;
+static constexpr uint32_t kGmNggcSmallPrimitives = 1u << 2;
 static constexpr uint32_t kGmGfx12MaxVsInlineBuffers = 4u;
 static constexpr uint32_t kGmGfx12MaxFsInlineBuffers = 5u;
 static constexpr uint32_t kGmGfx12MaxColorTargets = 8u;
@@ -240,6 +245,11 @@ struct GmGfxIoLinkInfo {
    bool fs_early_z = false;
    bool fs_dual_src_blend = false;
    bool fs_alpha_to_coverage = false;
+
+   bool link_opt_varyings_applied = false;
+   bool ngg_culling_enabled = false;
+   uint32_t pre_link_vs_output_stores = 0;
+   uint32_t post_link_vs_output_stores = 0;
 };
 
 struct GmGfxCompileOptions {
@@ -260,6 +270,8 @@ struct GmGfxCompileOptions {
    bool alpha_to_one = false;
    bool flip_y_in_vs = false; /* false => viewport handles Metal Y-flip (default) */
    bool enable_inline_buffer_sgprs = true;
+   bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
+   bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */
    bool fs_has_epilog = false;
    bool vs_wave32 = false; /* GFX12 default Wave64 unless forced Wave32 */
    bool fs_wave32 = false; /* GFX12 default Wave64 unless simdgroup=32 or forced */
@@ -281,6 +293,14 @@ struct GmGfxCompiledPipeline {
 
 /* Map a Metal color attachment format to GFX12 SPI_SHADER_COL_FORMAT nibble (0..9). */
 uint32_t gm_gfx12_spi_col_format_for(GmColorAttachmentFormat fmt, bool alpha_to_coverage_rt0 = false);
+
+/* Run Mesa 27 link-time nir_opt_varyings + dead-variable/algebraic/DCE cleanup
+ * between a pre-raster producer (VS/MS/TES) and consumer (FS). */
+bool gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
+                                     nir_shader *consumer_nir,
+                                     bool enable_opt = true,
+                                     uint32_t *out_pre_stores = nullptr,
+                                     uint32_t *out_post_stores = nullptr);
 
 /* Compute deterministic VS -> FS I/O linking and GFX12 SPI/PA/DB register values. */
 bool gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
@@ -377,6 +397,7 @@ struct GmMeshCompileOptions {
    };
    uint32_t raster_sample_count = 1;
    bool enable_inline_buffer_sgprs = true;
+   bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool ms_wave32 = false;
    bool fs_wave32 = false;
    bool ms_requires_simdgroup_32 = false;
@@ -410,6 +431,8 @@ struct GmTessCompileOptions {
    };
    uint32_t raster_sample_count = 1;
    bool enable_inline_buffer_sgprs = true;
+   bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
+   bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */
    bool tes_wave32 = false;
    bool fs_wave32 = false;
    bool tes_requires_simdgroup_32 = false;

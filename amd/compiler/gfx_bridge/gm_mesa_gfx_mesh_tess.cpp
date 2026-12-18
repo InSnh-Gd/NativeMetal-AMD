@@ -302,9 +302,20 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
       NIR_PASS(_, fs_nir, nir_opt_dce);
    }
 
+   uint32_t pre_link_stores = 0;
+   uint32_t post_link_stores = 0;
+   bool link_opt_applied = false;
+   if (fs_nir) {
+      link_opt_applied = gm_mesa_opt_link_varyings_gfx12(
+          mesh_nir, fs_nir, opts.enable_link_opt_varyings, &pre_link_stores, &post_link_stores);
+   }
+
    if (!gm_mesa_link_graphics_io_gfx12(mesh_nir, fs_nir, gfx_opts, &pipe.io_link, &pipe.error))
       return pipe;
    pipe.io_link.fs_uses_barycentric_coord = fs_uses_barycentric;
+   pipe.io_link.link_opt_varyings_applied = link_opt_applied;
+   pipe.io_link.pre_link_vs_output_stores = pre_link_stores;
+   pipe.io_link.post_link_vs_output_stores = post_link_stores;
 
    if (mesh_nir->info.workgroup_size[0] == 0) {
       mesh_nir->info.workgroup_size[0] = 32;
@@ -502,9 +513,20 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
       NIR_PASS(_, fs_nir, nir_opt_dce);
    }
 
+   uint32_t pre_link_stores = 0;
+   uint32_t post_link_stores = 0;
+   bool link_opt_applied = false;
+   if (fs_nir) {
+      link_opt_applied = gm_mesa_opt_link_varyings_gfx12(
+          tes_nir, fs_nir, opts.enable_link_opt_varyings, &pre_link_stores, &post_link_stores);
+   }
+
    if (!gm_mesa_link_graphics_io_gfx12(tes_nir, fs_nir, gfx_opts, &pipe.io_link, &pipe.error))
       return pipe;
    pipe.io_link.fs_uses_barycentric_coord = fs_uses_barycentric;
+   pipe.io_link.link_opt_varyings_applied = link_opt_applied;
+   pipe.io_link.pre_link_vs_output_stores = pre_link_stores;
+   pipe.io_link.post_link_vs_output_stores = post_link_stores;
 
    const unsigned tes_wave_size = (opts.tes_wave32 || opts.tes_requires_simdgroup_32) ? 32u : 64u;
    const unsigned ngg_wg_size = 128u;
@@ -549,21 +571,30 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    lower_gfx_stage_table_descriptors(tes_nir, &ac, stage_table_va, tier2_heap_va,
                                      0u, nullptr, nullptr, 0u, opts.tier2_desc_heap_count);
 
+   const bool use_ngg_culling =
+       effective_ngg_culling(opts.enable_ngg_culling) && (opts.num_vertices_per_primitive >= 2u);
+   pipe.io_link.ngg_culling_enabled = use_ngg_culling;
+
    ac_nir_lower_ngg_options ngg_opts = {};
    ngg_opts.compiler_info = &rad_info->compiler_info;
    ngg_opts.max_workgroup_size = ngg_wg_size;
    ngg_opts.wave_size = tes_wave_size;
    ngg_opts.export_clipdist_mask = pipe.io_link.clip_dist_mask;
+   ngg_opts.cull_clipdist_mask = use_ngg_culling ? pipe.io_link.clip_dist_mask : 0u;
    ngg_opts.vs_output_param_offset = pipe.io_link.vs_output_param_offset;
    ngg_opts.has_param_exports = (pipe.io_link.vs_out_count > 0);
+   ngg_opts.can_cull = use_ngg_culling;
+   ngg_opts.skip_viewport_state_culling = use_ngg_culling && pipe.io_link.vs_writes_viewport;
    ngg_opts.disable_streamout = true;
    ngg_opts.num_vertices_per_primitive = opts.num_vertices_per_primitive;
-   ngg_opts.early_prim_export = true;
-   ngg_opts.passthrough = true;
+   ngg_opts.early_prim_export = !use_ngg_culling;
+   ngg_opts.passthrough = !use_ngg_culling;
    ngg_opts.export_primitive_id = pipe.io_link.vs_exports_prim_id;
 
    NIR_PASS(_, tes_nir, ac_nir_lower_ngg_nogs, &ngg_opts,
             &pipe.io_link.ngg_lds_vertex_size, &pipe.io_link.ngg_lds_scratch_size);
+   if (use_ngg_culling)
+      lower_ngg_cull_abi_intrinsics(tes_nir, &ac, stage_table_va);
 
    const uint32_t total_params = std::max(1u, pipe.io_link.vs_out_count);
    const uint32_t attr_stride =

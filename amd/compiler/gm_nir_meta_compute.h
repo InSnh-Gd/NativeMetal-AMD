@@ -27,6 +27,63 @@ gm_aco_compiled_shader gm_meta_compile_buffer_copy(enum radeon_family family,
                                                    const gm_meta_compile_options &opts = {});
 
 /*
+ * 64-byte push-constant ABI for 4-byte-element 2D/3D pitched buffer copy
+ * (buf_copy_plane4), matching Garnet's `gm_native_buf_copy_plane4_push_t`
+ * (ABI version 1).
+ *
+ * User SGPRs (2):
+ *   s[0:1] : 64-bit GPU VA pointing to `gm_buf_copy_plane4_push` (64B, 16B-aligned)
+ *
+ * Each invocation copies one 4-byte DWORD at (x_dw, y_row, z_slice):
+ *   src_dw = z_slice * src_slice_pitch_dwords + y_row * src_row_pitch_dwords + x_dw
+ *   dst_dw = z_slice * dst_slice_pitch_dwords + y_row * dst_row_pitch_dwords + x_dw
+ *
+ * Workgroup: [64, 1, 1] (Wave64, 0 LDS, 0 scratch, 0 VGPR spills).
+ * Dispatch:  num_wg_x = ceil(row_dwords / 64), num_wg_y = row_count, num_wg_z = slice_count.
+ * Access:    coalesced 4B/lane contiguous reads/writes across Wave64 (256B/wave).
+ */
+static constexpr uint32_t kGmBufCopyPlane4AbiVersion = 1u;
+static constexpr uint32_t kGmPlane4FlagTemporalNt = 1u << 0;
+static constexpr uint32_t kGmPlane4FlagNonOverlapVerified = 1u << 1;
+static constexpr uint32_t kGmPlane4FlagHas3dSlices = 1u << 2;
+
+struct gm_buf_copy_plane4_push {
+   uint64_t src_va;                 /* offset  0: 4B-aligned canonical 48-bit source VA */
+   uint64_t dst_va;                 /* offset  8: 4B-aligned canonical 48-bit dest VA */
+   uint32_t row_dwords;             /* offset 16: width per row in 4B words (>= 1) */
+   uint32_t row_count;              /* offset 20: rows per slice (>= 1) */
+   uint32_t src_row_pitch_dwords;   /* offset 24: source row stride in 4B words (>= row_dwords) */
+   uint32_t dst_row_pitch_dwords;   /* offset 28: dest row stride in 4B words (>= row_dwords) */
+   uint32_t src_slice_pitch_dwords; /* offset 32: source slice stride in 4B words */
+   uint32_t dst_slice_pitch_dwords; /* offset 36: dest slice stride in 4B words */
+   uint32_t slice_count;            /* offset 40: number of slices (>= 1) */
+   uint32_t flags;                  /* offset 44: kGmPlane4Flag* */
+   uint32_t reserved[4];            /* offset 48: ABI zero-padding */
+};
+static_assert(sizeof(gm_buf_copy_plane4_push) == 64u,
+              "gm_buf_copy_plane4_push must remain exactly 64 bytes");
+static_assert(offsetof(gm_buf_copy_plane4_push, src_va) == 0u, "src_va offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, dst_va) == 8u, "dst_va offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, row_dwords) == 16u, "row_dwords offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, row_count) == 20u, "row_count offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, src_row_pitch_dwords) == 24u,
+              "src_row_pitch_dwords offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, dst_row_pitch_dwords) == 28u,
+              "dst_row_pitch_dwords offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, src_slice_pitch_dwords) == 32u,
+              "src_slice_pitch_dwords offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, dst_slice_pitch_dwords) == 36u,
+              "dst_slice_pitch_dwords offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, slice_count) == 40u, "slice_count offset");
+static_assert(offsetof(gm_buf_copy_plane4_push, flags) == 44u, "flags offset");
+
+nir_shader *gm_nir_meta_build_buf_copy_plane4(const nir_shader_compiler_options *nir_opts,
+                                              const struct radeon_info *rad_info,
+                                              struct ac_shader_args *out_ac);
+gm_aco_compiled_shader gm_meta_compile_buf_copy_plane4(enum radeon_family family,
+                                                       const gm_meta_compile_options &opts = {});
+
+/*
  * Vectorized 16B/lane buffer fill supporting 8-bit fillBuffer:range:value:
  * (caller replicates byte as v * 0x01010101u) and 32-bit pattern fills, with
  * byte-granular unaligned head/tail handling.

@@ -2,6 +2,8 @@
 // Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
 #include "gm_mesa_gfx_internal.h"
 
+#include <cstdlib>
+
 using namespace gm::gfx_detail;
 
 namespace gm::gfx_detail {
@@ -643,6 +645,112 @@ resolve_amd_tex_descriptor_ops(nir_shader *nir)
    }
 }
 
+bool
+effective_link_opt_varyings(bool opt_val)
+{
+   if (!opt_val)
+      return false;
+   const char *env = std::getenv("GARNET_LINK_OPT_VARYINGS");
+   return !(env && std::strcmp(env, "0") == 0);
+}
+
+bool
+effective_ngg_culling(bool opt_val)
+{
+   if (opt_val)
+      return true;
+   const char *env = std::getenv("GARNET_NGGC");
+   return env && std::strcmp(env, "1") == 0;
+}
+
+bool
+lower_ngg_cull_abi_intrinsics(nir_shader *nir,
+                              const struct ac_shader_args *ac,
+                              struct ac_arg stage_table_va_arg)
+{
+   const auto smem_acc = static_cast<enum gl_access_qualifier>(
+       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+   bool any_lowered = false;
+
+   auto load_settings = [&](nir_builder &b) -> nir_def * {
+      nir_def *stage_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, ac, stage_table_va_arg));
+      nir_def *addr = nir_iadd_imm(&b, stage_va, kGmStageTableNggcSettingsOffset);
+      return nir_load_global(&b, 1, 32, addr, .access = smem_acc, .align_mul = 4);
+   };
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            b.cursor = nir_before_instr(instr);
+            nir_def *rep = nullptr;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_cull_any_enabled_amd: {
+               nir_def *gs_tg_info = ac_nir_load_arg(&b, ac, ac->gs_tg_info);
+               nir_def *small_wg = nir_ieq_imm(
+                   &b, nir_iand_imm(&b, gs_tg_info, BITFIELD_RANGE(22 + 4, 9 - 4)), 0);
+               if (nir->info.cull_distance_array_size) {
+                  rep = nir_imm_true(&b);
+               } else if (nir->info.clip_distance_array_size) {
+                  rep = nir_inot(&b, small_wg);
+               } else {
+                  const uint32_t all_flags =
+                      kGmNggcCullFaceNegativeDet | kGmNggcCullFacePositiveDet | kGmNggcSmallPrimitives;
+                  nir_def *mask = nir_bcsel(&b, small_wg, nir_imm_int(&b, 0),
+                                            nir_imm_int(&b, static_cast<int>(all_flags)));
+                  rep = nir_ine_imm(&b, nir_iand(&b, load_settings(b), mask), 0);
+               }
+               break;
+            }
+            case nir_intrinsic_load_cull_face_negative_determinant_enabled_amd:
+               rep = nir_ine_imm(&b, nir_iand_imm(&b, load_settings(b), kGmNggcCullFaceNegativeDet), 0);
+               break;
+            case nir_intrinsic_load_cull_face_positive_determinant_enabled_amd:
+               rep = nir_ine_imm(&b, nir_iand_imm(&b, load_settings(b), kGmNggcCullFacePositiveDet), 0);
+               break;
+            case nir_intrinsic_load_cull_small_triangles_enabled_amd:
+            case nir_intrinsic_load_cull_small_lines_enabled_amd:
+               rep = nir_ine_imm(&b, nir_iand_imm(&b, load_settings(b), kGmNggcSmallPrimitives), 0);
+               break;
+            case nir_intrinsic_load_cull_small_triangle_precision_amd:
+            case nir_intrinsic_load_cull_small_line_precision_amd: {
+               nir_def *exp = nir_ishr_imm(&b, load_settings(b), 24u);
+               rep = nir_ldexp(&b, nir_imm_float(&b, 1.0f), exp);
+               break;
+            }
+            case nir_intrinsic_load_cull_triangle_viewport_xy_scale_and_offset_amd:
+            case nir_intrinsic_load_cull_line_viewport_xy_scale_and_offset_amd: {
+               nir_def *stage_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, ac, stage_table_va_arg));
+               nir_def *addr = nir_iadd_imm(&b, stage_va, kGmStageTableNggcViewportOffset);
+               rep = nir_load_global(&b, 4, 32, addr, .access = smem_acc, .align_mul = 16);
+               break;
+            }
+            case nir_intrinsic_load_initial_edgeflags_amd:
+               rep = nir_imm_int(&b, 0);
+               break;
+            default:
+               break;
+            }
+
+            if (rep) {
+               nir_def_rewrite_uses(&intr->def, rep);
+               nir_instr_remove(instr);
+               changed = true;
+               any_lowered = true;
+            }
+         }
+      }
+      if (changed)
+         nir_progress(true, impl, nir_metadata_none);
+   }
+   return any_lowered;
+}
+
 void
 run_gfx12_common_nir_backend_passes(nir_shader *nir,
                                     const struct radeon_info *rad_info,
@@ -788,6 +896,160 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 } // namespace gm::gfx_detail
 
 
+namespace {
+
+bool
+is_non_varying_output_slot(unsigned loc)
+{
+   switch (loc) {
+   case VARYING_SLOT_POS:
+   case VARYING_SLOT_PSIZ:
+   case VARYING_SLOT_LAYER:
+   case VARYING_SLOT_VIEWPORT:
+   case VARYING_SLOT_CLIP_DIST0:
+   case VARYING_SLOT_CLIP_DIST1:
+   case VARYING_SLOT_CULL_DIST0:
+   case VARYING_SLOT_CULL_DIST1:
+   case VARYING_SLOT_PRIMITIVE_INDICES:
+   case VARYING_SLOT_PRIMITIVE_COUNT:
+   case VARYING_SLOT_CULL_PRIMITIVE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+uint32_t
+count_varying_output_stores(const nir_shader *nir)
+{
+   uint32_t count = 0;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output &&
+                intr->intrinsic != nir_intrinsic_store_per_vertex_output &&
+                intr->intrinsic != nir_intrinsic_store_per_primitive_output) {
+               continue;
+            }
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (sem.no_varying || is_non_varying_output_slot(sem.location))
+               continue;
+            const unsigned wrmask = nir_intrinsic_write_mask(intr);
+            count += static_cast<uint32_t>(__builtin_popcount(wrmask));
+         }
+      }
+   }
+   return count;
+}
+
+void
+run_link_post_varying_cleanup(nir_shader *nir)
+{
+   bool progress = true;
+   for (int iter = 0; progress && iter < 8; ++iter) {
+      progress = false;
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_lower_pack);
+      NIR_PASS(progress, nir, nir_opt_undef);
+   }
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
+} // namespace
+
+bool
+gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
+                                nir_shader *consumer_nir,
+                                bool enable_opt,
+                                uint32_t *out_pre_stores,
+                                uint32_t *out_post_stores)
+{
+   if (out_pre_stores)
+      *out_pre_stores = 0;
+   if (out_post_stores)
+      *out_post_stores = 0;
+   if (!producer_nir || !consumer_nir)
+      return false;
+   if (producer_nir->info.stage != MESA_SHADER_VERTEX &&
+       producer_nir->info.stage != MESA_SHADER_TESS_EVAL &&
+       producer_nir->info.stage != MESA_SHADER_MESH) {
+      return false;
+   }
+   if (consumer_nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   const uint32_t pre_stores = count_varying_output_stores(producer_nir);
+   if (out_pre_stores)
+      *out_pre_stores = pre_stores;
+
+   if (!effective_link_opt_varyings(enable_opt)) {
+      if (out_post_stores)
+         *out_post_stores = pre_stores;
+      return false;
+   }
+
+   /* nir_opt_varyings requires scalar I/O on the producer-consumer interface.
+    * Keep VS inputs vector so lower_vs_vertex_inputs preserves vertex fetches. */
+   const nir_variable_mode prod_scalar_modes =
+       (producer_nir->info.stage == MESA_SHADER_TESS_EVAL)
+           ? static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out)
+           : nir_var_shader_out;
+   NIR_PASS(_, producer_nir, nir_lower_io_to_scalar, prod_scalar_modes, nullptr, nullptr);
+   NIR_PASS(_, consumer_nir, nir_lower_io_to_scalar,
+            static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out),
+            nullptr, nullptr);
+
+   /* Pre-link prerequisites matching Mesa 27 RADV: no undef stores, folded
+    * constant offsets, and refreshed load/store alignments. */
+   NIR_PASS(_, producer_nir, nir_opt_copy_prop);
+   NIR_PASS(_, producer_nir, nir_opt_constant_folding);
+   NIR_PASS(_, producer_nir, nir_opt_dce);
+   NIR_PASS(_, producer_nir, nir_opt_undef);
+   NIR_PASS(_, producer_nir, nir_opt_load_store_update_alignments);
+   nir_shader_gather_info(producer_nir, nir_shader_get_entrypoint(producer_nir));
+
+   NIR_PASS(_, consumer_nir, nir_opt_copy_prop);
+   NIR_PASS(_, consumer_nir, nir_opt_constant_folding);
+   NIR_PASS(_, consumer_nir, nir_opt_dce);
+   NIR_PASS(_, consumer_nir, nir_opt_undef);
+   NIR_PASS(_, consumer_nir, nir_opt_load_store_update_alignments);
+   nir_shader_gather_info(consumer_nir, nir_shader_get_entrypoint(consumer_nir));
+
+   /* Pass uniform/UBO limits as 0 so cross-stage descriptor movement never
+    * crosses Garnet's per-stage Stage Binding Table boundary. */
+   const nir_opt_varyings_progress p =
+       nir_opt_varyings(producer_nir, consumer_nir, true, 0, 0, false);
+
+   if (p & nir_progress_producer)
+      run_link_post_varying_cleanup(producer_nir);
+   if (p & nir_progress_consumer)
+      run_link_post_varying_cleanup(consumer_nir);
+
+   NIR_PASS(_, producer_nir, nir_remove_dead_variables,
+            static_cast<nir_variable_mode>(nir_var_shader_out | nir_var_function_temp |
+                                           nir_var_shader_temp),
+            nullptr);
+   NIR_PASS(_, consumer_nir, nir_remove_dead_variables,
+            static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out |
+                                           nir_var_function_temp | nir_var_shader_temp),
+            nullptr);
+
+   /* Always re-gather shader info: I/O-only edits may not set progress bits. */
+   nir_shader_gather_info(producer_nir, nir_shader_get_entrypoint(producer_nir));
+   nir_shader_gather_info(consumer_nir, nir_shader_get_entrypoint(consumer_nir));
+
+   if (out_post_stores)
+      *out_post_stores = count_varying_output_stores(producer_nir);
+   return true;
+}
+
 GmGfxCompiledPipeline
 gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
                                nir_shader *fs_nir,
@@ -823,10 +1085,22 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       NIR_PASS(_, fs_nir, nir_opt_dce);
    }
 
-   /* 2. Deterministic VS -> FS I/O linking & GFX12 SPI/PA/DB register synthesis. */
+   /* 2. Link-time nir_opt_varyings + dead-varying/constant propagation before I/O slot synthesis. */
+   uint32_t pre_link_stores = 0;
+   uint32_t post_link_stores = 0;
+   bool link_opt_applied = false;
+   if (fs_nir) {
+      link_opt_applied = gm_mesa_opt_link_varyings_gfx12(
+          vs_nir, fs_nir, opts.enable_link_opt_varyings, &pre_link_stores, &post_link_stores);
+   }
+
+   /* 3. Deterministic VS -> FS I/O linking & GFX12 SPI/PA/DB register synthesis. */
    if (!gm_mesa_link_graphics_io_gfx12(vs_nir, fs_nir, opts, &pipe.io_link, &pipe.error))
       return pipe;
    pipe.io_link.fs_uses_barycentric_coord = fs_uses_barycentric;
+   pipe.io_link.link_opt_varyings_applied = link_opt_applied;
+   pipe.io_link.pre_link_vs_output_stores = pre_link_stores;
+   pipe.io_link.post_link_vs_output_stores = post_link_stores;
 
    /* ============================= VS (GFX12 NGG) ============================= */
    {
@@ -854,17 +1128,24 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       NIR_PASS(_, vs_nir, nir_lower_io_to_scalar, nir_var_shader_out, nullptr, nullptr);
       nir_shader_gather_info(vs_nir, nir_shader_get_entrypoint(vs_nir));
 
+      const bool use_ngg_culling =
+          effective_ngg_culling(opts.enable_ngg_culling) && (opts.num_vertices_per_primitive >= 2u);
+      pipe.io_link.ngg_culling_enabled = use_ngg_culling;
+
       ac_nir_lower_ngg_options ngg_opts = {};
       ngg_opts.compiler_info = &rad_info->compiler_info;
       ngg_opts.max_workgroup_size = ngg_wg_size;
       ngg_opts.wave_size = vs_wave_size;
       ngg_opts.export_clipdist_mask = pipe.io_link.clip_dist_mask;
+      ngg_opts.cull_clipdist_mask = use_ngg_culling ? pipe.io_link.clip_dist_mask : 0u;
       ngg_opts.vs_output_param_offset = pipe.io_link.vs_output_param_offset;
       ngg_opts.has_param_exports = (pipe.io_link.vs_out_count > 0);
+      ngg_opts.can_cull = use_ngg_culling;
+      ngg_opts.skip_viewport_state_culling = use_ngg_culling && pipe.io_link.vs_writes_viewport;
       ngg_opts.disable_streamout = true;
       ngg_opts.num_vertices_per_primitive = opts.num_vertices_per_primitive;
-      ngg_opts.early_prim_export = true;
-      ngg_opts.passthrough = true;
+      ngg_opts.early_prim_export = !use_ngg_culling;
+      ngg_opts.passthrough = !use_ngg_culling;
       ngg_opts.export_primitive_id = pipe.io_link.vs_exports_prim_id;
 
       NIR_PASS(_, vs_nir, ac_nir_lower_ngg_nogs, &ngg_opts,
@@ -872,6 +1153,10 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
 
       lower_vs_ngg_abi_intrinsics(vs_nir, vs_args, pipe.io_link.vs_out_count,
                                   opts.num_vertices_per_primitive);
+      if (use_ngg_culling) {
+         if (lower_ngg_cull_abi_intrinsics(vs_nir, &vs_args.ac, vs_args.stage_table_va))
+            vs_args.uses_stage_table = true;
+      }
 
       run_gfx12_common_nir_backend_passes(vs_nir, rad_info, &vs_args.ac,
                                           AC_HW_NEXT_GEN_GEOMETRY_SHADER, vs_wave_size,

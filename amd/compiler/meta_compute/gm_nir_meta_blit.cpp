@@ -58,6 +58,101 @@ gm_meta_compile_buffer_copy(enum radeon_family family, const gm_meta_compile_opt
    return finish_meta_compile(b.shader, rad_info, ac, 6u, false, opts);
 }
 
+nir_shader *
+gm_nir_meta_build_buf_copy_plane4(const nir_shader_compiler_options *nir_opts,
+                                  const struct radeon_info *rad_info,
+                                  struct ac_shader_args *out_ac)
+{
+   if (!nir_opts || !rad_info || !out_ac)
+      return nullptr;
+
+   *out_ac = ac_shader_args{};
+   struct ac_arg push_va_arg = {};
+   ac_add_arg(out_ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &push_va_arg);
+   add_gfx12_cs_sys_args(*rad_info, *out_ac);
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                  "gm_meta_buf_copy_plane4");
+   b.shader->info.internal = true;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const auto smem_acc = static_cast<enum gl_access_qualifier>(
+       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+   nir_def *push_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, out_ac, push_va_arg));
+
+   /* Load 64-byte gm_buf_copy_plane4_push via SMEM (offsets 0..44). */
+   nir_def *va_pair = nir_load_global(&b, 4, 32, push_va, .access = smem_acc, .align_mul = 16);
+   nir_def *src_va = nir_pack_64_2x32(&b, nir_channels(&b, va_pair, 0x3));
+   nir_def *dst_va = nir_pack_64_2x32(&b, nir_channels(&b, va_pair, 0xC));
+
+   nir_def *dims = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, push_va, 16),
+                                   .access = smem_acc, .align_mul = 16);
+   nir_def *row_dwords = nir_channel(&b, dims, 0);
+   nir_def *row_count = nir_channel(&b, dims, 1);
+   nir_def *src_row_pitch_dw = nir_channel(&b, dims, 2);
+   nir_def *dst_row_pitch_dw = nir_channel(&b, dims, 3);
+
+   nir_def *slices_and_flags = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, push_va, 32),
+                                               .access = smem_acc, .align_mul = 16);
+   nir_def *src_slice_pitch_dw = nir_channel(&b, slices_and_flags, 0);
+   nir_def *dst_slice_pitch_dw = nir_channel(&b, slices_and_flags, 1);
+   nir_def *slice_count = nir_channel(&b, slices_and_flags, 2);
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+
+   nir_def *in_xy = nir_iand(&b, nir_ult(&b, x, row_dwords), nir_ult(&b, y, row_count));
+   nir_if *in_bounds = nir_push_if(&b, nir_iand(&b, in_xy, nir_ult(&b, z, slice_count)));
+
+   nir_def *x64 = nir_u2u64(&b, x);
+   nir_def *y64 = nir_u2u64(&b, y);
+   nir_def *z64 = nir_u2u64(&b, z);
+
+   nir_def *src_elem = nir_iadd(
+       &b, nir_iadd(&b, nir_imul(&b, z64, nir_u2u64(&b, src_slice_pitch_dw)),
+                    nir_imul(&b, y64, nir_u2u64(&b, src_row_pitch_dw))),
+       x64);
+   nir_def *dst_elem = nir_iadd(
+       &b, nir_iadd(&b, nir_imul(&b, z64, nir_u2u64(&b, dst_slice_pitch_dw)),
+                    nir_imul(&b, y64, nir_u2u64(&b, dst_row_pitch_dw))),
+       x64);
+
+   nir_def *src_addr = nir_iadd(&b, src_va, nir_ishl_imm(&b, src_elem, 2));
+   nir_def *dst_addr = nir_iadd(&b, dst_va, nir_ishl_imm(&b, dst_elem, 2));
+
+   const auto no_acc = static_cast<enum gl_access_qualifier>(0);
+   nir_def *val = nir_load_global(&b, 1, 32, src_addr, .access = no_acc, .align_mul = 4);
+   nir_store_global(&b, val, dst_addr, .write_mask = 0x1, .access = no_acc, .align_mul = 4);
+
+   nir_pop_if(&b, in_bounds);
+   return b.shader;
+}
+
+gm_aco_compiled_shader
+gm_meta_compile_buf_copy_plane4(enum radeon_family family, const gm_meta_compile_options &opts)
+{
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   if (!gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts)) {
+      gm_aco_compiled_shader err;
+      err.error = "unsupported GFX12 family";
+      return err;
+   }
+
+   struct ac_shader_args ac = {};
+   nir_shader *nir = gm_nir_meta_build_buf_copy_plane4(&nir_opts, &rad_info, &ac);
+   if (!nir) {
+      gm_aco_compiled_shader err;
+      err.error = "failed to build gm_meta_buf_copy_plane4 NIR";
+      return err;
+   }
+   return finish_meta_compile(nir, rad_info, ac, 2u, false, opts);
+}
+
 gm_aco_compiled_shader
 gm_meta_compile_buffer_fill(enum radeon_family family, const gm_meta_compile_options &opts)
 {

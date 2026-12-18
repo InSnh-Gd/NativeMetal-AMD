@@ -487,8 +487,13 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
    /* Build FS input mapping (SPI_PS_INPUT_CNTL_0..N-1) matching ac_nir_get_io_driver_location */
    uint32_t num_ps_inputs = 0;
    if (fs_nir) {
-      /* Track flat-shaded inputs (load_input vs load_interpolated_input). */
+      /* Track flat-shaded vs interpolated inputs per slot. With Mesa 27
+       * nir_opt_varyings + nir_io_mix_convergent_flat_with_interpolated, a
+       * convergent flat scalar can be packed into an interpolated vec4 slot;
+       * matching radv_ps_input_type_bits(), FLAT_SHADE must remain 0 whenever
+       * any component in that slot is interpolated. */
       uint64_t flat_inputs_mask = 0;
+      uint64_t interp_inputs_mask = 0;
       nir_foreach_function_impl (impl, fs_nir) {
          nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -499,6 +504,10 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
                   unsigned loc = nir_intrinsic_io_semantics(intr).location;
                   if (loc < 64u)
                      flat_inputs_mask |= (UINT64_C(1) << loc);
+               } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+                  unsigned loc = nir_intrinsic_io_semantics(intr).location;
+                  if (loc < 64u)
+                     interp_inputs_mask |= (UINT64_C(1) << loc);
                }
             }
          }
@@ -541,9 +550,11 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
                    S_028664_DEFAULT_VAL(0u);
          } else if (out_link->vs_output_param_offset[slot] != AC_EXP_PARAM_UNDEFINED) {
             const uint32_t vs_off = out_link->vs_output_param_offset[slot];
-            const bool is_flat = ((flat_inputs_mask & (UINT64_C(1) << slot)) != 0) ||
-                                 slot == VARYING_SLOT_PRIMITIVE_ID ||
-                                 slot == VARYING_SLOT_VIEWPORT;
+            const uint64_t slot_bit = UINT64_C(1) << slot;
+            const bool is_flat =
+                (((flat_inputs_mask & slot_bit) != 0) && ((interp_inputs_mask & slot_bit) == 0)) ||
+                slot == VARYING_SLOT_PRIMITIVE_ID ||
+                slot == VARYING_SLOT_VIEWPORT;
             cntl = S_028664_OFFSET(vs_off) | S_028664_FLAT_SHADE(is_flat ? 1u : 0u);
          } else {
             /* Unwritten varying defaults to (0, 0, 0, 1). */

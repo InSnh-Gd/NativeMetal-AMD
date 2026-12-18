@@ -118,4 +118,15 @@ lower_fs_metal_pre_link_intrinsics(nir_shader *fs_nir, bool &out_uses_barycentri
 void
 lower_fs_provoking_vtx_arg(nir_shader *fs_nir, const gm_gfx12_fs_args &fs_args);
 
+bool
+effective_link_opt_varyings(bool opt_val);
+
+bool
+effective_ngg_culling(bool opt_val);
+
+bool
+lower_ngg_cull_abi_intrinsics(nir_shader *nir,
+                              const struct ac_shader_args *ac,
+                              struct ac_arg stage_table_va_arg);
+
 } // namespace gm::gfx_detail

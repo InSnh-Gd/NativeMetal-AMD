@@ -305,7 +305,9 @@ test_interp_and_sysvals(const struct radeon_info &rad, const nir_shader_compiler
    emit_store_out(vb, nir_imm_float(&vb, 4.0f), 1, VARYING_SLOT_PSIZ);
    emit_store_out(vb, clip0, 2, VARYING_SLOT_CLIP_DIST0);
    emit_store_out(vb, nir_vec4(&vb, fx, fx, fx, nir_imm_float(&vb, 1.0f)), 3, VARYING_SLOT_VAR0);
-   emit_store_out(vb, iid, 4, VARYING_SLOT_VAR1, nir_type_uint32);
+   /* Use non-convergent vertex-dependent integer so nir_opt_varyings preserves a
+    * dedicated flat-shaded slot (FLAT_SHADE=1) for provoking-vertex semantics. */
+   emit_store_out(vb, nir_iadd(&vb, vid, iid), 4, VARYING_SLOT_VAR1, nir_type_uint32);
    vb.shader->info.clip_distance_array_size = 4;
    vb.shader->num_outputs = 5;
 
@@ -837,6 +839,162 @@ test_metallib_corpus(const fs::path &dir,
 }
 
 bool
+test_link_opt_varyings_and_nggc(const struct radeon_info &rad,
+                                const nir_shader_compiler_options &nir_opts)
+{
+   auto make_pair = [&](nir_shader *&out_vs, nir_shader *&out_fs) {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "opt_var_vs");
+      nir_def *vid = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *iid = nir_u2f32(&vb, nir_load_instance_id(&vb));
+      nir_def *pos = nir_vec4(&vb, vid, iid, nir_imm_float(&vb, 0.25f), nir_imm_float(&vb, 1.0f));
+      emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
+      /* 2 live varyings (VAR0, VAR1) */
+      emit_store_out(vb, nir_vec4(&vb, vid, iid, nir_fmul_imm(&vb, vid, 2.0f), nir_imm_float(&vb, 1.0f)),
+                     1, VARYING_SLOT_VAR0);
+      emit_store_out(vb, nir_vec2(&vb, iid, vid), 2, VARYING_SLOT_VAR1);
+      /* 2 dead varyings (VAR2, VAR3) unused by FS */
+      emit_store_out(vb, nir_vec4(&vb, vid, vid, iid, iid), 3, VARYING_SLOT_VAR2);
+      emit_store_out(vb, nir_vec4(&vb, iid, vid, vid, iid), 4, VARYING_SLOT_VAR3);
+      /* 2 constant varyings (VAR4, VAR5) read by FS -> propagated into FS and pruned from VS */
+      emit_store_out(vb, nir_vec4(&vb, nir_imm_float(&vb, 0.25f), nir_imm_float(&vb, 0.5f),
+                                  nir_imm_float(&vb, 0.75f), nir_imm_float(&vb, 1.0f)),
+                     5, VARYING_SLOT_VAR4);
+      emit_store_out(vb, nir_vec4(&vb, nir_imm_float(&vb, 0.1f), nir_imm_float(&vb, 0.2f),
+                                  nir_imm_float(&vb, 0.3f), nir_imm_float(&vb, 0.4f)),
+                     6, VARYING_SLOT_VAR5);
+      vb.shader->num_outputs = 7;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "opt_var_fs");
+      nir_def *v0 = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_SMOOTH);
+      nir_def *v1 = emit_load_fs_interp(fb, 1, VARYING_SLOT_VAR1, 2, INTERP_MODE_SMOOTH);
+      nir_def *c4 = emit_load_fs_interp(fb, 2, VARYING_SLOT_VAR4, 4, INTERP_MODE_SMOOTH);
+      nir_def *c5 = emit_load_fs_interp(fb, 3, VARYING_SLOT_VAR5, 4, INTERP_MODE_SMOOTH);
+      nir_def *sum = nir_fadd(&fb, nir_fadd(&fb, v0, c4), c5);
+      nir_def *out = nir_fadd(&fb, sum, nir_vec4(&fb, nir_channel(&fb, v1, 0),
+                                                 nir_channel(&fb, v1, 1),
+                                                 nir_imm_float(&fb, 0.0f),
+                                                 nir_imm_float(&fb, 0.0f)));
+      emit_store_out(fb, out, 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      out_vs = vb.shader;
+      out_fs = fb.shader;
+   };
+
+   /* 1. Default ON: link-time nir_opt_varyings prunes dead + constant varyings, compacts slots. */
+   nir_shader *vs_opt = nullptr, *fs_opt = nullptr;
+   make_pair(vs_opt, fs_opt);
+   GmGfxCompileOptions opts;
+   opts.family = rad.family;
+   GM_CHECK(opts.enable_link_opt_varyings == true, "enable_link_opt_varyings must default true");
+   GM_CHECK(opts.enable_ngg_culling == false, "enable_ngg_culling must default false on GFX12");
+   GmGfxCompiledPipeline p_opt = gm_mesa_compile_graphics_gfx12(vs_opt, fs_opt, &rad, opts);
+   ralloc_free(vs_opt);
+   ralloc_free(fs_opt);
+   GM_CHECK(p_opt.ok && p_opt.vs.ok && p_opt.fs.ok,
+            ("link_opt_varyings pipeline failed: " + p_opt.error).c_str());
+   GM_CHECK(p_opt.io_link.link_opt_varyings_applied, "expected link_opt_varyings_applied=true");
+   GM_CHECK(!p_opt.io_link.ngg_culling_enabled, "expected ngg_culling_enabled=false by default");
+   GM_CHECK(p_opt.io_link.post_link_vs_output_stores < p_opt.io_link.pre_link_vs_output_stores,
+            "expected post_link_vs_output_stores < pre_link_vs_output_stores");
+   GM_CHECK(p_opt.io_link.vs_out_count <= 2u,
+            "expected dead+constant varyings eliminated (vs_out_count <= 2)");
+   GM_CHECK(p_opt.io_link.num_ps_inputs == p_opt.io_link.vs_out_count,
+            "expected compacted PS inputs matching VS param exports");
+   const uint32_t exp_cnt = G_00B0C4_VS_EXPORT_COUNT(p_opt.io_link.spi_vs_out_config);
+   const uint32_t num_interp = G_00B0C4_NUM_INTERP(p_opt.io_link.spi_vs_out_config);
+   const uint32_t expect_exp_cnt = (p_opt.io_link.vs_out_count > 0u) ? (p_opt.io_link.vs_out_count - 1u) : 0u;
+   GM_CHECK(exp_cnt == expect_exp_cnt, "SPI_SHADER_GS_OUT_CONFIG_PS VS_EXPORT_COUNT mismatch");
+   GM_CHECK(num_interp == p_opt.io_link.num_ps_inputs,
+            "SPI_SHADER_GS_OUT_CONFIG_PS NUM_INTERP mismatch");
+   for (uint32_t i = 0; i < p_opt.io_link.num_ps_inputs; ++i) {
+      const uint32_t off = G_028664_OFFSET(p_opt.io_link.ps_input_map[i]);
+      GM_CHECK(off < p_opt.io_link.vs_out_count, "ps_input_map offset out of exported range");
+   }
+
+   /* 2. Kill-switch GARNET_LINK_OPT_VARYINGS=0 cleanly disables link-time nir_opt_varyings. */
+   const char *prev_env = std::getenv("GARNET_LINK_OPT_VARYINGS");
+   std::string saved_env = prev_env ? prev_env : "";
+   setenv("GARNET_LINK_OPT_VARYINGS", "0", 1);
+   nir_shader *vs_off = nullptr, *fs_off = nullptr;
+   make_pair(vs_off, fs_off);
+   GmGfxCompiledPipeline p_off = gm_mesa_compile_graphics_gfx12(vs_off, fs_off, &rad, opts);
+   ralloc_free(vs_off);
+   ralloc_free(fs_off);
+   if (prev_env)
+      setenv("GARNET_LINK_OPT_VARYINGS", saved_env.c_str(), 1);
+   else
+      unsetenv("GARNET_LINK_OPT_VARYINGS");
+   GM_CHECK(p_off.ok && p_off.vs.ok && p_off.fs.ok,
+            ("GARNET_LINK_OPT_VARYINGS=0 pipeline failed: " + p_off.error).c_str());
+   GM_CHECK(!p_off.io_link.link_opt_varyings_applied,
+            "expected link_opt_varyings_applied=false under GARNET_LINK_OPT_VARYINGS=0");
+   GM_CHECK(p_off.io_link.post_link_vs_output_stores == p_off.io_link.pre_link_vs_output_stores,
+            "expected no varying stores removed under GARNET_LINK_OPT_VARYINGS=0");
+   GM_CHECK(p_off.io_link.vs_out_count == 4u,
+            "expected all 4 FS-read varyings (including constant varyings) exported when opt=0");
+   GM_CHECK(p_opt.io_link.vs_out_count < p_off.io_link.vs_out_count,
+            "expected link-time nir_opt_varyings to shrink exported param count");
+
+   std::printf("    link_opt_varyings: stores %u -> %u, param_exports %u -> %u, num_ps_inputs %u -> %u\n",
+               p_opt.io_link.pre_link_vs_output_stores,
+               p_opt.io_link.post_link_vs_output_stores,
+               p_off.io_link.vs_out_count,
+               p_opt.io_link.vs_out_count,
+               p_off.io_link.num_ps_inputs,
+               p_opt.io_link.num_ps_inputs);
+
+   /* 3. Opt-in NGG culling (GARNET_NGGC=1) compiles cleanly through ACO on GFX12. */
+   const char *prev_nggc = std::getenv("GARNET_NGGC");
+   std::string saved_nggc = prev_nggc ? prev_nggc : "";
+   setenv("GARNET_NGGC", "1", 1);
+   nir_shader *vs_cull = nullptr, *fs_cull = nullptr;
+   make_pair(vs_cull, fs_cull);
+   GmGfxCompiledPipeline p_cull = gm_mesa_compile_graphics_gfx12(vs_cull, fs_cull, &rad, opts);
+   ralloc_free(vs_cull);
+   ralloc_free(fs_cull);
+   if (prev_nggc)
+      setenv("GARNET_NGGC", saved_nggc.c_str(), 1);
+   else
+      unsetenv("GARNET_NGGC");
+   GM_CHECK(p_cull.ok && p_cull.vs.ok && p_cull.fs.ok,
+            ("GARNET_NGGC=1 pipeline failed: " + p_cull.error).c_str());
+   GM_CHECK(p_cull.io_link.ngg_culling_enabled, "expected ngg_culling_enabled=true under GARNET_NGGC=1");
+
+   /* 4. Convergent flat varying packed into interpolated slot keeps FLAT_SHADE=0. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "conv_flat_vs");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *iid = nir_load_instance_id(&vb);
+      nir_def *fx = nir_u2f32(&vb, vid);
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.25f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      emit_store_out(vb, fx, 1, VARYING_SLOT_VAR0);
+      emit_store_out(vb, iid, 2, VARYING_SLOT_VAR1, nir_type_uint32);
+      vb.shader->num_outputs = 3;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "conv_flat_fs");
+      nir_def *lin = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 1, INTERP_MODE_NOPERSPECTIVE);
+      nir_def *flt = emit_load_fs_flat(fb, 1, VARYING_SLOT_VAR1, 1, nir_type_uint32);
+      emit_store_out(fb, nir_vec4(&fb, lin, nir_u2f32(&fb, flt),
+                                  nir_imm_float(&fb, 0.0f), nir_imm_float(&fb, 1.0f)),
+                     0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompiledPipeline p_mix = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(p_mix.ok && p_mix.vs.ok && p_mix.fs.ok,
+               ("convergent flat mix pipeline failed: " + p_mix.error).c_str());
+      GM_CHECK(p_mix.io_link.num_ps_inputs == 1u,
+               "expected convergent flat VAR1 packed into interpolated VAR0 (num_ps_inputs == 1)");
+      GM_CHECK(G_028664_FLAT_SHADE(p_mix.io_link.ps_input_map[0]) == 0u,
+               "mixed interpolated + convergent flat slot must keep FLAT_SHADE=0");
+   }
+   return true;
+}
+
+bool
 run_suite_for_family(enum radeon_family family, const char *name, const fs::path &metallib_dir)
 {
    struct radeon_info rad = {};
@@ -878,6 +1036,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_meta_gfx_shaders(family))
       return false;
    std::printf("  [PASS] meta_gfx_shaders (fullscreen tri + 9 MSAA resolves + color/depth clear)\n");
+   ++g_pass;
+
+   if (!test_link_opt_varyings_and_nggc(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] link_opt_varyings_and_nggc (dead+const pruning, kill-switch, opt-in NGGC)\n");
    ++g_pass;
 
    if (!metallib_dir.empty() && fs::exists(metallib_dir)) {
