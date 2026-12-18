@@ -313,7 +313,12 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       aco_wg_size = wave_size * 2u;
    }
    aco_info.workgroup_size = aco_wg_size;
-   aco_info.cs.uses_full_subgroups = (wg_size > 0 && (wg_size % wave_size) == 0);
+   /* Match RADV (radv_shader_info.c): internal / variable-workgroup shaders may run via
+    * unaligned dispatch (COMPUTE_NUM_THREAD_X < wave_size); setting uses_full_subgroups=true
+    * lets ACO assume EXEC==-1 at entry and re-enable inactive lanes on control-flow merges. */
+   aco_info.cs.uses_full_subgroups =
+       !nir->info.internal && !nir->info.workgroup_size_variable &&
+       (wg_size > 0 && (wg_size % wave_size) == 0);
 
    void *raw_out = nullptr;
    nir_shader *shaders[1] = {nir};

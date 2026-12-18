@@ -410,6 +410,39 @@ int main(int argc, char **argv) {
                   "fail-closed: reject ACO_NIR_CALL_ABI_AHIT_ISEC from compute entrypoint");
             ralloc_free(b.shader);
         }
+
+        /* 7i. Internal compute shader with control flow must NOT set uses_full_subgroups=true
+         * (ACO would otherwise emit s_mov_b64 exec, -1 and clobber partial hardware EXEC masks). */
+        {
+            nir_builder b = nir_builder_init_simple_shader(
+                MESA_SHADER_COMPUTE, &nir_opts, "internal_unaligned_exec_check");
+            b.shader->info.internal = true;
+            b.shader->info.workgroup_size[0] = 64;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *ptr = nir_pack_64_2x32(&b, nir_load_scalar_arg_amd(&b, 2u, .base = 1u));
+            nir_def *cond = nir_ieq_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+            nir_push_if(&b, cond);
+            nir_store_global(&b, gid, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2u))),
+                             .write_mask = 1, .align_mul = 4);
+            nir_pop_if(&b, nullptr);
+            nir_store_global(&b, nir_imm_int(&b, 1),
+                             nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2u))),
+                             .write_mask = 1, .align_mul = 4);
+
+            gm_gfx12_compute_args gargs = {};
+            gm_mesa_build_gfx12_compute_args(b.shader, &rad_info, false, &gargs);
+            gm_aco_compute_compile_options aopts;
+            aopts.family = CHIP_GFX1200;
+            aopts.record_asm = true;
+            gm_aco_compiled_shader res =
+                gm_mesa_compile_compute_nir(b.shader, &rad_info, &gargs.ac, aopts);
+            check(res.ok && !has_insn(res.disasm, "s_mov_b64 exec, -1"),
+                  "internal unaligned compute preserves hardware EXEC (no s_mov_b64 exec, -1)",
+                  res.error);
+            ralloc_free(b.shader);
+        }
     }
 
     std::printf("\n=== M4b RT Compiler Suite Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

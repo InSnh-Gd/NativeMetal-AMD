@@ -724,7 +724,7 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                } else {
                   nir_push_if(b, nir_ieq_imm(b, prev_node, kGfx12BvhInvalidNode));
                   {
-                     for (unsigned i = 1u; i < 8u; ++i) {
+                     for (unsigned i = 7u; i >= 1u; --i) {
                         nir_def *ch = nir_channel(b, res, i);
                         nir_push_if(b, nir_ine_imm(b, ch, kGfx12BvhInvalidNode));
                         {
@@ -733,10 +733,12 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                            emit_sw_stack_store(b, info, rq, sp, ch);
                            nir_def *nst = nir_iadd_imm(b, st, stride);
                            rq_st(b, rq, RQ_TRAV_STACK, nst);
-                           nir_def *wm = nir_imax(
-                               b, rq_ld(b, rq, RQ_TRAV_WATERMARK),
-                               nir_iadd_imm(b, nst, -static_cast<int>(info.stack_entries * stride)));
-                           rq_st(b, rq, RQ_TRAV_WATERMARK, wm);
+                           if (i == 1u) {
+                              nir_def *wm = nir_imax(
+                                  b, rq_ld(b, rq, RQ_TRAV_WATERMARK),
+                                  nir_iadd_imm(b, nst, -static_cast<int>(info.stack_entries * stride)));
+                              rq_st(b, rq, RQ_TRAV_WATERMARK, wm);
+                           }
                         }
                         nir_pop_if(b, nullptr);
                      }
@@ -819,7 +821,9 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                      nir_def *dw2 = nir_bcsel(b, use0, nir_channel(b, res, 2), nir_channel(b, res, 6));
                      nir_def *dw3 = nir_bcsel(b, use0, nir_channel(b, res, 3), nir_channel(b, res, 7));
                      nir_def *ff = nir_inot(b, nir_test_mask(b, dw3, 1));
-                     nir_def *op = nir_inot(b, nir_test_mask(b, dw1, 1u << 31));
+                     /* GFX12 image_bvh8_intersect_ray encodes non-opaque in bit 31 of dword2 (bary v),
+                      * and per-triangle geometry_id in result[8] (tri 0) / result[9] (tri 1). */
+                     nir_def *op = nir_inot(b, nir_test_mask(b, dw2, 1u << 31));
                      op = nir_bcsel(b, force_opaque, nir_imm_true(b),
                                     nir_bcsel(b, force_not_opaque, nir_imm_false(b), op));
                      nir_def *face_ok = nir_bcsel(b, ff, no_cull_front, no_cull_back);
@@ -827,12 +831,14 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                      nir_push_if(b, nir_iand(b, face_ok, op_ok));
                      {
                         nir_def *bary = nir_vec2(b, nir_fabs(b, dw1), nir_fabs(b, dw2));
+                        nir_def *geom_raw = nir_bcsel(b, use0, nir_channel(b, res, 8),
+                                                      nir_channel(b, res, 9));
                         is_st(b, cand, ISEC_T, hit_t);
                         is_st(b, cand, ISEC_BARY, bary);
                         is_st(b, cand, ISEC_FRONTFACE, ff);
                         is_st(b, cand, ISEC_OPAQUE, op);
                         is_st(b, cand, ISEC_PRIM_ID, nir_ishr_imm(b, dw3, 1));
-                        is_st(b, cand, ISEC_GEOM_ID_FLAGS, nir_ishr_imm(b, nir_channel(b, res, 8), 2));
+                        is_st(b, cand, ISEC_GEOM_ID_FLAGS, nir_ishr_imm(b, geom_raw, 2));
                         is_st(b, cand, ISEC_TYPE, nir_imm_int(b, kIsecTypeTriangle));
                         is_st(b, cand, ISEC_PRIM_ADDR, build_node_to_addr_gfx12(b, global_node, false));
                         nir_push_if(b, op);
