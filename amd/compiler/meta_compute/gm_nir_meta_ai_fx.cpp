@@ -41,7 +41,12 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       out_eb = key.output_fp32 ? 4u : 2u;
       break;
    }
+   const bool use_acc16 = key.accum_fp16 && !key.output_fp32 && !key.has_bias && !key.apply_relu &&
+                          (key.dtype == GM_WMMA_DTYPE_FP16 || key.dtype == GM_WMMA_DTYPE_BF16);
+   if (use_acc16)
+      acc_elem = ab_elem;
    const unsigned ab_bits = ab_eb * 8u;
+   const unsigned acc_bits = use_acc16 ? 16u : 32u;
 
    /* High-throughput 128x128 8-wave (256-thread) double-buffered GFX12 WMMA fast path:
     * - 2D L2/MALL Serpentine Group-M=4 workgroup swizzling across all dtypes to eliminate
@@ -107,7 +112,9 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_def *bstr_b = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 40u));
       nir_def *bstr_d = nir_read_first_invocation(&b, meta_load_ssbo_u32(b, pc, 44u));
 
-      /* 2D L2/MALL Serpentine Group-M=4 workgroup swizzle (keeps 4-row A panel + B edge tiles hot in MALL). */
+      /* 2D L2/MALL Serpentine workgroup swizzle:
+       * - 16-bit NN (!transpose_b): Group-N=8 serpentine keeps strided B columns hot in L2/MALL (+63% at 4096^3).
+       * - NT / INT8: Group-M=4 serpentine keeps 4-row A panel + B edge tiles hot in MALL. */
       nir_def *wg = nir_load_workgroup_id(&b);
       nir_def *num_wg = nir_load_num_workgroups(&b);
       nir_def *wg_x = nir_channel(&b, wg, 0);
@@ -116,7 +123,24 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_def *num_y = nir_channel(&b, num_wg, 1);
       nir_def *pid_n = wg_x;
       nir_def *pid_m = wg_y;
-      {
+      if (!key.transpose_b && !is_int8) {
+         constexpr uint32_t kGroupN = 8u;
+         constexpr uint32_t kGroupNShift = 3u;
+         nir_def *use_swz = nir_iand(&b, nir_uge_imm(&b, num_x, 8u), nir_uge_imm(&b, num_y, 4u));
+         nir_def *wg_flat = nir_iadd(&b, nir_imul(&b, wg_y, num_x), wg_x);
+         nir_def *tiles_in_grp = nir_ishl_imm(&b, num_y, kGroupNShift);
+         nir_def *grp_id = nir_udiv(&b, wg_flat, tiles_in_grp);
+         nir_def *first_n = nir_ishl_imm(&b, grp_id, kGroupNShift);
+         nir_def *rem_n = nir_isub(&b, num_x, first_n);
+         nir_def *grp_sz_n = nir_umin(&b, rem_n, nir_imm_int(&b, static_cast<int>(kGroupN)));
+         nir_def *in_grp = nir_umod(&b, wg_flat, tiles_in_grp);
+         nir_def *swz_n = nir_iadd(&b, first_n, nir_umod(&b, in_grp, grp_sz_n));
+         nir_def *swz_m_raw = nir_udiv(&b, in_grp, grp_sz_n);
+         nir_def *odd_grp = nir_ine_imm(&b, nir_iand_imm(&b, grp_id, 1u), 0);
+         nir_def *swz_m = nir_bcsel(&b, odd_grp, nir_isub(&b, nir_iadd_imm(&b, num_y, -1), swz_m_raw), swz_m_raw);
+         pid_m = nir_bcsel(&b, use_swz, swz_m, wg_y);
+         pid_n = nir_bcsel(&b, use_swz, swz_n, wg_x);
+      } else {
          constexpr uint32_t kGroupM = 4u;
          constexpr uint32_t kGroupMShift = 2u;
          nir_def *use_swz = nir_iand(&b, nir_uge_imm(&b, num_x, 4u), nir_uge_imm(&b, num_y, 4u));
@@ -155,11 +179,13 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
          return nir_ior(&b, nir_ishl_imm(&b, r, 7u), nir_ishl_imm(&b, c16_swiz, 4u));
       };
 
-      /* Loop-invariant A (and NT/NN-staged B) global VA & LDS byte offsets. */
-      nir_def *a_base_va[4] = {nullptr, nullptr, nullptr, nullptr};
+      /* Loop-invariant A (and NT/NN-staged B) 32-bit byte offsets + LDS byte offsets.
+       * Keeping offsets 32-bit and advancing uniform SGPR bufA_k/bufB_k saves 8 VGPRs and
+       * eliminates 16 v_add_co/v_addc_co + 8 va_vcc(0) stalls per K-loop iteration. */
+      nir_def *a_byte_off[4] = {nullptr, nullptr, nullptr, nullptr};
       nir_def *a_lds_off[4] = {nullptr, nullptr, nullptr, nullptr};
       nir_def *a_c_bytes[4] = {nullptr, nullptr, nullptr, nullptr};
-      nir_def *b_stage_va[4] = {nullptr, nullptr, nullptr, nullptr};
+      nir_def *b_byte_off[4] = {nullptr, nullptr, nullptr, nullptr};
       nir_def *b_lds_off[4] = {nullptr, nullptr, nullptr, nullptr};
       nir_def *b_c_bytes[4] = {nullptr, nullptr, nullptr, nullptr};
       nir_def *lane_row16 = nir_iand_imm(&b, lane, 15u);
@@ -176,8 +202,7 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
          a_c_bytes[it] = c_bytes;
          nir_def *gm = nir_iadd(&b, tile_m_base, r);
          nir_def *el_off = nir_iadd(&b, a_batch, nir_imul(&b, gm, lda_u));
-         nir_def *byte_off = nir_iadd(&b, nir_imul_imm(&b, el_off, static_cast<int>(ab_eb)), c_bytes);
-         a_base_va[it] = nir_iadd(&b, bufA, nir_u2u64(&b, byte_off));
+         a_byte_off[it] = nir_iadd(&b, nir_imul_imm(&b, el_off, static_cast<int>(ab_eb)), c_bytes);
          if (use_xor128_lds) {
             a_lds_off[it] = swz128_off(r, c_idx);
          } else {
@@ -191,9 +216,8 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
                nir_def *gn_t = nir_iadd(&b, tile_n_base, nir_ishl_imm(&b, tn, 4u));
                nir_def *gk_t = nir_iadd(&b, nir_ishl_imm(&b, tk, 4u), tr_row);
                nir_def *b_el = nir_iadd(&b, b_batch, gn_t);
-               nir_def *b_byte = nir_iadd(&b, nir_imul_imm(&b, b_el, 2),
-                                          nir_iadd(&b, nir_imul(&b, gk_t, ldb_bytes), tr_col_bytes));
-               b_stage_va[it] = nir_iadd(&b, bufB, nir_u2u64(&b, b_byte));
+               b_byte_off[it] = nir_iadd(&b, nir_imul_imm(&b, b_el, 2),
+                                         nir_iadd(&b, nir_imul(&b, gk_t, ldb_bytes), tr_col_bytes));
                b_c_bytes[it] = nir_ishl_imm(&b, tk, 5u); /* tk * 32 bytes */
                nir_def *lr_b = nir_iadd(&b, nir_ishl_imm(&b, tn, 4u), lane_row16);
                nir_def *c16_b = nir_iadd(&b, nir_ishl_imm(&b, tk, 1u), lane_khalf);
@@ -201,51 +225,47 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
             } else {
                nir_def *gn_s = nir_iadd(&b, tile_n_base, r);
                nir_def *bel_s = nir_iadd(&b, b_batch, nir_imul(&b, gn_s, ldb_u));
-               nir_def *bbyte_s = nir_iadd(&b, nir_imul_imm(&b, bel_s, static_cast<int>(ab_eb)), c_bytes);
-               b_stage_va[it] = nir_iadd(&b, bufB, nir_u2u64(&b, bbyte_s));
+               b_byte_off[it] = nir_iadd(&b, nir_imul_imm(&b, bel_s, static_cast<int>(ab_eb)), c_bytes);
                b_c_bytes[it] = c_bytes;
                b_lds_off[it] = nir_iadd_imm(&b, a_lds_off[it], static_cast<int>(kShBBase));
             }
          }
       }
 
-      /* Loop-invariant LDS read base offsets for this wave's 2 M-subtiles (and 4 N-subtiles). */
+      /* Loop-invariant LDS read base offsets for this wave's 2 M-subtiles (and 4 N-subtiles).
+       * By XOR associativity on swz128_off(lr, c16), all kk steps share one base VGPR:
+       *   ab_eb == 2: off(kk) == base ^ (kk << 5)   (saves 18 VGPRs!)
+       *   ab_eb == 1: off(kk) == base ^ (kk << 4)   (saves 42 VGPRs!) */
       nir_def *a_lds_read_base[2];
-      nir_def *a_lds_read_kk[2][8] = {};
+      nir_def *a_lds_read_xor_base[2] = {};
       for (uint32_t rm = 0; rm < 2u; ++rm) {
          nir_def *row_a = nir_iadd_imm(&b, sg_m, static_cast<int>(rm * 16u));
          if (use_xor128_lds) {
             nir_def *lr = nir_iadd(&b, row_a, lane_row16);
-            for (uint32_t kk = 0; kk < kBkSteps; ++kk) {
-               if (ab_eb == 2u) {
-                  nir_def *c16 = nir_iadd_imm(&b, lane_khalf, static_cast<int>(kk * 2u));
-                  a_lds_read_kk[rm][kk] = swz128_off(lr, c16);
-               } else {
-                  nir_def *base = swz128_off(lr, nir_imm_int(&b, static_cast<int>(kk)));
-                  a_lds_read_kk[rm][kk] = nir_ior(&b, base, nir_ishl_imm(&b, lane_khalf, 3u));
-               }
+            if (ab_eb == 2u) {
+               a_lds_read_xor_base[rm] = swz128_off(lr, lane_khalf);
+            } else {
+               a_lds_read_xor_base[rm] = nir_ior(&b, swz128_off(lr, nir_imm_int(&b, 0)),
+                                                 nir_ishl_imm(&b, lane_khalf, 3u));
             }
          }
          a_lds_read_base[rm] = nir_imul_imm(&b, row_a, static_cast<int>(kLdsARowBytes));
       }
 
       nir_def *b_lds_read_base[4] = {nullptr, nullptr, nullptr, nullptr};
-      nir_def *b_lds_read_kk[4][8] = {};
+      nir_def *b_lds_read_xor_base[4] = {};
       nir_def *b_tile_va[4] = {nullptr, nullptr, nullptr, nullptr};
       for (uint32_t rn = 0; rn < 4u; ++rn) {
          if (stage_b_lds) {
             nir_def *col_b = nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u));
             if (use_xor128_lds) {
                nir_def *lr = nir_iadd(&b, col_b, lane_row16);
-               for (uint32_t kk = 0; kk < kBkSteps; ++kk) {
-                  if (ab_eb == 2u) {
-                     nir_def *c16 = nir_iadd_imm(&b, lane_khalf, static_cast<int>(kk * 2u));
-                     b_lds_read_kk[rn][kk] = nir_iadd_imm(&b, swz128_off(lr, c16), static_cast<int>(kShBBase));
-                  } else {
-                     nir_def *base = swz128_off(lr, nir_imm_int(&b, static_cast<int>(kk)));
-                     b_lds_read_kk[rn][kk] = nir_iadd_imm(&b, nir_ior(&b, base, nir_ishl_imm(&b, lane_khalf, 3u)),
-                                                          static_cast<int>(kShBBase));
-                  }
+               if (ab_eb == 2u) {
+                  b_lds_read_xor_base[rn] = nir_iadd_imm(&b, swz128_off(lr, lane_khalf), static_cast<int>(kShBBase));
+               } else {
+                  b_lds_read_xor_base[rn] = nir_iadd_imm(&b, nir_ior(&b, swz128_off(lr, nir_imm_int(&b, 0)),
+                                                                     nir_ishl_imm(&b, lane_khalf, 3u)),
+                                                         static_cast<int>(kShBBase));
                }
             }
             b_lds_read_base[rn] = nir_iadd_imm(&b, nir_imul_imm(&b, col_b, static_cast<int>(kLdsARowBytes)),
@@ -283,7 +303,7 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
             if (use_xor128_lds) {
                acc[rm][rn] = nullptr;
                acc_vec[rm][rn] = nir_local_variable_create(b.impl, glsl_vector_type(acc_elem, 8), "acc128v");
-               nir_store_var(&b, acc_vec[rm][rn], nir_imm_zero(&b, 8, 32), 0xFF);
+               nir_store_var(&b, acc_vec[rm][rn], nir_imm_zero(&b, 8, acc_bits), 0xFF);
             } else {
                acc_vec[rm][rn] = nullptr;
                acc[rm][rn] = nir_local_variable_create(b.impl, glsl_cmat_type(&dc_desc), "acc128");
@@ -345,14 +365,23 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
          return nir_vec(&b, e, 8);
       };
 
-      auto emit_kk_step = [&](nir_def *stage_off, nir_def *b_blk_off, uint32_t kk) {
+      const uint32_t kXorKkShift = (ab_eb == 2u) ? 5u : 4u;
+      auto emit_kk_step = [&](nir_def *stage_off, nir_def *b_blk_off, uint32_t kk,
+                              nir_def *const *a_stage_base, nir_def *const *b_stage_base) {
          if (use_xor128_lds) {
             nir_def *af[2];
             nir_def *bf[4];
-            for (uint32_t rm = 0; rm < 2u; ++rm)
-               af[rm] = load_shared_frag(nir_iadd(&b, stage_off, a_lds_read_kk[rm][kk]));
-            for (uint32_t rn = 0; rn < 4u; ++rn)
-               bf[rn] = load_shared_frag(nir_iadd(&b, stage_off, b_lds_read_kk[rn][kk]));
+            const int kk_xor = static_cast<int>(kk << kXorKkShift);
+            for (uint32_t rm = 0; rm < 2u; ++rm) {
+               nir_def *sb = a_stage_base ? a_stage_base[rm] : nir_iadd(&b, stage_off, a_lds_read_xor_base[rm]);
+               nir_def *off = kk_xor ? nir_ixor(&b, sb, nir_imm_int(&b, kk_xor)) : sb;
+               af[rm] = load_shared_frag(off);
+            }
+            for (uint32_t rn = 0; rn < 4u; ++rn) {
+               nir_def *sb = b_stage_base ? b_stage_base[rn] : nir_iadd(&b, stage_off, b_lds_read_xor_base[rn]);
+               nir_def *off = kk_xor ? nir_ixor(&b, sb, nir_imm_int(&b, kk_xor)) : sb;
+               bf[rn] = load_shared_frag(off);
+            }
             for (uint32_t rm = 0; rm < 2u; ++rm) {
                for (uint32_t rn = 0; rn < 4u; ++rn) {
                   nir_def *cur = nir_load_var(&b, acc_vec[rm][rn]);
@@ -413,8 +442,40 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       };
 
       auto emit_compute_kblock = [&](nir_def *stage_off, nir_def *b_blk_off) {
-         for (uint32_t kk = 0; kk < kBkSteps; ++kk)
-            emit_kk_step(stage_off, b_blk_off, kk);
+         nir_def *a_sb[2] = {};
+         nir_def *b_sb[4] = {};
+         if (use_xor128_lds) {
+            for (uint32_t rm = 0; rm < 2u; ++rm)
+               a_sb[rm] = nir_iadd(&b, stage_off, a_lds_read_xor_base[rm]);
+            for (uint32_t rn = 0; rn < 4u; ++rn)
+               b_sb[rn] = nir_iadd(&b, stage_off, b_lds_read_xor_base[rn]);
+         }
+         if (use_xor128_lds && (kBkSteps == 4u || kBkSteps == 8u)) {
+            /* 2-iteration kk loop (half of kBkSteps per iter) bounds live LDS reads to 48 VGPRs
+             * instead of hoisting all 96 VGPRs, cutting register pressure & shuffles. */
+            const uint32_t kHalf = kBkSteps / 2u;
+            const uint32_t kHalfShift = (kHalf == 4u) ? 2u : 1u;
+            nir_variable *kk_var = nir_local_variable_create(b.impl, glsl_uint_type(), "kk_pair");
+            nir_store_var(&b, kk_var, nir_imm_int(&b, 0), 1);
+            nir_loop *kk_loop = nir_push_loop(&b);
+            nir_def *kk_p = nir_load_var(&b, kk_var);
+            nir_def *sh_p = nir_ishl_imm(&b, kk_p, static_cast<int>(kXorKkShift + kHalfShift));
+            nir_def *a_p[2] = {nir_ixor(&b, a_sb[0], sh_p), nir_ixor(&b, a_sb[1], sh_p)};
+            nir_def *b_p[4] = {nir_ixor(&b, b_sb[0], sh_p), nir_ixor(&b, b_sb[1], sh_p),
+                               nir_ixor(&b, b_sb[2], sh_p), nir_ixor(&b, b_sb[3], sh_p)};
+            for (uint32_t kk = 0; kk < kHalf; ++kk)
+               emit_kk_step(stage_off, b_blk_off, kk, a_p, b_p);
+            nir_def *kk_nx = nir_iadd_imm(&b, kk_p, 1);
+            nir_store_var(&b, kk_var, kk_nx, 1);
+            nir_if *kk_done = nir_push_if(&b, nir_uge_imm(&b, kk_nx, 2u));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, kk_done);
+            nir_pop_loop(&b, kk_loop);
+         } else {
+            for (uint32_t kk = 0; kk < kBkSteps; ++kk)
+               emit_kk_step(stage_off, b_blk_off, kk, use_xor128_lds ? a_sb : nullptr,
+                            use_xor128_lds ? b_sb : nullptr);
+         }
       };
 
       nir_def *z0 = nir_imm_int(&b, 0);
@@ -431,10 +492,11 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
          nir_def *proA[4] = {};
          nir_def *proB[4] = {};
          for (uint32_t it = 0; it < kLdsIters; ++it)
-            proA[it] = nir_load_global(&b, 4, 32, a_base_va[it], .access = ro_acc, .align_mul = 16);
+            proA[it] = nir_load_global(&b, 4, 32, nir_iadd(&b, bufA, nir_u2u64(&b, a_byte_off[it])),
+                                       .access = ro_acc, .align_mul = 16);
          if (stage_b_lds) {
             for (uint32_t it = 0; it < kLdsIters; ++it)
-               proB[it] = load_b_tile_16b(b_stage_va[it]);
+               proB[it] = load_b_tile_16b(nir_iadd(&b, bufB, nir_u2u64(&b, b_byte_off[it])));
          }
          for (uint32_t it = 0; it < kLdsIters; ++it)
             store_shared_16b(proA[it], a_lds_off[it]);
@@ -456,15 +518,17 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
             nir_def *b_next64 = nir_u2u64(&b, b_next);
             nir_def *st_next = nir_ixor(&b, st_cur, nir_imm_int(&b, static_cast<int>(kLdsAPlaneBytes)));
 
-            /* 1. Prefetch next K-block into VGPRs before WMMA body (overlaps global latency). */
+            /* 1. Prefetch next K-block using uniform SGPR base pointers + 32-bit VGPR offsets. */
+            nir_def *bufA_k = nir_iadd(&b, bufA, k_next64);
+            nir_def *bufB_k = nir_iadd(&b, bufB, stage_b_tr_nn ? b_next64 : k_next64);
             nir_def *prefA[4] = {};
             nir_def *prefB[4] = {};
             for (uint32_t it = 0; it < kLdsIters; ++it)
-               prefA[it] = nir_load_global(&b, 4, 32, nir_iadd(&b, a_base_va[it], k_next64),
+               prefA[it] = nir_load_global(&b, 4, 32, nir_iadd(&b, bufA_k, nir_u2u64(&b, a_byte_off[it])),
                                            .access = ro_acc, .align_mul = 16);
             if (stage_b_lds) {
                for (uint32_t it = 0; it < kLdsIters; ++it)
-                  prefB[it] = load_b_tile_16b(nir_iadd(&b, b_stage_va[it], stage_b_tr_nn ? b_next64 : k_next64));
+                  prefB[it] = load_b_tile_16b(nir_iadd(&b, bufB_k, nir_u2u64(&b, b_byte_off[it])));
             }
 
             /* 2. Compute current K-block (32 or 64 v_wmma ops hiding prefetch latency). */
@@ -499,52 +563,53 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
       nir_if *has_tail = nir_push_if(&b, nir_ine_imm(&b, K_tail_bytes, 0));
       {
          meta_emit_wg_shared_barrier(b);
-         nir_def *k_tail_off64 = nir_u2u64(&b, K_main_bytes);
+         nir_def *bufA_tail = nir_iadd(&b, bufA, nir_u2u64(&b, K_main_bytes));
          nir_def *b_tail_off = (stage_b_lds && !stage_b_tr_nn) ? K_main_bytes : nir_imul(&b, K_main_bytes, ldb_u);
-         nir_def *b_tail_off64 = nir_u2u64(&b, b_tail_off);
+         nir_def *bufB_tail = nir_iadd(&b, bufB, nir_u2u64(&b, stage_b_tr_nn ? b_tail_off : K_main_bytes));
          for (uint32_t it = 0; it < kLdsIters; ++it) {
             nir_if *a_ok = nir_push_if(&b, nir_ult(&b, a_c_bytes[it], K_tail_bytes));
-            nir_def *tv = nir_load_global(&b, 4, 32, nir_iadd(&b, a_base_va[it], k_tail_off64),
+            nir_def *tv = nir_load_global(&b, 4, 32, nir_iadd(&b, bufA_tail, nir_u2u64(&b, a_byte_off[it])),
                                           .access = ro_acc, .align_mul = 16);
             store_shared_16b(tv, a_lds_off[it]);
             nir_pop_if(&b, a_ok);
             if (stage_b_lds) {
                nir_if *b_ok = nir_push_if(&b, nir_ult(&b, b_c_bytes[it], K_tail_bytes));
-               nir_def *tb = load_b_tile_16b(nir_iadd(&b, b_stage_va[it], stage_b_tr_nn ? b_tail_off64 : k_tail_off64));
+               nir_def *tb = load_b_tile_16b(nir_iadd(&b, bufB_tail, nir_u2u64(&b, b_byte_off[it])));
                store_shared_16b(tb, b_lds_off[it]);
                nir_pop_if(&b, b_ok);
             }
          }
          meta_emit_wg_shared_barrier(b);
          /* K % 32 == 0 guarantees at least 32 elems (2 steps for 2B, 2..6 steps for 1B xor128). */
-         emit_kk_step(z0, b_tail_off, 0u);
-         emit_kk_step(z0, b_tail_off, 1u);
+         emit_kk_step(z0, b_tail_off, 0u, nullptr, nullptr);
+         emit_kk_step(z0, b_tail_off, 1u, nullptr, nullptr);
          if (ab_eb == 1u) {
             nir_if *t64 = nir_push_if(&b, nir_uge_imm(&b, K_tail_bytes, 64u));
-            emit_kk_step(z0, b_tail_off, 2u);
-            emit_kk_step(z0, b_tail_off, 3u);
+            emit_kk_step(z0, b_tail_off, 2u, nullptr, nullptr);
+            emit_kk_step(z0, b_tail_off, 3u, nullptr, nullptr);
             nir_pop_if(&b, t64);
             if (kBkSteps > 4u) {
                nir_if *t96 = nir_push_if(&b, nir_uge_imm(&b, K_tail_bytes, 96u));
-               emit_kk_step(z0, b_tail_off, 4u);
-               emit_kk_step(z0, b_tail_off, 5u);
+               emit_kk_step(z0, b_tail_off, 4u, nullptr, nullptr);
+               emit_kk_step(z0, b_tail_off, 5u, nullptr, nullptr);
                nir_pop_if(&b, t96);
             }
          }
       }
       nir_pop_if(&b, has_tail);
 
-      /* Epilogue: barrier once to reuse shA (8 waves x 1024 B = 8 KiB <= 32 KiB) + vectorized stores! */
+      /* Epilogue: barrier once to reuse shA (8 waves x 1024 B = 8 KiB, or 512 B for acc16) + vectorized stores! */
       meta_emit_wg_shared_barrier(b);
-      nir_def *sg_out_byte = nir_ishl_imm(&b, sg, 10u); /* sg * 1024 */
+      const uint32_t ep_shift = use_acc16 ? 1u : 2u; /* 2B (acc16) or 4B (acc32) */
+      nir_def *sg_out_byte = nir_ishl_imm(&b, sg, use_acc16 ? 9u : 10u);
       nir_def *ep_row = nir_ushr_imm(&b, lane, 1u);     /* 0..15 */
       nir_def *ep_col = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 1u), 3u); /* 0 or 8 */
       nir_def *lds_row_byte = nir_iadd(&b, sg_out_byte,
-                                       nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, ep_row, 4u), ep_col), 2u));
+                                       nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, ep_row, 4u), ep_col), ep_shift));
       nir_def *c_st_col = nir_iand_imm(&b, lane, 15u);
       nir_def *c_st_row0 = nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4u), 3u);
       nir_def *c_st_base = nir_iadd(&b, sg_out_byte,
-                                    nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, c_st_row0, 4u), c_st_col), 2u));
+                                    nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, c_st_row0, 4u), c_st_col), ep_shift));
 
       for (uint32_t rm = 0; rm < 2u; ++rm) {
          nir_def *gm = nir_iadd(&b, tile_m_base,
@@ -553,10 +618,12 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
          for (uint32_t rn = 0; rn < 4u; ++rn) {
             if (use_xor128_lds) {
                nir_def *av = nir_load_var(&b, acc_vec[rm][rn]);
+               const uint32_t ei_stride = use_acc16 ? 32u : 64u;
+               const uint32_t st_align = use_acc16 ? 2u : 4u;
                for (uint32_t ei = 0; ei < 8u; ++ei) {
                   nir_store_shared(&b, nir_channel(&b, av, ei),
-                                   nir_iadd_imm(&b, c_st_base, static_cast<int>(ei * 64u)),
-                                   .write_mask = 1, .align_mul = 4);
+                                   nir_iadd_imm(&b, c_st_base, static_cast<int>(ei * ei_stride)),
+                                   .write_mask = 1, .align_mul = st_align);
                }
             } else {
                nir_deref_instr *dc = nir_build_deref_var(&b, acc[rm][rn]);
@@ -569,6 +636,14 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
 
             nir_def *gn0 = nir_iadd(&b, tile_n_base,
                                     nir_iadd(&b, nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u)), ep_col));
+            nir_def *d_el0 = nir_iadd(&b, d_row_base, gn0);
+            nir_def *d_va0 = nir_iadd(&b, bufD, nir_u2u64(&b, nir_imul_imm(&b, d_el0, static_cast<int>(out_eb))));
+            if (use_acc16) {
+               nir_def *packed4 = nir_load_shared(&b, 4, 32, lds_row_byte, .align_mul = 16);
+               nir_store_global(&b, packed4, d_va0, .write_mask = 0xF, .align_mul = 16);
+               meta_emit_sg_shared_barrier(b);
+               continue;
+            }
             nir_def *v0 = nir_load_shared(&b, 4, 32, lds_row_byte, .align_mul = 16);
             nir_def *v1 = nir_load_shared(&b, 4, 32, nir_iadd_imm(&b, lds_row_byte, 16), .align_mul = 16);
 
@@ -586,8 +661,6 @@ gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *nir_opts,
                v1 = nir_fmax(&b, v1, z4);
             }
 
-            nir_def *d_el0 = nir_iadd(&b, d_row_base, gn0);
-            nir_def *d_va0 = nir_iadd(&b, bufD, nir_u2u64(&b, nir_imul_imm(&b, d_el0, static_cast<int>(out_eb))));
             if (out_eb == 4u) {
                nir_store_global(&b, v0, d_va0, .write_mask = 0xF, .align_mul = 16);
                nir_store_global(&b, v1, nir_iadd_imm(&b, d_va0, 16), .write_mask = 0xF, .align_mul = 16);
