@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
+#pragma once
+
+#include "../gm_mesa_gfx_bridge.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#include "amd/common/amdgfxregs.h"
+#include "compiler/nir/nir_control_flow.h"
+
+namespace gm::gfx_detail {
+
+struct gm_gfx_aco_cb_result {
+   struct ac_shader_config config = {};
+   unsigned wave_size = 0;
+   uint32_t exec_size = 0;
+   std::vector<uint32_t> code;
+   std::string disasm;
+   std::string ir;
+};
+
+inline void
+gm_gfx_aco_build_binary_cb(void **priv_ptr, const aco_callback_params *params)
+{
+   auto *out = new gm_gfx_aco_cb_result();
+   out->config = params->config;
+   out->wave_size = params->wave_size;
+   out->exec_size = params->exec_size;
+   if (params->code && params->code_dw > 0) {
+      out->code.assign(params->code, params->code + params->code_dw);
+   }
+   if (params->disasm_str && params->disasm_size > 0) {
+      size_t len = params->disasm_size;
+      while (len > 0 && params->disasm_str[len - 1] == '\0')
+         --len;
+      out->disasm.assign(params->disasm_str, len);
+   }
+   if (params->ir_str && params->ir_size > 0) {
+      size_t len = params->ir_size;
+      while (len > 0 && params->ir_str[len - 1] == '\0')
+         --len;
+      out->ir.assign(params->ir_str, len);
+   }
+   *priv_ptr = out;
+}
+
+inline gm_aco_compiled_shader
+extract_aco_result(void *raw_out, const char *stage_tag)
+{
+   gm_aco_compiled_shader res;
+   if (!raw_out) {
+      res.error = std::string(stage_tag) + ": ACO did not invoke binary callback";
+      return res;
+   }
+   auto *cb = static_cast<gm_gfx_aco_cb_result *>(raw_out);
+   res.config = cb->config;
+   res.wave_size = cb->wave_size;
+   res.exec_size = cb->exec_size;
+   res.code = std::move(cb->code);
+   res.disasm = std::move(cb->disasm);
+   res.ir = std::move(cb->ir);
+   delete cb;
+   if (res.code.empty() || res.exec_size == 0) {
+      res.error = std::string(stage_tag) + ": ACO produced empty binary";
+      return res;
+   }
+   res.ok = true;
+   return res;
+}
+
+void
+build_gfx12_vs_args(const nir_shader *vs_nir,
+                    const GmGfxCompileOptions &opts,
+                    gm_gfx12_vs_args &out);
+
+uint32_t
+compute_fs_spi_ps_input_ena(const nir_shader *fs_nir, bool &out_uses_provoking_vtx);
+
+void
+build_gfx12_fs_args(const nir_shader *fs_nir,
+                    const GmGfxCompileOptions &opts,
+                    uint32_t spi_ps_input_ena,
+                    bool uses_load_provoking_vtx,
+                    gm_gfx12_fs_args &out);
+
+uint32_t
+build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &fmts,
+                         bool dual_src_blend,
+                         bool alpha_to_coverage,
+                         uint8_t &out_is_int8,
+                         uint8_t &out_is_int10);
+
+} // namespace gm::gfx_detail

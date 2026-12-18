@@ -11,17 +11,12 @@ MESA_BUILD_DEBUG ?=
 MESA_BUILD_RELEASE ?=
 
 COMPILER_DIR := ../compiler
+include $(COMPILER_DIR)/sources.mk
 
-AIR_FRONTEND_SRCS := \
-	$(COMPILER_DIR)/gm_mtlb_parser.cpp \
-	$(COMPILER_DIR)/gm_bitcode_reader.cpp \
-	$(COMPILER_DIR)/gm_air_metadata.cpp \
-	$(COMPILER_DIR)/gm_air_to_nir.cpp
-
-BRIDGE_SRC := $(COMPILER_DIR)/gm_mesa_aco_bridge.cpp
-GFX_BRIDGE_SRC := $(COMPILER_DIR)/gm_mesa_gfx_bridge.cpp
-META_SRC := $(COMPILER_DIR)/gm_nir_meta_compute.cpp
-META_GFX_SRC := $(COMPILER_DIR)/gm_nir_meta_gfx.cpp
+BRIDGE_SRC := $(ACO_BRIDGE_SRCS)
+GFX_BRIDGE_SRC := $(GFX_BRIDGE_SRCS)
+META_SRC := $(META_COMPUTE_SRCS)
+META_GFX_SRC := $(META_GFX_SRCS)
 
 MESA_INC_FLAGS = \
 	-isystem $(1) \
@@ -58,16 +53,16 @@ test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
 test: test_air_parser
 	./test_air_parser
 
-fuzz_bitcode_reader_standalone: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+fuzz_bitcode_reader_standalone: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(BITCODE_SRCS) $(COMPILER_DIR)/gm_air_metadata.cpp
 	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -DGM_FUZZ_STANDALONE -I$(COMPILER_DIR) -o $@ \
-		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(BITCODE_SRCS) $(COMPILER_DIR)/gm_air_metadata.cpp
 
 fuzz: fuzz_bitcode_reader_standalone
 	./fuzz_bitcode_reader_standalone 25000
 
-fuzz_bitcode_reader_libfuzzer: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+fuzz_bitcode_reader_libfuzzer: fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(BITCODE_SRCS) $(COMPILER_DIR)/gm_air_metadata.cpp
 	$(CXX) $(CXXFLAGS) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -I$(COMPILER_DIR) -o $@ \
-		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(COMPILER_DIR)/gm_bitcode_reader.cpp $(COMPILER_DIR)/gm_air_metadata.cpp
+		fuzz_bitcode_reader.cpp $(COMPILER_DIR)/gm_mtlb_parser.cpp $(BITCODE_SRCS) $(COMPILER_DIR)/gm_air_metadata.cpp
 
 fuzz-libfuzzer: fuzz_bitcode_reader_libfuzzer
 	./fuzz_bitcode_reader_libfuzzer -runs=25000 -max_len=1024
