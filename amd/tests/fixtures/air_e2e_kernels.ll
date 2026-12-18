@@ -21,7 +21,7 @@ entry:
   ret void
 }
 
-; Kernel 2: Reducible loop accumulation kernel (proves live S2 native nir_loop + zero cfg_pc
+; Kernel 2: Reducible loop accumulation kernel (verifies native nir_loop + zero cfg_pc
 ; and K$ coherence distinction between constant addrspace(2) and device addrspace(1))
 define void @loop_accum_kernel(ptr addrspace(1) readonly %src, ptr addrspace(1) writeonly %dst, ptr addrspace(2) readonly %params, i32 %tid) local_unnamed_addr {
 entry:

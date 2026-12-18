@@ -367,10 +367,16 @@ static bool eval_const_bool(nir_def *d, bool &out, int depth = 0) {
 struct AirVal {
     bool is_ptr = false;
     bool is_agg = false;
+    bool is_cmat = false;
+    bool cmat_deferred_load = false;
     uint32_t type_id = 0;
     nir_def *ssa = nullptr;
     PointerRef ptr;
     std::vector<AirVal> agg;
+    nir_variable *cmat_var = nullptr;
+    enum glsl_base_type cmat_elem = GLSL_TYPE_FLOAT;
+    enum glsl_cmat_use cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
+    nir_def *cmat_load_stride = nullptr;
 };
 
 static bool starts_with(const std::string &s, const char *prefix) {
@@ -3074,7 +3080,8 @@ private:
             else if (bs == 64) r = nir_u2u64(&b_, r);
             else r = nir_u2u32(&b_, r);
         } else if (fp && r->bit_size != bs) {
-            r = (bs == 16) ? nir_f2f16(&b_, r) : nir_f2f32(&b_, r);
+            if (bs == 16 && r->bit_size != 16) r = nir_f2f16(&b_, r);
+            else if (bs == 32 && r->bit_size != 32) r = nir_f2f32(&b_, r);
         }
         return r;
     }
@@ -7181,7 +7188,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     struct _nir_load_shared_indices load{};
     load.align_mul=2;
     nir_def *v=_nir_build_load_shared(&b_,count,16,address,load);
-    nir_def *color=resize_vec(nir_f2f32(&b_,v),4);
+    nir_def *color=resize_vec(v->bit_size == 32 ? v : nir_f2f32(&b_,v),4);
     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim=GLSL_SAMPLER_DIM_2D;
@@ -8677,6 +8684,147 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
             return true;
         }
 
+        // Prototype AIR simdgroup_matrix_8x8_* -> NIR cooperative matrix lowering.
+        // shortcut: Maps Metal 8x8 simdgroup_matrix ops directly onto GFX12 16x16x16 WMMA
+        // (v_wmma_f32_16x16x16_{f16,bf16}) to validate end-to-end AIR -> NIR -> ACO WMMA
+        // codegen; production 8x8 bounds-safe quadrant masking or 2x2 16x16 tile coalescing
+        // is required before live numeric 8x8 execution.
+        if (starts_with(op, "air.simdgroup_matrix_8x8_")) {
+            meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
+            b_.shader->info.min_subgroup_size = 32;
+            b_.shader->info.max_subgroup_size = 32;
+            b_.shader->info.api_subgroup_size = 32;
+            b_.shader->info.cs.has_cooperative_matrix = true;
+
+            auto parse_cmat_ret_elem = [](const std::string &sym, const char *prefix) -> enum glsl_base_type {
+                const size_t plen = std::strlen(prefix);
+                if (sym.size() <= plen) return GLSL_TYPE_ERROR;
+                const std::string rest = sym.substr(plen);
+                if (starts_with(rest, "v64bf16")) return GLSL_TYPE_BFLOAT16;
+                if (starts_with(rest, "v64f16")) return GLSL_TYPE_FLOAT16;
+                if (starts_with(rest, "v64f32")) return GLSL_TYPE_FLOAT;
+                return GLSL_TYPE_ERROR;
+            };
+
+            auto make_cmat_var = [&](enum glsl_base_type elem, enum glsl_cmat_use use,
+                                     const char *label) -> nir_variable * {
+                struct glsl_cmat_description desc{};
+                desc.element_type = elem;
+                desc.scope = SCOPE_SUBGROUP;
+                desc.rows = 16;
+                desc.cols = 16;
+                desc.use = use;
+                return nir_local_variable_create(b_.impl, glsl_cmat_type(&desc), label);
+            };
+
+            auto materialize_cmat = [&](const AirVal &v, enum glsl_cmat_use use) -> nir_variable * {
+                if (v.cmat_var && v.cmat_use == use)
+                    return v.cmat_var;
+                if (!v.cmat_deferred_load)
+                    return v.cmat_var;
+                nir_def *va = materialize_buffer_va(v.ptr);
+                if (!va)
+                    return nullptr;
+                const unsigned elem_bytes = (v.cmat_elem == GLSL_TYPE_FLOAT) ? 4u : 2u;
+                nir_variable *var = make_cmat_var(v.cmat_elem, use, "air_cmat_load");
+                nir_deref_instr *dst_deref = nir_build_deref_var(&b_, var);
+                nir_deref_instr *src_ptr = nir_build_deref_cast(
+                    &b_, va, nir_var_mem_global, glsl_scalar_type(v.cmat_elem), elem_bytes);
+                nir_def *stride = v.cmat_load_stride ? v.cmat_load_stride : nir_imm_int(&b_, 16);
+                nir_cmat_load(&b_, &dst_deref->def, &src_ptr->def, stride,
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                return var;
+            };
+
+            if (starts_with(op, "air.simdgroup_matrix_8x8_init_filled.") && args.size() >= 1 && args[0].ssa) {
+                enum glsl_base_type elem = parse_cmat_ret_elem(op, "air.simdgroup_matrix_8x8_init_filled.");
+                if (elem != GLSL_TYPE_FLOAT && elem != GLSL_TYPE_FLOAT16)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+                nir_variable *var = make_cmat_var(elem, GLSL_CMAT_USE_ACCUMULATOR, "air_cmat_init");
+                nir_deref_instr *deref = nir_build_deref_var(&b_, var);
+                nir_def *fill = args[0].ssa;
+                if (elem == GLSL_TYPE_FLOAT16 && fill->bit_size == 32)
+                    fill = nir_f2f16(&b_, fill);
+                else if (elem == GLSL_TYPE_FLOAT && fill->bit_size == 16)
+                    fill = nir_f2f32(&b_, fill);
+                nir_cmat_construct(&b_, &deref->def, fill);
+                out.is_cmat = true;
+                out.cmat_var = var;
+                out.cmat_elem = elem;
+                out.cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
+                return true;
+            }
+
+            if (starts_with(op, "air.simdgroup_matrix_8x8_load.") && args.size() >= 3 && args[0].is_ptr) {
+                enum glsl_base_type elem = parse_cmat_ret_elem(op, "air.simdgroup_matrix_8x8_load.");
+                if (elem != GLSL_TYPE_FLOAT16 && elem != GLSL_TYPE_BFLOAT16 && elem != GLSL_TYPE_FLOAT)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+                nir_def *stride = nir_imm_int(&b_, 16);
+                if (args[2].ssa) {
+                    nir_def *s1 = (args[2].ssa->num_components >= 2)
+                                      ? nir_channel(&b_, args[2].ssa, 1)
+                                      : args[2].ssa;
+                    stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
+                }
+                out.is_cmat = true;
+                out.cmat_deferred_load = true;
+                out.ptr = args[0].ptr;
+                out.cmat_elem = elem;
+                out.cmat_load_stride = stride;
+                return true;
+            }
+
+            if (starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.") && args.size() >= 3 &&
+                args[0].is_cmat && args[1].is_cmat && args[2].is_cmat) {
+                nir_variable *va_mat = materialize_cmat(args[0], GLSL_CMAT_USE_A);
+                nir_variable *vb_mat = materialize_cmat(args[1], GLSL_CMAT_USE_B);
+                nir_variable *vc_mat = materialize_cmat(args[2], GLSL_CMAT_USE_ACCUMULATOR);
+                if (!va_mat || !vb_mat || !vc_mat)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+                enum glsl_base_type acc_elem = parse_cmat_ret_elem(op, "air.simdgroup_matrix_8x8_multiply_accumulate.");
+                if (acc_elem != GLSL_TYPE_FLOAT && acc_elem != GLSL_TYPE_FLOAT16)
+                    acc_elem = args[2].cmat_elem;
+                nir_variable *vd_mat = make_cmat_var(acc_elem, GLSL_CMAT_USE_ACCUMULATOR, "air_cmat_res");
+                nir_deref_instr *da = nir_build_deref_var(&b_, va_mat);
+                nir_deref_instr *db = nir_build_deref_var(&b_, vb_mat);
+                nir_deref_instr *dc = nir_build_deref_var(&b_, vc_mat);
+                nir_deref_instr *dd = nir_build_deref_var(&b_, vd_mat);
+                nir_cmat_muladd(&b_, &dd->def, &da->def, &db->def, &dc->def,
+                                .saturate = false,
+                                .cmat_signed_mask = static_cast<nir_cmat_signed>(0));
+                out.is_cmat = true;
+                out.cmat_var = vd_mat;
+                out.cmat_elem = acc_elem;
+                out.cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
+                return true;
+            }
+
+            if (starts_with(op, "air.simdgroup_matrix_8x8_store.") && args.size() >= 4 &&
+                args[0].is_cmat && args[1].is_ptr) {
+                nir_variable *vd_mat = materialize_cmat(args[0], GLSL_CMAT_USE_ACCUMULATOR);
+                nir_def *va = materialize_buffer_va(args[1].ptr);
+                if (!vd_mat || !va)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+                nir_def *stride = nir_imm_int(&b_, 16);
+                if (args[3].ssa) {
+                    nir_def *s1 = (args[3].ssa->num_components >= 2)
+                                      ? nir_channel(&b_, args[3].ssa, 1)
+                                      : args[3].ssa;
+                    stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
+                }
+                const unsigned elem_bytes = (args[0].cmat_elem == GLSL_TYPE_FLOAT) ? 4u : 2u;
+                nir_deref_instr *dd = nir_build_deref_var(&b_, vd_mat);
+                nir_deref_instr *dst_ptr = nir_build_deref_cast(
+                    &b_, va, nir_var_mem_global, glsl_scalar_type(args[0].cmat_elem), elem_bytes);
+                nir_cmat_store(&b_, &dst_ptr->def, &dd->def, stride,
+                               .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                return true;
+            }
+
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+        }
+
         if (starts_with(op, "air.simdgroup_matrix_") || starts_with(op, "air.simd_shuffle_and_fill_")) {
             meta_.uses_subgroups = true;
             meta_.requires_simdgroup_32 = true;
@@ -8936,18 +9084,27 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool lower_non_term_inst(const AirFunction &fn,
                              const AirInst &inst,
                              std::unordered_map<uint32_t, AirVal> &vals) {
-        if (type_uses_bfloat(inst.type_id) || (inst.aux_type_id != 0u && type_uses_bfloat(inst.aux_type_id))) {
-            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 instruction lowering not implemented)");
+        bool allow_cmat_bfloat = false;
+        if (inst.kind == InstKind::Call) {
+            if (const AirFunction *cf = cur_mod_->lookup_function(inst.callee_val_id)) {
+                if (starts_with(cf->name, "air.simdgroup_matrix_8x8_"))
+                    allow_cmat_bfloat = true;
+            }
         }
-        for (uint32_t op_id : inst.operands) {
-            auto vit = vals.find(op_id);
-            if (vit != vals.end()) {
-                if (type_uses_bfloat(vit->second.type_id)) {
-                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 operand lowering not implemented)");
-                }
-            } else if (const AirConstant *mc = cur_mod_->lookup_constant(&fn, op_id)) {
-                if (type_uses_bfloat(mc->type_id)) {
-                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 constant operand lowering not implemented)");
+        if (!allow_cmat_bfloat) {
+            if (type_uses_bfloat(inst.type_id) || (inst.aux_type_id != 0u && type_uses_bfloat(inst.aux_type_id))) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 instruction lowering not implemented)");
+            }
+            for (uint32_t op_id : inst.operands) {
+                auto vit = vals.find(op_id);
+                if (vit != vals.end()) {
+                    if (type_uses_bfloat(vit->second.type_id)) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 operand lowering not implemented)");
+                    }
+                } else if (const AirConstant *mc = cur_mod_->lookup_constant(&fn, op_id)) {
+                    if (type_uses_bfloat(mc->type_id)) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UNSUPPORTED(bfloat16: BF16 constant operand lowering not implemented)");
+                    }
                 }
             }
         }

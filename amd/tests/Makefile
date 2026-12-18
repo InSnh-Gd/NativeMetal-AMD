@@ -37,7 +37,7 @@ MESA_INC_FLAGS = \
 
 MESA_SYS_LIBS ?= -ldrm -ldrm_amdgpu -lz -lzstd -lelf -lpthread -ldl -lm
 
-.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release clean
+.PHONY: all test fuzz fuzz-libfuzzer fixtures e2e-debug e2e-release abi-debug abi-release corpus-debug clean
 
 all: test
 
@@ -114,10 +114,22 @@ test_air_to_aco_e2e_release: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRID
 e2e-release: test_air_to_aco_e2e_release
 	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_release --bc fixtures/air_e2e_kernels.bc
 
+test_corpus_and_oracle_debug: test_corpus_and_oracle.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC)
+	$(CXX) -std=gnu++20 -O2 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
+		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
+		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
+		-Wl,--gc-sections -Wl,-Map=$@.map \
+		-o $@ test_corpus_and_oracle.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) \
+		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
+		$(MESA_SYS_LIBS)
+
+corpus-debug: test_corpus_and_oracle_debug
+
 clean:
 	rm -f test_air_parser fuzz_bitcode_reader_standalone fuzz_bitcode_reader_libfuzzer \
 		test_mesa_nir_aco_abi_debug test_mesa_nir_aco_abi_debug.map \
 		test_mesa_nir_aco_abi_release test_mesa_nir_aco_abi_release.map \
 		test_air_to_aco_e2e_debug test_air_to_aco_e2e_debug.map \
 		test_air_to_aco_e2e_release test_air_to_aco_e2e_release.map \
+		test_corpus_and_oracle_debug test_corpus_and_oracle_debug.map \
 		fixtures/air_e2e_kernels.bc

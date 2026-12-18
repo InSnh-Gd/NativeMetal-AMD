@@ -19,7 +19,8 @@ Standalone AMD RDNA 4 (GFX1200 / GFX1201) fork of [`UniXNU/NativeMetal`](https:/
   - `test_air_parser.cpp` — ASan+UBSan unit tests for MTLB, bitcode, metadata, and fail-closed diagnostics.
   - `fuzz_bitcode_reader.cpp` — ASan+UBSan standalone & `libFuzzer` harness for untrusted `.metallib` / bitcode inputs.
   - `test_mesa_nir_aco_abi.cpp` — C++20 <-> Mesa C struct ABI lock, Wave64/Wave32 policy, and GFX1200/GFX1201 codegen verification.
-  - `test_air_to_aco_e2e.cpp` + `fixtures/air_e2e_kernels.ll` — full end-to-end `.metallib` -> `AIR` -> Debug `nir_validate_shader` -> `ACO_DEBUG=validateir,validatera` GFX1200/GFX1201 ISA verification (vector add, reducible loop `nir_loop` S2 check, `air.simd_ballot` Wave32 lock) plus FP16/BF16 `16x16x16` cooperative matrix `v_wmma_f32_16x16x16_{f16,bf16}` offline codegen proof.
+  - `test_air_to_aco_e2e.cpp` + `fixtures/air_e2e_kernels.ll` — full end-to-end `.metallib` -> `AIR` -> Debug `nir_validate_shader` -> `ACO_DEBUG=validateir,validatera` GFX1200/GFX1201 ISA verification (vector add, reducible loop `nir_loop` structurization check, `air.simd_ballot` Wave32 lock) plus FP16/BF16 `16x16x16` cooperative matrix `v_wmma_f32_16x16x16_{f16,bf16}` offline codegen proof.
+  - `test_corpus_and_oracle.cpp` — framework `.metallib` corpus sweep and real MSL compiler / RADV differential oracle verification harness.
 - `amd/docs/ir3-to-gfx12-audit.md` — full IR3/Adreno implicit assumption audit & structurizer evaluation for GFX12.
 
 ## Offline Build & Verification

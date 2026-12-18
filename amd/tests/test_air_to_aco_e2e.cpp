@@ -408,11 +408,11 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
         // Real Debug nir_validate_shader right after AIR -> NIR + cleanup!
         nir_validate_shader(nir, "test_air_to_aco_e2e: post-air-cleanup");
 
-        // Live S2 check on loop_accum_kernel: genuine nir_loop + zero cfg_pc vars!
+        // Verify structured loop lowering: genuine nir_loop + zero cfg_pc vars!
         if (kc.expect_loop) {
             const unsigned nloops = count_nir_loops(nir);
             if (nloops == 0) {
-                std::fprintf(stderr, "FAIL: %s/%s expected native nir_loop (S2), found 0\n",
+                std::fprintf(stderr, "FAIL: %s/%s expected native nir_loop, found 0\n",
                              family_name, kc.name);
                 ralloc_free(nir);
                 return 1;
@@ -479,7 +479,7 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
     return 0;
 }
 
-// Test 2: S3 Cooperative Matrix / GFX12 WMMA Offline Codegen Proof (FP16 & BF16 16x16x16)
+// Test 2: Cooperative Matrix / GFX12 WMMA Offline Codegen Proof (FP16 & BF16 16x16x16)
 struct WmmaComputeArgs {
     struct ac_shader_args ac = {};
     struct ac_arg a_va = {};

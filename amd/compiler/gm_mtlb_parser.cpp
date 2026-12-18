@@ -414,7 +414,10 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
             const uint8_t *wrapper = s + bc_sec_off + static_cast<size_t>(entry.mod_rel_off);
             const size_t wlen = static_cast<size_t>(mod_size);
 
-            if (verify_sha256 && entry.has_hash) {
+            // CoreImage linkable libraries (file_type == 1) store a content-key digest
+            // in HASH rather than sha256(wrapper_bytes); enforce wrapper SHA-256 on
+            // standard executable libraries (file_type == 0) and all other library types.
+            if (verify_sha256 && entry.has_hash && out.file_type != 1u) {
                 if (wrapper == last_verified_ptr && wlen == last_verified_len) {
                     if (std::memcmp(last_verified_sha, fn.sha256, 32) != 0) {
                         err = "MTLB module SHA-256 mismatch on shared wrapper";
