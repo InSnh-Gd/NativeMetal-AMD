@@ -702,6 +702,17 @@ void AirToNirLowerer::record_binding(uint32_t kind, const AirArgMeta &arg, uint3
         b.tex_array = arg.tex_array ? 1u : 0u;
         b.type_size = arg.type_size;
         b.buffer_size = arg.buffer_size;
+        if (arg.kind == AirArgKind::Tensor) {
+            if (const GmAirTensorSlotInfo *slot = find_tensor_slot(arg.location_index)) {
+                b.tensor_kind = slot->kind;
+                b.tensor_rank = slot->rank;
+                b.tensor_element_bytes = slot->element_bytes;
+                b.tensor_element_type = slot->element_type;
+                b.buffer_size = (slot->kind == GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272)
+                                    ? kGmAirTensorDescBytes
+                                    : 0u;
+            }
+        }
         std::snprintf(b.name, sizeof(b.name), "%s", arg.arg_name.c_str());
         meta_.bindings.push_back(b);
     }
@@ -1287,13 +1298,15 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::IndirectCommandBuffer:
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: indirect_command_buffer)");
             case AirArgKind::Tensor: {
-                /* Metal 4 tensor argument: Stage Table / inline buffer slot holding the
-                 * 272-byte rdna4_tensor_gpu_descriptor {address, extents[16], byte_strides[16], rank, elem_bytes}. */
+                // Only direct tensor intrinsics read a descriptor. Local MPP wrappers use the data VA.
+                const GmAirTensorSlotInfo *tensor_slot = find_tensor_slot(arg.location_index);
+                const bool needs_descriptor =
+                    tensor_slot && tensor_slot->kind == GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272;
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::DeviceBuffer;
                 av.ptr.metal_index = arg.location_index;
                 av.ptr.desc_slot = arg.location_index;
-                av.ptr.buffer_size = 272u;
+                av.ptr.buffer_size = needs_descriptor ? kGmAirTensorDescBytes : 0u;
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(GM_AIR_ACCESS_READ | GM_AIR_ACCESS_WRITE);
                 av.ptr.address_space = 1u;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);

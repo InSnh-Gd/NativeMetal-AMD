@@ -61,6 +61,28 @@ enum GmAirBindKind : uint32_t {
     GM_AIR_BIND_INTERSECTION_FN_TABLE = 12,
 };
 
+// How an entry-point tensor parameter is actually used by the AIR body.
+// Do not infer this from `air.tensor` alone: MPP wrappers pass data VAs while
+// air.tensor.* / get_data_pointer_typed_global_tensor read 272-byte descriptors.
+// LOCAL_WRAPPER is reserved for local alloca tensor views; those are never
+// entry-point bindings and descriptor intrinsics reject them.
+enum GmAirTensorSlotKind : uint32_t {
+    GM_AIR_TENSOR_SLOT_UNKNOWN = 0,
+    GM_AIR_TENSOR_SLOT_DATA_VA = 1,
+    GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272 = 2,
+    GM_AIR_TENSOR_SLOT_LOCAL_WRAPPER = 3,
+};
+
+// Native 272-byte GPU tensor descriptor ABI (gm_native_mtl4.h).
+// Axes are reversed relative to Metal coordinates: native axis 0 is outermost.
+inline constexpr uint32_t kGmAirTensorDescBytes = 272u;
+inline constexpr uint32_t kGmAirTensorDescAddressOffset = 0u;
+inline constexpr uint32_t kGmAirTensorDescExtentsOffset = 8u;
+inline constexpr uint32_t kGmAirTensorDescByteStridesOffset = 136u;
+inline constexpr uint32_t kGmAirTensorDescRankOffset = 264u;
+inline constexpr uint32_t kGmAirTensorDescElementBytesOffset = 268u;
+inline constexpr uint32_t kGmAirTensorDescMaxRank = 16u;
+
 enum GmAirFcBaseType : uint32_t {
     GM_AIR_FC_BOOL = 1,
     GM_AIR_FC_INT8 = 2,
@@ -148,6 +170,20 @@ struct GmAirBinding {
     uint32_t tex_array = 0;
     uint32_t tex_depth = 0;
     char name[96] = {};
+    uint32_t tensor_kind = GM_AIR_TENSOR_SLOT_UNKNOWN;
+    uint32_t tensor_rank = 0;
+    uint32_t tensor_element_bytes = 0;
+    uint32_t tensor_element_type = 0;
+};
+
+struct GmAirTensorSlotInfo {
+    uint32_t metal_index = 0;
+    uint32_t kind = GM_AIR_TENSOR_SLOT_UNKNOWN;
+    uint32_t rank = 0;
+    uint32_t element_bytes = 0;
+    uint32_t arg_index = 0;
+    uint32_t arg_value_id = 0;
+    uint32_t element_type = 0; // GmAirFcBaseType, zero for packed or unspecified elements
 };
 
 struct GmAirIoSlot {
@@ -386,5 +422,29 @@ GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &compiler_opts,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const GmAirLoweringOptions &opts);
+
+// Classifies every !air.tensor entry parameter by its actual body uses:
+// DATA_VA (stored into a local MPP wrapper, backing VA binding),
+// GPU_DESCRIPTOR_272 (read by air.tensor.* / matmul2d / get_data_pointer), or
+// UNKNOWN (unused or not provable). LOCAL_WRAPPER denotes local alloca views,
+// which are never entry bindings.
+// Conflicting or escaping tensor parameters fail closed with `out_error`.
+bool classify_entry_tensor_slots(const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 std::vector<GmAirTensorSlotInfo> &out,
+                                 std::string *out_error = nullptr);
+
+inline uint32_t gm_air_tensor_native_axis(uint32_t rank, uint32_t metal_dim) {
+    return rank - 1u - metal_dim;
+}
+
+// Maps Metal innermost-first coordinates onto the native row-major (reversed-axis)
+// 272-byte tensor descriptor. Returns false for a negative/out-of-bounds coordinate
+// or a 64-bit byte-offset overflow.
+bool gm_air_tensor_element_byte_offset(uint32_t rank,
+                                       const uint64_t *native_extents,
+                                       const uint64_t *native_byte_strides,
+                                       const int32_t *metal_coords,
+                                       uint64_t &out_byte_offset);
 
 } // namespace gm::air

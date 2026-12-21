@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "gm_mesa_aco_internal.h"
+#include <cstdlib>
 
 using namespace gm::aco_detail;
 
@@ -612,6 +613,10 @@ gm_mesa_opt_wmma_coalesce(nir_shader *nir,
 {
    if (!nir || !enable_wmma_coalesce)
       return false;
+   const char *disable = std::getenv("GARNET_NO_SIMD_WMMA");
+   if (disable && std::strcmp(disable, "1") == 0)
+      return false;
+
    bool progress = false;
    progress |= ac_nir_opt_cooperative_matrix(nir, gfx_level);
    progress |= nir_opt_copy_prop(nir);

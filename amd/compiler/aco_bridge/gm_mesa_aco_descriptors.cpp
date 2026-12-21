@@ -545,4 +545,3 @@ gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
    compat.stage_table_va = stage_table_va_arg;
    return gm_mesa_lower_stage_table_descriptors_ex(nir, &compat, 0u);
 }
-

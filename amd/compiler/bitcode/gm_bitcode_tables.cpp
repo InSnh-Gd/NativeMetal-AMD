@@ -8,7 +8,7 @@ namespace detail {
 
 bool BitcodeParser::parse_type_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         std::string pending_struct_name;
-        return walk_block(
+        const bool ok = walk_block(
             BLK_TYPE_NEW, abbrev_w, end_pos,
             [&](uint32_t, unsigned, size_t, std::string &) { return true; },
             [&](const Record &rec, std::string &e) {
@@ -135,6 +135,8 @@ bool BitcodeParser::parse_type_block(unsigned abbrev_w, size_t end_pos, std::str
                 }
             },
             err);
+        if (ok) declared_type_count_ = mod_.types.size();
+        return ok;
     }
 
 bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, AirFunction *fn, std::string &err) {
@@ -158,7 +160,7 @@ bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, Air
             [&](const Record &rec, std::string &e) {
                 switch (rec.code) {
                     case CST_SETTYPE:
-                        if (rec.vals.empty() || rec.vals[0] >= mod_.types.size()) {
+                        if (rec.vals.empty() || rec.vals[0] >= declared_type_count_) {
                             e = "CST_SETTYPE invalid type ID";
                             return false;
                         }
@@ -281,7 +283,7 @@ bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, Air
                         uint32_t explicit_fnty = UINT32_MAX;
                         if (has_fnty) {
                             const uint64_t fnty = rec.vals[idx++];
-                            if (fnty >= mod_.types.size()) {
+                            if (fnty >= declared_type_count_) {
                                 e = "CST_INLINEASM invalid function type ID";
                                 return false;
                             }
@@ -411,7 +413,7 @@ bool BitcodeParser::parse_metadata_block(unsigned abbrev_w, size_t end_pos, std:
                         for (size_t i = 0; i + 1 < rec.vals.size(); i += 2) {
                             const uint64_t raw_tid = rec.vals[i];
                             const uint64_t raw_vid = rec.vals[i + 1];
-                            if (raw_tid >= mod_.types.size()) {
+                            if (raw_tid >= declared_type_count_) {
                                 e = "MD_OLD_NODE invalid type ID";
                                 return false;
                             }
@@ -548,7 +550,12 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         } else if (rec.vals.size() < 2) {
                             e = "GLOBALVAR v1 malformed"; return false;
                         }
-                        const uint32_t raw_tid = static_cast<uint32_t>(rec.vals[idx++]);
+                        const uint64_t raw_tid64 = rec.vals[idx++];
+                        if (raw_tid64 >= declared_type_count_) {
+                            e = "GLOBALVAR invalid type ID";
+                            return false;
+                        }
+                        const uint32_t raw_tid = static_cast<uint32_t>(raw_tid64);
                         const uint64_t flags = rec.vals[idx++];
                         const bool is_const = (flags & 1u) != 0;
                         const bool explicit_type = (flags & 2u) != 0;
@@ -563,7 +570,7 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         if (explicit_type) {
                             val_tid = raw_tid;
                             ptr_tid = ensure_pointer_type(val_tid, addr_space);
-                        } else if (raw_tid < mod_.types.size() && mod_.types[raw_tid].kind == TypeKind::Pointer) {
+                        } else if (mod_.types[raw_tid].kind == TypeKind::Pointer) {
                             val_tid = mod_.types[raw_tid].elem_type;
                             ptr_tid = raw_tid;
                         }
@@ -595,7 +602,12 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         } else if (rec.vals.size() < 3) {
                             e = "FUNCTION v1 malformed"; return false;
                         }
-                        const uint32_t raw_tid = static_cast<uint32_t>(rec.vals[idx++]);
+                        const uint64_t raw_tid64 = rec.vals[idx++];
+                        if (raw_tid64 >= declared_type_count_) {
+                            e = "FUNCTION invalid type ID";
+                            return false;
+                        }
+                        const uint32_t raw_tid = static_cast<uint32_t>(raw_tid64);
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // cc
                         const bool is_proto = (idx < rec.vals.size()) && (rec.vals[idx++] != 0);
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // linkage
@@ -605,7 +617,7 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
 
                         uint32_t fn_tid = raw_tid;
                         uint32_t ptr_tid = raw_tid;
-                        if (raw_tid < mod_.types.size() && mod_.types[raw_tid].kind == TypeKind::Pointer) {
+                        if (mod_.types[raw_tid].kind == TypeKind::Pointer) {
                             fn_tid = mod_.types[raw_tid].elem_type;
                             ptr_tid = raw_tid;
                         } else {

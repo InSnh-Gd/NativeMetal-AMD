@@ -291,6 +291,7 @@ private:
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
     std::vector<PendingOldMdValue> pending_old_md_values_;
     uint32_t mod_version_ = 0;
+    size_t declared_type_count_ = 0;
     size_t next_fn_body_idx_ = 0;
 
     bool parse_abbrev_def(AbbrevDef &def, std::string &err);

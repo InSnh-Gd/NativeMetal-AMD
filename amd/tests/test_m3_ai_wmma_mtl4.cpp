@@ -11,11 +11,13 @@
 //   5. gm_mesa_serialize_nir / gm_mesa_deserialize_nir round-trip parity & zero SPIR-V magic check.
 
 #include "gm_air_metadata.h"
+#include "gm_air_mpp.h"
 #include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_nir_meta_compute.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,7 +84,8 @@ gm_aco_compiled_shader
 compile_air_kernel(enum radeon_family family,
                    const gm::air::AirModule &mod,
                    const gm::air::AirEntryPointMeta &entry,
-                   bool enable_wmma_coalesce = true)
+                   bool enable_wmma_coalesce = true,
+                   const uint32_t *local_size = nullptr)
 {
    struct radeon_info rad_info = {};
    nir_shader_compiler_options nir_opts = {};
@@ -94,6 +97,11 @@ compile_air_kernel(enum radeon_family family,
    gm::air::GmAirCompilerOptions c_opts;
    c_opts.nir_options = &nir_opts;
    gm::air::GmAirLoweringOptions lopts;
+   if (local_size) {
+      lopts.local_size_override[0] = local_size[0];
+      lopts.local_size_override[1] = local_size[1];
+      lopts.local_size_override[2] = local_size[2];
+   }
    gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(c_opts, mod, entry, lopts);
    if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
       fail_res.error = "lower_air_to_nir failed: " + lowered.error_detail;
@@ -169,6 +177,13 @@ test_air_kernels_for_family(enum radeon_family family,
    run_one("mtl4_tensor_matmul2d_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true);
    run_one("mtl4_tensor_matmul2d_fp8_kernel", "v_wmma_f32_16x16x16_fp8_fp8", true);
    run_one("mtl4_tensor_matmul2d_i8_kernel", "v_wmma_i32_16x16x16_iu8", true);
+   const auto *matrix = find_entry(entries, "mtl4_tensor_matmul2d_f16_kernel");
+   CHECK(matrix && matrix->inputs.size() == 3, "matrix descriptor fixture");
+   const uint32_t short_group[] = {16, 1, 1};
+   auto rejected = compile_air_kernel(family, mod, *matrix, true, short_group);
+   CHECK(!rejected.ok && rejected.error.find("Wave32") != std::string::npos,
+         "reject incomplete matrix wave");
+   ++g_pass;
 }
 
 void
@@ -363,6 +378,52 @@ test_class_ab_builders(enum radeon_family family, const char *fam_name)
 }
 
 void
+test_wmma_coalesce_switch()
+{
+   radeon_info info{};
+   nir_shader_compiler_options opts{};
+   CHECK(gm_mesa_init_gfx12_target(CHIP_GFX1200, &info, &opts), "init_gfx12_target");
+
+   auto folds_negation = [&](bool enabled) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts, "wmma_switch");
+      b.shader->info.shared_size = 64;
+      nir_def *a = nir_load_shared(&b, 8, 16, nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *acc = nir_load_shared(&b, 8, 32, nir_imm_int(&b, 32), .align_mul = 16);
+      nir_def *result = nir_cmat_muladd_amd(&b, a, a, nir_fneg(&b, acc),
+                                             .src_base_type = GLSL_TYPE_FLOAT16,
+                                             .src_base_type2 = GLSL_TYPE_FLOAT16);
+      nir_store_shared(&b, result, nir_imm_int(&b, 32), .write_mask = 0xff, .align_mul = 16);
+      gm_mesa_opt_wmma_coalesce(b.shader, info.gfx_level, enabled);
+      auto *muladd = nir_instr_as_intrinsic(nir_def_instr(result));
+      bool folded = (nir_intrinsic_neg_lo_amd(muladd) & (1u << 2)) != 0;
+      ralloc_free(b.shader);
+      return folded;
+   };
+
+   const char *name = "GARNET_NO_SIMD_WMMA";
+   const char *prev = std::getenv(name);
+   const std::string saved = prev ? prev : "";
+   const bool was_set = prev != nullptr;
+   unsetenv(name);
+   const bool default_on = folds_negation(true);
+   setenv(name, "1", 1);
+   const bool disabled = folds_negation(true);
+   setenv(name, "0", 1);
+   const bool reenabled = folds_negation(true);
+   const bool explicitly_disabled = folds_negation(false);
+   if (was_set)
+      setenv(name, saved.c_str(), 1);
+   else
+      unsetenv(name);
+
+   CHECK(default_on && reenabled, "WMMA accumulator negation not folded");
+   CHECK(!disabled, "GARNET_NO_SIMD_WMMA=1 ignored");
+   CHECK(!explicitly_disabled, "explicit coalescing opt-out ignored");
+   std::puts("  [PASS] WMMA accumulator negation respects environment and compile options");
+   ++g_pass;
+}
+
+void
 test_lds_read_b128_coalesce_safety(enum radeon_family family, const char *fam_name)
 {
    struct radeon_info rad_info = {};
@@ -437,11 +498,403 @@ test_lds_read_b128_coalesce_safety(enum radeon_family family, const char *fam_na
    run_case("lds_b128_reject_barrier_between", 3, false, true);
 }
 
+namespace {
+
+struct NirStats {
+   unsigned load_global = 0;
+   unsigned store_global = 0;
+   unsigned ifs = 0;
+};
+
+unsigned
+count_cf_ifs(const struct exec_list *list)
+{
+   unsigned n = 0u;
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         ++n;
+         n += count_cf_ifs(&nif->then_list);
+         n += count_cf_ifs(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_cf_ifs(&loop->body);
+      }
+   }
+   return n;
+}
+
+NirStats
+nir_stats(const nir_shader *nir)
+{
+   NirStats s;
+   nir_foreach_function_impl (impl, nir) {
+      s.ifs += count_cf_ifs(&impl->body);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const auto *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global)
+               ++s.load_global;
+            else if (intr->intrinsic == nir_intrinsic_store_global)
+               ++s.store_global;
+         }
+      }
+   }
+   return s;
+}
+
+bool
+load_air_fixture(const char *path, gm::air::AirModule &mod, std::string &err)
+{
+   std::vector<uint8_t> bytes;
+   if (!read_file_bytes(path, bytes))
+      return false;
+   return gm::air::parse_air_bitcode(bytes.data(), bytes.size(), mod, err) &&
+          gm::air::parse_air_metadata(mod, err);
+}
+
+} // namespace
+
+static void
+test_tensor_abi()
+{
+   using namespace gm::air;
+   std::puts("=== Native AIR Tensor ABI Classification + Descriptor Lowering ===");
+
+   CHECK(kGmAirTensorDescBytes == 272u, "descriptor size");
+   CHECK(kGmAirTensorDescAddressOffset == 0u, "descriptor address offset");
+   CHECK(kGmAirTensorDescExtentsOffset == 8u, "descriptor extents offset");
+   CHECK(kGmAirTensorDescByteStridesOffset == 136u, "descriptor byte_strides offset");
+   CHECK(kGmAirTensorDescRankOffset == 264u, "descriptor rank offset");
+   CHECK(kGmAirTensorDescElementBytesOffset == 268u, "descriptor element_bytes offset");
+   CHECK(kGmAirTensorDescMaxRank == 16u, "descriptor max rank");
+
+   {
+      const uint64_t ext3[3] = {2u, 3u, 4u};
+      const uint64_t str3[3] = {32u, 8u, 4u};
+      const int32_t coord3[3] = {1, 2, 1};
+      uint64_t off = 0u;
+      CHECK(gm_air_tensor_element_byte_offset(3u, ext3, str3, coord3, off) && off == 52u,
+            "3D reversed-axis byte offset");
+      const int32_t neg[3] = {-1, 0, 0};
+      CHECK(!gm_air_tensor_element_byte_offset(3u, ext3, str3, neg, off),
+            "negative coordinate must fail");
+      const int32_t oob[3] = {4, 0, 0};
+      CHECK(!gm_air_tensor_element_byte_offset(3u, ext3, str3, oob, off),
+            "coordinate equal to extent must fail");
+      const int32_t edge[3] = {3, 2, 1};
+      CHECK(gm_air_tensor_element_byte_offset(3u, ext3, str3, edge, off) && off == 60u,
+            "last in-bounds coordinate");
+   }
+   {
+      const uint64_t ext4[4] = {2u, 3u, 4u, 5u};
+      const uint64_t str4[4] = {120u, 40u, 10u, 2u};
+      const int32_t coord4[4] = {4, 3, 2, 1};
+      uint64_t off = 0u;
+      CHECK(gm_air_tensor_element_byte_offset(4u, ext4, str4, coord4, off) && off == 238u,
+            "4D reversed-axis half offset");
+   }
+   {
+      const uint64_t ext2[2] = {3u, 3u};
+      const uint64_t str2[2] = {UINT64_MAX, 1u};
+      const int32_t coord2[2] = {2, 1};
+      uint64_t off = 0u;
+      CHECK(!gm_air_tensor_element_byte_offset(2u, ext2, str2, coord2, off),
+            "byte offset overflow must fail");
+   }
+
+   struct ExpectedSlot {
+      uint32_t metal_index;
+      uint32_t kind;
+      uint32_t rank;
+      uint32_t element_bytes;
+   };
+   struct PositiveCase {
+      const char *path;
+      const char *entry;
+      const ExpectedSlot *slots;
+      size_t count;
+      unsigned min_loads;
+      unsigned min_stores;
+   };
+   const ExpectedSlot read3d[] = {{0u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 3u, 4u}};
+   const ExpectedSlot write2d[] = {{4u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 2u, 4u}};
+   const ExpectedSlot copy2d[] = {{3u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 2u, 4u},
+                                  {1u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 2u, 4u}};
+   const ExpectedSlot strided[] = {{0u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 1u, 4u},
+                                   {1u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 2u, 4u},
+                                   {2u, GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, 4u, 2u}};
+   const PositiveCase cases[] = {
+      {"fixtures/air_tensor_read_3d.bc", "read_3d", read3d, 1u, 10u, 0u},
+      {"fixtures/air_tensor_write_2d.bc", "write_2d", write2d, 1u, 7u, 1u},
+      {"fixtures/air_tensor_copy_2d.bc", "copy_2d", copy2d, 2u, 14u, 1u},
+      {"fixtures/air_tensor_strided.bc", "tensor_1d_4d_slice", strided, 3u, 23u, 0u},
+   };
+
+   for (const auto &tc : cases) {
+      AirModule mod;
+      std::string err;
+      if (!load_air_fixture(tc.path, mod, err)) {
+         std::fprintf(stderr, "FAIL: load %s: %s\n", tc.path, err.c_str());
+         ++g_fail;
+         continue;
+      }
+      const AirEntryPointMeta *e = find_entry(mod.entries, tc.entry);
+      CHECK(e != nullptr, tc.entry);
+      std::vector<GmAirTensorSlotInfo> slots;
+      if (!classify_entry_tensor_slots(mod, *e, slots, &err)) {
+         std::fprintf(stderr, "FAIL: classify %s: %s\n", tc.entry, err.c_str());
+         ++g_fail;
+         continue;
+      }
+      CHECK(slots.size() == tc.count, "unexpected tensor slot count");
+      if (tc.slots == read3d) {
+         AirEntryPointMeta mixed = *e;
+         CHECK(mixed.inputs.size() == 3 && mixed.inputs[0].kind == AirArgKind::Tensor &&
+               mixed.inputs[1].kind == AirArgKind::Buffer, "read_3d argument layout");
+         AirArgMeta resource = mixed.inputs[1];
+         resource.kind = AirArgKind::Texture;
+         resource.arg_index = 3;
+         mixed.inputs.push_back(resource);
+         resource.kind = AirArgKind::Sampler;
+         resource.arg_index = 4;
+         mixed.inputs.push_back(resource);
+         std::vector<GmAirTensorSlotInfo> classified;
+         auto valid = [&]() { return classify_entry_tensor_slots(mod, mixed, classified, &err); };
+         CHECK(valid(), "buffer, texture and sampler may share an index");
+         mixed.inputs[3].location_index = 63;
+         mixed.inputs[4].location_index = 0;
+         CHECK(valid(), "high texture index and sampler at tensor index");
+         mixed.inputs[0].location_index = 1;
+         CHECK(!valid(), "tensor overlaps a buffer");
+         mixed.inputs[0].location_index = 30;
+         CHECK(valid(), "last usable tensor index");
+         mixed.inputs[1].array_length = 30;
+         CHECK(!valid(), "tensor overlaps the last element of a buffer array");
+         mixed.inputs[0].location_index = 0;
+         CHECK(valid(), "adjacent buffer array ends at slot 30");
+         mixed.inputs[1].array_length = UINT32_MAX;
+         CHECK(!valid(), "overflowing buffer array length");
+         mixed.inputs[1].array_length = 1;
+         mixed.inputs[0].location_index = 31;
+         CHECK(!valid(), "tensor overlaps the internal VA table");
+      }
+      for (size_t i = 0; i < tc.count; ++i) {
+         CHECK(slots[i].metal_index == tc.slots[i].metal_index, "metal_index mismatch");
+         CHECK(slots[i].kind == tc.slots[i].kind, "tensor slot kind mismatch");
+         CHECK(slots[i].rank == tc.slots[i].rank, "tensor rank mismatch");
+         CHECK(slots[i].element_bytes == tc.slots[i].element_bytes, "tensor element bytes mismatch");
+         CHECK(slots[i].element_type == (tc.slots[i].element_bytes == 2u ? GM_AIR_FC_HALF : GM_AIR_FC_FLOAT),
+               "tensor scalar type mismatch");
+      }
+
+      NirStats last_stats{};
+      for (auto family : {CHIP_GFX1200, CHIP_GFX1201}) {
+         struct radeon_info rad_info = {};
+         nir_shader_compiler_options nir_opts = {};
+         CHECK(gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts), "init target");
+         GmAirCompilerOptions copts;
+         copts.nir_options = &nir_opts;
+         GmAirLoweringOptions lopts;
+         lopts.local_size_override[0] = 64u;
+         lopts.local_size_override[1] = 1u;
+         lopts.local_size_override[2] = 1u;
+         GmAirNirOutput lowered = lower_air_to_nir(copts, mod, *e, lopts);
+         if (lowered.status != GM_AIR_OK || !lowered.nir) {
+            std::fprintf(stderr, "FAIL: lower %s: %s\n", tc.entry, lowered.error_detail.c_str());
+            ++g_fail;
+            continue;
+         }
+         for (const auto &slot : slots) {
+            const auto &bindings = lowered.meta.bindings;
+            auto reflected = std::find_if(bindings.begin(), bindings.end(), [&](const auto &binding) {
+               return binding.kind == GM_AIR_BIND_BUFFER_DEVICE && binding.metal_index == slot.metal_index;
+            });
+            CHECK(reflected != bindings.end(), "missing tensor reflection");
+            CHECK(reflected->tensor_kind == slot.kind && reflected->tensor_rank == slot.rank &&
+                  reflected->tensor_element_type == slot.element_type &&
+                  reflected->tensor_element_bytes == slot.element_bytes &&
+                  reflected->buffer_size == kGmAirTensorDescBytes, "wrong descriptor reflection");
+         }
+         const NirStats st = nir_stats(lowered.nir);
+         last_stats = st;
+         CHECK(st.load_global >= tc.min_loads, "descriptor global loads missing");
+         CHECK(st.store_global >= tc.min_stores, "guarded global store missing");
+         CHECK(st.ifs >= 1u, "bounds/descriptor guard branch missing");
+         ralloc_free(lowered.nir);
+      }
+
+      const uint32_t local_size[3] = {64u, 1u, 1u};
+      gm_aco_compiled_shader r0 = compile_air_kernel(CHIP_GFX1200, mod, *e, true, local_size);
+      gm_aco_compiled_shader r1 = compile_air_kernel(CHIP_GFX1201, mod, *e, true, local_size);
+      if (!r0.ok || !r1.ok) {
+         std::fprintf(stderr, "FAIL: compile %s: %s %s\n", tc.entry, r0.error.c_str(), r1.error.c_str());
+         ++g_fail;
+         continue;
+      }
+      CHECK(!r0.code.empty() && !r1.code.empty(), "empty ISA");
+      std::printf("  [PASS] %-22s slots=%zu gfx1200+gfx1201 load_global=%u\n",
+                  tc.entry, slots.size(), last_stats.load_global);
+      ++g_pass;
+   }
+
+   const char *neg_path = "fixtures/air_tensor_negative.bc";
+   AirModule neg;
+   std::string neg_err;
+   if (!load_air_fixture(neg_path, neg, neg_err)) {
+      std::fprintf(stderr, "FAIL: load %s: %s\n", neg_path, neg_err.c_str());
+      ++g_fail;
+      return;
+   }
+
+   auto expect_classify_fail = [&](const char *name, const char *needle) {
+      const AirEntryPointMeta *e = find_entry(neg.entries, name);
+      CHECK(e != nullptr, name);
+      std::vector<GmAirTensorSlotInfo> slots;
+      std::string err;
+      const bool ok = classify_entry_tensor_slots(neg, *e, slots, &err);
+      if (ok || err.find(needle) == std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s classify expected '%s', got ok=%d err='%s'\n",
+                      name, needle, ok ? 1 : 0, err.c_str());
+         ++g_fail;
+         return;
+      }
+      std::printf("  [PASS] %-22s classify rejected (%s)\n", name, needle);
+      ++g_pass;
+   };
+   auto expect_lower_fail = [&](const char *name, const char *needle) {
+      const AirEntryPointMeta *e = find_entry(neg.entries, name);
+      CHECK(e != nullptr, name);
+      struct radeon_info rad_info = {};
+      nir_shader_compiler_options nir_opts = {};
+      if (!gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad_info, &nir_opts)) {
+         ++g_fail;
+         return;
+      }
+      GmAirCompilerOptions copts;
+      copts.nir_options = &nir_opts;
+      GmAirLoweringOptions lopts;
+      GmAirNirOutput out = lower_air_to_nir(copts, neg, *e, lopts);
+      if (out.status == GM_AIR_OK || out.error_detail.find(needle) == std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s lower expected '%s', got status=%d err='%s'\n",
+                      name, needle, static_cast<int>(out.status), out.error_detail.c_str());
+         if (out.nir)
+            ralloc_free(out.nir);
+         ++g_fail;
+         return;
+      }
+      if (out.nir)
+         ralloc_free(out.nir);
+      std::printf("  [PASS] %-22s lowering rejected (%s)\n", name, needle);
+      ++g_pass;
+   };
+
+   expect_lower_fail("local_wrapper_desc", "local tensor wrapper");
+   expect_classify_fail("data_va_conflict", "both data VA and 272-byte descriptor");
+   expect_lower_fail("buffer_as_descriptor", "not a 272-byte GPU descriptor");
+   expect_lower_fail("dynamic_rank", "rank");
+   expect_lower_fail("rank_mismatch", "rank mismatch");
+   expect_lower_fail("local_wrapper_rank", "local tensor wrapper");
+   expect_classify_fail("bad_address_space", "device address space 1");
+   expect_lower_fail("packed_tensor", "packed element");
+}
+
+void test_mpp(const char *path, bool fixture)
+{
+   using namespace gm::air;
+   std::vector<uint8_t> bytes;
+   AirModule mod;
+   std::string err;
+   CHECK(read_file_bytes(path, bytes), path);
+   CHECK(parse_air_bitcode(bytes.data(), bytes.size(), mod, err) && parse_air_metadata(mod, err), err.c_str());
+   CHECK(mod.entries.size() == 1, "expected one MPP kernel");
+   auto &e = mod.entries[0];
+   MppMatmul plan;
+   CHECK(match_mpp_matmul(mod, e, plan), "unrecognized MPP kernel");
+   {
+      std::vector<GmAirTensorSlotInfo> slots;
+      std::string cerr;
+      CHECK(classify_entry_tensor_slots(mod, e, slots, &cerr), cerr.c_str());
+      CHECK(slots.size() == 3u, "MPP expected 3 tensor slots");
+      const uint32_t in_bytes = plan.dtype_tag <= 1u ? 2u : 1u;
+      const uint32_t out_bytes = (plan.dtype_tag >= 2u || plan.output_fp32) ? 4u : 2u;
+      for (size_t i = 0; i < 3u; ++i) {
+         CHECK(slots[i].metal_index == i, "MPP metal_index");
+         CHECK(slots[i].kind == GM_AIR_TENSOR_SLOT_DATA_VA, "MPP tensor slot must be data VA");
+         CHECK(slots[i].rank == 2u, "MPP tensor rank");
+         const uint32_t inputs[] = {GM_AIR_FC_HALF, GM_AIR_FC_BFLOAT, GM_AIR_FC_INT8, GM_AIR_FC_UINT8};
+         CHECK(plan.dtype_tag < 4u, "unsupported MPP dtype");
+         const uint32_t output_type = plan.dtype_tag >= 2u ? GM_AIR_FC_INT32 :
+                                      plan.output_fp32 ? GM_AIR_FC_FLOAT : inputs[plan.dtype_tag];
+         CHECK(slots[i].element_type == (i == 2u ? output_type : inputs[plan.dtype_tag]),
+               "MPP tensor scalar type");
+         CHECK(slots[i].element_bytes == (i < 2u ? in_bytes : out_bytes),
+               "MPP tensor element bytes");
+      }
+   }
+   if (fixture)
+      CHECK(plan.tile_m == 128 && plan.tile_n == 64 && plan.simdgroups == 4 && plan.dtype_tag == 0 && plan.output_fp32,
+            "wrong rectangular tile or dtype");
+
+   gm_mlx_wmma_nir_key key{};
+   key.dtype = static_cast<gm_wmma_gemm_dtype>(plan.dtype_tag);
+   key.output_fp32 = plan.output_fp32;
+   for (auto family : {CHIP_GFX1200, CHIP_GFX1201}) {
+      auto r = gm_meta_compile_mlx_gemm_wmma(family, key);
+      CHECK(r.ok, r.error.c_str());
+      const char *isa = plan.dtype_tag == 0 ? "v_wmma_f32_16x16x16_f16" :
+                        plan.dtype_tag == 1 ? "v_wmma_f32_16x16x16_bf16" : "v_wmma_i32_16x16x16_iu8";
+      CHECK(r.wave_size == 32 && r.disasm.find(isa) != std::string::npos, "MPP WMMA ISA mismatch");
+   }
+   std::printf("MPP %ux%u groups=%u dtype=%u fp32=%u gfx1200+gfx1201 PASS\n",
+               plan.tile_m, plan.tile_n, plan.simdgroups, plan.dtype_tag, unsigned(plan.output_fp32));
+   ++g_pass;
+   if (!fixture) return;
+
+   auto &init = mod.constants[mod.values[mod.globals[0].init_val_id - 1].index];
+   const auto mode = init.elems.back();
+   init.elems.back() = init.elems[0];
+   CHECK(!match_mpp_matmul(mod, e, plan), "unsupported descriptor mode");
+   init.elems.back() = mode;
+   e.inputs[1].location_index = 0;
+   CHECK(!match_mpp_matmul(mod, e, plan), "aliased bindings");
+   e.inputs[1].location_index = 1;
+   auto &insts = mod.functions[mod.values[e.func_val_id].index].blocks[0].insts;
+   auto &call = insts[insts.size() - 2];
+   const auto saved = call.operands;
+   call.operands[2] = call.operands[7];
+   CHECK(!match_mpp_matmul(mod, e, plan), "dynamic flags");
+   call.operands = saved;
+   call.operands[3] = call.operands[1];
+   CHECK(!match_mpp_matmul(mod, e, plan), "wrong local tensor");
+   call.operands = saved;
+   for (auto &inst : insts) {
+      if (inst.kind != InstKind::Store) continue;
+      auto value = inst.operands[1];
+      inst.operands[1] = e.func_val_id;
+      CHECK(!match_mpp_matmul(mod, e, plan), "incorrect slice offset");
+      inst.operands[1] = value;
+      auto extra = inst;
+      insts.insert(insts.end() - 1, extra);
+      CHECK(!match_mpp_matmul(mod, e, plan), "extra store after matmul");
+      return;
+   }
+   CHECK(false, "missing wrapper stores");
+}
+
 } // namespace
 
 int
 main(int argc, char **argv)
 {
+   if (argc > 2 && std::strcmp(argv[1], "--mpp") == 0) {
+      for (int i = 2; i < argc; ++i) test_mpp(argv[i], false);
+      return g_fail ? 1 : 0;
+   }
+   test_mpp("fixtures/air_mpp_matmul.bc", true);
+   test_tensor_abi();
    std::string bc_path = "fixtures/air_m3_ai_wmma_mtl4.bc";
    for (int i = 1; i + 1 < argc; ++i) {
       if (std::strcmp(argv[i], "--bc") == 0)
@@ -474,6 +927,7 @@ main(int argc, char **argv)
    test_class_ab_builders(CHIP_GFX1201, "gfx1201");
 
    std::printf("=== M3 GFX12 ds_read_b128 Coalescing Safety Suite ===\n");
+   test_wmma_coalesce_switch();
    test_lds_read_b128_coalesce_safety(CHIP_GFX1200, "gfx1200");
    test_lds_read_b128_coalesce_safety(CHIP_GFX1201, "gfx1201");
 

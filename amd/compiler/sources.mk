@@ -26,6 +26,7 @@ AIR_FRONTEND_SRCS := \
 	$(COMPILER_DIR)/gm_mtlb_parser.cpp \
 	$(BITCODE_SRCS) \
 	$(COMPILER_DIR)/gm_air_metadata.cpp \
+	$(COMPILER_DIR)/gm_air_mpp.cpp \
 	$(AIR_TO_NIR_SRCS)
 
 ACO_BRIDGE_SRCS := \

@@ -12,12 +12,27 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing texture handle operand");
         }
 
+        const AirType *result = inst.type_id < cur_mod_->types.size() ? &cur_mod_->types[inst.type_id] : nullptr;
+        const bool aggregate = result && result->kind == TypeKind::Struct;
+        if (aggregate) {
+            if (result->fields.size() != 2 || result->fields[0] >= cur_mod_->types.size() ||
+                result->fields[1] >= cur_mod_->types.size())
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid texture result");
+            const AirType &status = cur_mod_->types[result->fields[1]];
+            if (status.kind != TypeKind::Integer || status.bit_width != 8)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " expected i8 texture feedback");
+        }
+        auto null_result = [&]() {
+            out = make_zero_val(inst.type_id);
+            if (aggregate) out.agg[1].ssa = nir_imm_intN_t(&b_, 1, 8);
+            return true;
+        };
+
         // Recursively handle dynamic PtrKind::Selected texture/sampler pointers (from Select or
         // multi-base pointer PHI) instead of silently collapsing to sel_true!
-        if (args[0].ptr.kind == PtrKind::PredicatedOff) {
-            out = make_zero_val(inst.type_id);
-            return true;
-        }
+        if (args[0].ptr.kind == PtrKind::PredicatedOff ||
+            (args[0].ptr.kind == PtrKind::Texture && args[0].ptr.is_null_tex && !args[0].ptr.null_tex_cond))
+            return null_result();
         auto is_valid_tex_or_smp = [](const PointerRef &p) -> bool {
             if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return false;
             if (p.kind == PtrKind::Texture && p.is_null_tex) return false;
@@ -52,13 +67,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                             name + " selected texture/sampler missing dynamic condition");
             }
             const bool is_void_op = starts_with(name, "air.write_texture_");
-            const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
-                                    cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
-                                    cur_mod_->types[inst.type_id].fields.size() >= 2);
             nir_variable *res_var0 = nullptr;
             nir_variable *res_var1 = nullptr;
             if (!is_void_op) {
-                if (is_sparse) {
+                if (aggregate) {
                     res_var0 = create_temp_var(glsl_type_for(cur_mod_->types[inst.type_id].fields[0]), "sel_tex0");
                     res_var1 = create_temp_var(glsl_type_for(cur_mod_->types[inst.type_id].fields[1]), "sel_tex1");
                 } else {
@@ -75,7 +87,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             AirVal tv;
             bool ok = lower_texture_call(name, inst, args_t, tv);
             if (ok && !is_void_op) {
-                if (is_sparse && tv.is_agg && tv.agg.size() >= 2) {
+                if (aggregate && tv.is_agg && tv.agg.size() >= 2) {
                     if (tv.agg[0].ssa) nir_store_var(&b_, res_var0, tv.agg[0].ssa, (1u << tv.agg[0].ssa->num_components) - 1u);
                     if (tv.agg[1].ssa) nir_store_var(&b_, res_var1, tv.agg[1].ssa, (1u << tv.agg[1].ssa->num_components) - 1u);
                 } else if (res_var0 && tv.ssa) {
@@ -86,7 +98,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             AirVal fv;
             if (ok) ok = lower_texture_call(name, inst, args_f, fv);
             if (ok && !is_void_op) {
-                if (is_sparse && fv.is_agg && fv.agg.size() >= 2) {
+                if (aggregate && fv.is_agg && fv.agg.size() >= 2) {
                     if (fv.agg[0].ssa) nir_store_var(&b_, res_var0, fv.agg[0].ssa, (1u << fv.agg[0].ssa->num_components) - 1u);
                     if (fv.agg[1].ssa) nir_store_var(&b_, res_var1, fv.agg[1].ssa, (1u << fv.agg[1].ssa->num_components) - 1u);
                 } else if (res_var0 && fv.ssa) {
@@ -98,7 +110,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             if (!ok) return false;
             out.type_id = inst.type_id;
             if (!is_void_op) {
-                if (is_sparse) {
+                if (aggregate) {
                     out.is_agg = true;
                     AirVal cval; cval.type_id = cur_mod_->types[inst.type_id].fields[0]; cval.ssa = nir_load_var(&b_, res_var0);
                     AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_load_var(&b_, res_var1);
@@ -116,14 +128,8 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_def *ncond = args[0].ptr.null_tex_cond;
             bool const_null = false;
             const bool is_void_op = starts_with(name, "air.write_texture_");
-            const bool is_sparse = (!is_void_op && inst.type_id < cur_mod_->types.size() &&
-                                    cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
-                                    cur_mod_->types[inst.type_id].fields.size() >= 2);
             if (eval_const_bool(ncond, const_null)) {
-                if (const_null) {
-                    out = make_zero_val(inst.type_id);
-                    return true;
-                }
+                if (const_null) return null_result();
                 std::vector<AirVal> next_args = args;
                 next_args[0].ptr.null_tex_cond = nullptr;
                 next_args[0].ptr.is_null_tex = false;
@@ -132,15 +138,14 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_variable *res_var0 = nullptr;
             nir_variable *res_var1 = nullptr;
             if (!is_void_op) {
-                if (is_sparse) {
+                if (aggregate) {
                     const uint32_t f0 = cur_mod_->types[inst.type_id].fields[0];
                     const uint32_t f1 = cur_mod_->types[inst.type_id].fields[1];
                     res_var0 = create_temp_var(glsl_type_for(f0), "ntex0");
                     res_var1 = create_temp_var(glsl_type_for(f1), "ntex1");
                     AirVal z0 = make_zero_val(f0);
-                    AirVal z1 = make_zero_val(f1);
                     if (z0.ssa) nir_store_var(&b_, res_var0, z0.ssa, (1u << z0.ssa->num_components) - 1u);
-                    if (z1.ssa) nir_store_var(&b_, res_var1, z1.ssa, (1u << z1.ssa->num_components) - 1u);
+                    nir_store_var(&b_, res_var1, nir_imm_intN_t(&b_, 1, 8), 1u);
                 } else {
                     res_var0 = create_temp_var(glsl_type_for(inst.type_id), "ntex");
                     AirVal z0 = make_zero_val(inst.type_id);
@@ -155,7 +160,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             AirVal nv;
             const bool ok = lower_texture_call(name, inst, next_args, nv);
             if (ok && !is_void_op) {
-                if (is_sparse && nv.is_agg && nv.agg.size() >= 2) {
+                if (aggregate && nv.is_agg && nv.agg.size() >= 2) {
                     if (nv.agg[0].ssa) nir_store_var(&b_, res_var0, nv.agg[0].ssa, (1u << nv.agg[0].ssa->num_components) - 1u);
                     if (nv.agg[1].ssa) nir_store_var(&b_, res_var1, nv.agg[1].ssa, (1u << nv.agg[1].ssa->num_components) - 1u);
                 } else if (res_var0 && nv.ssa) {
@@ -167,7 +172,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             if (!ok) return false;
             out.type_id = inst.type_id;
             if (!is_void_op) {
-                if (is_sparse) {
+                if (aggregate) {
                     out.is_agg = true;
                     AirVal cval; cval.type_id = cur_mod_->types[inst.type_id].fields[0]; cval.ssa = nir_load_var(&b_, res_var0);
                     AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_load_var(&b_, res_var1);
@@ -201,20 +206,69 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
         const bool is_depth = tex_ptr.tex_depth || contains(name, "depth_");
         const uint32_t ccomps = tex_coord_comps(eff_tex_dim, is_array);
 
-        // Determine destination type from inst.type_id (note sample/read return { <4 x T>, i8 } or <4 x T>)
-        uint32_t color_tid = inst.type_id;
-        bool returns_sparse_struct = false;
-        if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
-            !cur_mod_->types[inst.type_id].fields.empty()) {
-            returns_sparse_struct = true;
-            color_tid = cur_mod_->types[inst.type_id].fields[0];
+        // Ordinary AIR reads also return {color, i8}. Only request TFE if a user
+        // can observe the status byte. Passing the entire aggregate counts as a use.
+        bool feedback = aggregate;
+        if (aggregate && cur_fn_) {
+            auto [it, inserted] = texture_feedback_uses_.try_emplace(cur_fn_);
+            if (inserted) {
+                auto mark = [&](uint32_t id) {
+                    const AirInst *def = cur_fn_->get_inst(id);
+                    if (def && def->kind == InstKind::Call && def->type_id < cur_mod_->types.size() &&
+                        cur_mod_->types[def->type_id].kind == TypeKind::Struct)
+                        it->second.insert(id);
+                };
+                for (const auto &block : cur_fn_->blocks) {
+                    for (const auto &use : block.insts) {
+                        if (use.kind == InstKind::ExtractValue && !use.indices.empty() && use.indices[0] == 0)
+                            continue;
+                        for (uint32_t id : use.operands) mark(id);
+                        for (const auto &incoming : use.phi) mark(incoming.val_id);
+                    }
+                }
+            }
+            feedback = it->second.count(inst.value_id) != 0;
         }
+
+        const uint32_t color_tid = aggregate ? result->fields[0] : inst.type_id;
         uint32_t dnc = 4, dbs = 32;
         bool dfp = true;
-        get_vec_info(color_tid, dnc, dbs, dfp);
-        const nir_alu_type dest_alu = dfp ? static_cast<nir_alu_type>(nir_type_float | dbs)
-                                          : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | dbs)
-                                                                   : static_cast<nir_alu_type>(nir_type_uint | dbs));
+        const bool valid_color = get_vec_info(color_tid, dnc, dbs, dfp);
+        if (feedback && (!valid_color || dnc > 4 || (dbs != 32 && dbs != 16 && (dfp || dbs != 8))))
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported sparse texel type");
+        // The extra GFX12 status component is one DWORD even for half texels.
+        const uint32_t bits = feedback ? 32 : dbs;
+        const auto dest_alu = static_cast<nir_alu_type>(
+            (dfp ? nir_type_float : contains(name, ".s.") ? nir_type_int : nir_type_uint) | bits);
+        auto emit_result = [&](nir_tex_instr *tex) {
+            tex->is_sparse = feedback;
+            tex->dest_type = dest_alu;
+            nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), bits);
+            nir_builder_instr_insert(&b_, &tex->instr);
+            return &tex->def;
+        };
+        auto unpack_result = [&](nir_def *raw) {
+            nir_def *data = feedback ? nir_trim_vector(&b_, raw, raw->num_components - 1) : raw;
+            nir_def *color = resize_vec(data, dnc);
+            if (bits != dbs)
+                color = dfp ? nir_f2f16(&b_, color) : nir_u2uN(&b_, color, dbs);
+            out.type_id = inst.type_id;
+            if (!aggregate) {
+                out.ssa = color;
+                return true;
+            }
+            AirVal cval, rval;
+            cval.type_id = color_tid;
+            cval.ssa = color;
+            rval.type_id = result->fields[1];
+            // AIR tests (status & 1) == 0. AMD reports zero for resident texels.
+            rval.ssa = feedback
+                ? nir_b2i8(&b_, nir_ine_imm(&b_, nir_channel(&b_, raw, raw->num_components - 1), 0))
+                : nir_undef(&b_, 1, 8);
+            out.is_agg = true;
+            out.agg = {cval, rval};
+            return true;
+        };
 
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
@@ -570,24 +624,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             tex->is_array = is_array;
             tex->is_shadow = false;
             tex->coord_components = static_cast<uint8_t>(ccomps);
-            tex->dest_type = dest_alu;
             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
-            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
-            nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
-            nir_builder_instr_insert(&b_, &tex->instr);
-
-            nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
-            out.type_id = inst.type_id;
-            if (returns_sparse_struct) {
-                out.is_agg = true;
-                AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
-                out.agg = {cval, rval};
-            } else {
-                out.ssa = color_res;
-            }
-            return true;
+            return unpack_result(emit_result(tex));
         }
 
         // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
@@ -774,16 +813,12 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 tex->is_shadow = (cmp_val != nullptr);
                 tex->component = gather_comp;
                 tex->coord_components = static_cast<uint8_t>(ccomps);
-                tex->dest_type = dest_alu;
                 if (!opts_.bindless) {
                     tex->texture_index = stex_ptr.metal_index;
                     tex->sampler_index = smp_ptr.metal_index;
                 }
                 for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
-                const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
-                nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
-                nir_builder_instr_insert(&b_, &tex->instr);
-                return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+                return emit_result(tex);
             };
 
             nir_def *color_res = nullptr;
@@ -799,16 +834,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             } else {
                 color_res = emit_sample_tex(op, lod_val, bias_val, min_lod_val);
             }
-            out.type_id = inst.type_id;
-            if (returns_sparse_struct) {
-                out.is_agg = true;
-                AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
-                out.agg = {cval, rval};
-            } else {
-                out.ssa = color_res;
-            }
-            return true;
+            return unpack_result(color_res);
         }
 
         return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported texture intrinsic: " + name);

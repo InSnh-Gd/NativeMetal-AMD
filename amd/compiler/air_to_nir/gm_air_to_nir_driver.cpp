@@ -18,6 +18,14 @@ GmAirNirOutput AirToNirLowerer::run() {
             out.error_detail = "entry function body missing: " + entry_.func_name;
             return out;
         }
+        {
+            std::string tensor_error;
+            if (!classify_entry_tensor_slots(*cur_mod_, entry_, tensor_slots_, &tensor_error)) {
+                out.status = GM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+                out.error_detail = "tensor slot classification failed: " + tensor_error;
+                return out;
+            }
+        }
 
         if (!compiler_opts_.nir_options) {
             out.status = GM_AIR_ERR_INVALID_ARGUMENT;

@@ -581,6 +581,7 @@ private:
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     GmAirReflectionMeta meta_;
+    std::vector<GmAirTensorSlotInfo> tensor_slots_;
     GmAirStatus status_ = GM_AIR_OK;
     std::string err_;
     uint32_t next_temp_id_ = 0;
@@ -1082,6 +1083,13 @@ private:
 
     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals);
 
+    const GmAirTensorSlotInfo *find_tensor_slot(uint32_t metal_index) const {
+        for (const auto &slot : tensor_slots_) {
+            if (slot.metal_index == metal_index) return &slot;
+        }
+        return nullptr;
+    }
+
     AirVal make_zero_val(uint32_t tid);
 
     nir_def *make_scalar_const_float(uint32_t tid, uint64_t raw_bits);
@@ -1163,6 +1171,7 @@ private:
                             AirVal &out);
 
     const AirFunction *cur_fn_ = nullptr;
+    std::unordered_map<const AirFunction *, std::unordered_set<uint32_t>> texture_feedback_uses_;
     // CFG shape of the function being lowered (diagnostics only)
     bool cur_fn_is_dag_ = true;
     uint32_t cur_fn_live_bbs_ = 0;

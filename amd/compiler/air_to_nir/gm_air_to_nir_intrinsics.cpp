@@ -588,11 +588,33 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             if (contains(name, ".store.") && args.size() >= 2) {
                 return lower_store(ptr, args[1], 4);
             }
-            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[1].ssa && args[2].ssa) {
-                nir_def *old = nullptr;
-                if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
-                out.ssa = old;
-                return true;
+            if (contains(name, ".cmpxchg.")) {
+                // AIR compare-exchange-weak takes a pointer to the expected value:
+                //   (ptr addrspace(1) addr, ptr expected, i32 desired, order, order, scope, volatile)
+                // Load *expected, run the hardware CAS, then write the observed value back to
+                // *expected (matching the LLVM/AIR cmpxchg compare-pointer contract).
+                if (args.size() >= 3 && args[1].is_ptr && args[2].ssa) {
+                    AirVal expected;
+                    if (!lower_load(args[1].ptr, inst.type_id, 4, expected)) return false;
+                    if (!expected.ssa) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing expected value");
+                    }
+                    nir_def *old = nullptr;
+                    if (!lower_atomic_cmpxchg(ptr, expected.ssa, args[2].ssa, is_local, old)) return false;
+                    AirVal observed;
+                    observed.type_id = inst.type_id;
+                    observed.ssa = old;
+                    if (!lower_store(args[1].ptr, observed, 4)) return false;
+                    out.ssa = old;
+                    return true;
+                }
+                // Legacy scalar form: (ptr, expected_value, desired_value, ...).
+                if (args.size() >= 3 && args[1].ssa && args[2].ssa) {
+                    nir_def *old = nullptr;
+                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+                    out.ssa = old;
+                    return true;
+                }
             }
             if (args.size() >= 2 && args[1].ssa) {
                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
@@ -1175,6 +1197,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = contains(op, ".s.") ? nir_imul24(&b_, a0(), a1()) : nir_umul24(&b_, a0(), a1());
             return true;
         }
+        if (starts_with(op, "air.mul_hi.") && a0() && a1()) {
+            out.ssa = contains(op, ".s.") ? nir_imul_high(&b_, a0(), a1()) : nir_umul_high(&b_, a0(), a1());
+            return true;
+        }
         if (starts_with(op, "air.mad24.") && a0() && a1() && a2()) {
             nir_def *p = contains(op, ".s.") ? nir_imul24(&b_, a0(), a1()) : nir_umul24(&b_, a0(), a1());
             out.ssa = nir_iadd(&b_, p, a2());
@@ -1246,6 +1272,22 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *ep = nir_fexp2(&b_, nir_fadd(&b_, kx, m1));
             nir_def *em = nir_fexp2(&b_, nir_fadd(&b_, nir_fneg(&b_, kx), m1));
             out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+            return true;
+        }
+        if (starts_with(op, "air.asinh.") && a0()) {
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *ax = nir_fabs(&b_, x);
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *ln2 = nir_imm_floatN_t(&b_, 0.6931471805599453, bs);
+            // asinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1)). For |x| >= 2^(exp_bits/2)
+            // switch to ln(2|x|) to avoid x^2 overflow and loss of the +1 term.
+            nir_def *x2p1 = nir_fadd(&b_, nir_fmul(&b_, ax, ax), one);
+            nir_def *small = nir_fmul(&b_, nir_flog2(&b_, nir_fadd(&b_, ax, nir_fsqrt(&b_, x2p1))), ln2);
+            nir_def *large = nir_fmul(&b_, nir_flog2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, 2.0, bs))), ln2);
+            nir_def *thresh = nir_imm_floatN_t(&b_, (bs == 16u) ? 64.0 : 4096.0, bs);
+            nir_def *mag = nir_bcsel(&b_, nir_flt(&b_, thresh, ax), large, small);
+            out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, mag), mag);
             return true;
         }
         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
@@ -1553,6 +1595,18 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.")) && a0() && a1()) {
             meta_.uses_subgroups = true;
             const bool is_down = starts_with(op, "air.quad_shuffle_down.");
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *ql = nir_iand_imm(&b_, inv, 3);
+            nir_def *d = as_u32(a1());
+            nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
+            nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+            return true;
+        }
+        if ((starts_with(op, "air.quad_shuffle_rotate_down.") || starts_with(op, "air.quad_shuffle_rotate_up.")) &&
+            a0() && a1()) {
+            meta_.uses_subgroups = true;
+            const bool is_down = starts_with(op, "air.quad_shuffle_rotate_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());

@@ -3,7 +3,273 @@
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_to_nir_internal.h"
 
+#include <charconv>
+#include <string_view>
+
 namespace gm::air {
+
+namespace {
+
+bool tensor_text_starts_with(const std::string &s, const char *prefix) {
+    return s.rfind(prefix, 0) == 0;
+}
+
+bool tensor_text_contains(const std::string &s, const char *sub) {
+    return s.find(sub) != std::string::npos;
+}
+
+bool parse_tensor_type_name(std::string_view name, GmAirTensorSlotInfo &slot) {
+    constexpr std::string_view prefix = "tensor<";
+    constexpr std::string_view dims = ", dextents<int, ";
+    const size_t pos = name.find(dims);
+    if (name.substr(0, prefix.size()) != prefix || pos == name.npos || pos <= prefix.size())
+        return false;
+    auto element = name.substr(prefix.size(), pos - prefix.size());
+    if (element.substr(0, 7) == "device ") element.remove_prefix(7);
+    name.remove_prefix(pos + dims.size());
+    const auto end = name.data() + name.size();
+    auto result = std::from_chars(name.data(), end, slot.rank);
+    if (result.ec != std::errc{} || !slot.rank || slot.rank > kGmAirTensorDescMaxRank ||
+        std::string_view(result.ptr, end - result.ptr) != ">>")
+        return false;
+
+    static constexpr struct {
+        std::string_view name;
+        GmAirFcBaseType type;
+        uint32_t bytes;
+    } scalars[] = {
+        {"float", GM_AIR_FC_FLOAT, 4}, {"int", GM_AIR_FC_INT32, 4}, {"uint", GM_AIR_FC_UINT32, 4},
+        {"half", GM_AIR_FC_HALF, 2}, {"bfloat", GM_AIR_FC_BFLOAT, 2},
+        {"short", GM_AIR_FC_INT16, 2}, {"ushort", GM_AIR_FC_UINT16, 2},
+        {"char", GM_AIR_FC_INT8, 1}, {"uchar", GM_AIR_FC_UINT8, 1},
+        {"long", GM_AIR_FC_INT64, 8}, {"ulong", GM_AIR_FC_UINT64, 8},
+    };
+    for (const auto &scalar : scalars) {
+        if (scalar.name == element) {
+            slot.element_type = scalar.type;
+            slot.element_bytes = scalar.bytes;
+            return true;
+        }
+    }
+    return element == "int4" || element == "uint4" ||
+           element == "packed_int4" || element == "packed_uint4";
+}
+
+bool is_tensor_descriptor_intrinsic(const std::string &name) {
+    return tensor_text_starts_with(name, "air.tensor.") ||
+           tensor_text_starts_with(name, "air.tensor_ops.") ||
+           tensor_text_starts_with(name, "mpp.tensor_ops.matmul2d") ||
+           tensor_text_contains(name, "tensor_ops8matmul2d") ||
+           tensor_text_starts_with(name, "air.get_data_pointer_typed_global_tensor");
+}
+
+bool is_matmul2d_intrinsic(const std::string &name) {
+    return tensor_text_starts_with(name, "air.tensor_ops.") ||
+           tensor_text_starts_with(name, "mpp.tensor_ops.matmul2d") ||
+           tensor_text_contains(name, "tensor_ops8matmul2d");
+}
+
+bool is_local_stack_pointer(const AirFunction &fn, uint32_t val_id, int depth = 0) {
+    if (depth > 16) return false;
+    const AirInst *inst = fn.get_inst(val_id);
+    if (!inst) return false;
+    if (inst->kind == InstKind::Alloca) return true;
+    if ((inst->kind == InstKind::Gep || inst->kind == InstKind::Cast) && !inst->operands.empty()) {
+        return is_local_stack_pointer(fn, inst->operands[0], depth + 1);
+    }
+    return false;
+}
+
+} // namespace
+
+bool classify_entry_tensor_slots(const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 std::vector<GmAirTensorSlotInfo> &out,
+                                 std::string *out_error) {
+    out.clear();
+    auto set_error = [&](const std::string &msg) {
+        if (out_error) *out_error = msg;
+        return false;
+    };
+    const AirFunction *fn = mod.lookup_function(entry.func_val_id);
+    if (!fn || fn->is_declaration) {
+        return set_error("entry function body missing: " + entry.func_name);
+    }
+
+    std::unordered_set<uint32_t> seen_tensor_slots;
+    for (const auto &arg : entry.inputs) {
+        if (arg.kind != AirArgKind::Tensor || arg.unused) continue;
+        if (arg.location_index_global_val_id != UINT32_MAX ||
+            arg.array_length_global_val_id != UINT32_MAX || arg.fc_pred_global_val_id != UINT32_MAX ||
+            arg.array_length != 1u)
+            return set_error("tensor binding requires one fixed slot");
+        if (!arg.has_location_index) {
+            return set_error("tensor argument '" + arg.arg_name + "' lacks air.location_index");
+        }
+        if (arg.location_index >= 31u)
+            return set_error("tensor binding exceeds Metal buffer slots 0 through 30");
+        for (const auto &buffer : entry.inputs) {
+            if (buffer.kind != AirArgKind::Buffer || buffer.unused || buffer.address_space == 3u)
+                continue;
+            if (!buffer.has_location_index || buffer.location_index_global_val_id != UINT32_MAX ||
+                buffer.array_length_global_val_id != UINT32_MAX || !buffer.array_length)
+                return set_error("cannot resolve buffer range for tensor binding");
+            if (buffer.location_index >= 31u || buffer.array_length > 31u - buffer.location_index)
+                return set_error("buffer range exceeds Metal buffer slots 0 through 30");
+            if (arg.location_index >= buffer.location_index &&
+                arg.location_index - buffer.location_index < buffer.array_length)
+                return set_error("tensor overlaps buffer at Metal slot " + std::to_string(arg.location_index));
+        }
+        if (!seen_tensor_slots.insert(arg.location_index).second) {
+            return set_error("duplicate tensor binding at Metal slot " +
+                             std::to_string(arg.location_index));
+        }
+        if (arg.address_space != 0u && arg.address_space != 1u) {
+            return set_error("tensor argument '" + arg.arg_name +
+                             "' must be in Metal device address space 1");
+        }
+        if (arg.arg_index >= fn->arg_value_ids.size()) {
+            return set_error("tensor argument '" + arg.arg_name +
+                             "' arg_index exceeds entry parameters");
+        }
+        GmAirTensorSlotInfo info{};
+        info.metal_index = arg.location_index;
+        info.arg_index = arg.arg_index;
+        info.arg_value_id = fn->arg_value_ids[arg.arg_index];
+        if (!arg.type_name.empty() && !parse_tensor_type_name(arg.type_name, info)) {
+            return set_error("tensor argument '" + arg.arg_name +
+                             "' has unsupported type metadata '" + arg.type_name + "'");
+        }
+
+        std::unordered_set<uint32_t> aliases;
+        aliases.insert(info.arg_value_id);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto &bb : fn->blocks) {
+                for (const auto &inst : bb.insts) {
+                    if (inst.kind != InstKind::Cast || inst.value_id == 0 ||
+                        inst.operands.empty() || !aliases.count(inst.operands[0]))
+                        continue;
+                    if (inst.opcode != 11u && inst.opcode != 12u) continue;
+                    if (aliases.insert(inst.value_id).second) changed = true;
+                }
+            }
+        }
+
+        bool descriptor_use = false;
+        bool data_va_use = false;
+        bool escape = false;
+        auto is_alias = [&](uint32_t vid) { return aliases.count(vid) != 0; };
+        for (const auto &bb : fn->blocks) {
+            for (const auto &inst : bb.insts) {
+                if (inst.kind == InstKind::Cast && aliases.count(inst.value_id) &&
+                    (inst.opcode == 11u || inst.opcode == 12u)) {
+                    continue;
+                }
+                if (inst.kind == InstKind::Call) {
+                    const AirFunction *callee = mod.lookup_function(inst.callee_val_id);
+                    const std::string callee_name = callee ? callee->name : std::string();
+                    if (is_tensor_descriptor_intrinsic(callee_name)) {
+                        const size_t desc_count = is_matmul2d_intrinsic(callee_name) ? 3u : 1u;
+                        for (size_t i = 0; i < inst.operands.size(); ++i) {
+                            if (!is_alias(inst.operands[i])) continue;
+                            if (i < desc_count) descriptor_use = true;
+                            else escape = true;
+                        }
+                    } else if (tensor_text_starts_with(callee_name, "llvm.lifetime.") ||
+                               tensor_text_starts_with(callee_name, "llvm.dbg.") ||
+                               tensor_text_starts_with(callee_name, "llvm.assume")) {
+                        // Lifetime/debug/noalias metadata does not consume tensor contents.
+                    } else {
+                        for (uint32_t op : inst.operands) {
+                            if (is_alias(op)) escape = true;
+                        }
+                    }
+                    continue;
+                }
+                if (inst.kind == InstKind::Load) {
+                    if (!inst.operands.empty() && is_alias(inst.operands[0])) escape = true;
+                    for (size_t i = 1; i < inst.operands.size(); ++i) {
+                        if (is_alias(inst.operands[i])) escape = true;
+                    }
+                    continue;
+                }
+                if (inst.kind == InstKind::Store) {
+                    if (!inst.operands.empty() && is_alias(inst.operands[0])) escape = true;
+                    if (inst.operands.size() > 1u && is_alias(inst.operands[1])) {
+                        if (!inst.operands.empty() && is_local_stack_pointer(*fn, inst.operands[0]))
+                            data_va_use = true;
+                        else
+                            escape = true;
+                    }
+                    for (size_t i = 2; i < inst.operands.size(); ++i) {
+                        if (is_alias(inst.operands[i])) escape = true;
+                    }
+                    continue;
+                }
+                if (inst.kind == InstKind::Gep) {
+                    if (!inst.operands.empty() && is_alias(inst.operands[0])) escape = true;
+                    continue;
+                }
+                if (inst.kind == InstKind::Phi) {
+                    for (const auto &incoming : inst.phi) {
+                        if (is_alias(incoming.val_id)) escape = true;
+                    }
+                    continue;
+                }
+                for (uint32_t op : inst.operands) {
+                    if (is_alias(op)) escape = true;
+                }
+            }
+        }
+
+        if (escape) {
+            return set_error("tensor argument '" + arg.arg_name + "' (slot " +
+                             std::to_string(info.metal_index) +
+                             ") escapes or is used in an unsupported way");
+        }
+        if (descriptor_use && data_va_use) {
+            return set_error("tensor argument '" + arg.arg_name + "' (slot " +
+                             std::to_string(info.metal_index) +
+                             ") is used as both data VA and 272-byte descriptor");
+        }
+        if (descriptor_use) {
+            info.kind = GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272;
+        } else if (data_va_use) {
+            info.kind = GM_AIR_TENSOR_SLOT_DATA_VA;
+        } else {
+            info.kind = GM_AIR_TENSOR_SLOT_UNKNOWN;
+        }
+        out.push_back(info);
+    }
+    return true;
+}
+
+bool gm_air_tensor_element_byte_offset(uint32_t rank,
+                                       const uint64_t *native_extents,
+                                       const uint64_t *native_byte_strides,
+                                       const int32_t *metal_coords,
+                                       uint64_t &out_byte_offset) {
+    out_byte_offset = 0u;
+    if (rank == 0u || rank > 16u || !native_extents || !native_byte_strides || !metal_coords)
+        return false;
+    uint64_t offset = 0u;
+    for (uint32_t d = 0; d < rank; ++d) {
+        if (metal_coords[d] < 0) return false;
+        const uint32_t axis = gm_air_tensor_native_axis(rank, d);
+        const uint64_t coord = static_cast<uint64_t>(metal_coords[d]);
+        if (coord >= native_extents[axis]) return false;
+        const uint64_t stride = native_byte_strides[axis];
+        if (stride != 0u && coord > ~uint64_t(0) / stride) return false;
+        const uint64_t term = coord * stride;
+        if (offset > ~uint64_t(0) - term) return false;
+        offset += term;
+    }
+    out_byte_offset = offset;
+    return true;
+}
+
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
 
@@ -15,6 +281,25 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
     AirVal &out,
     bool &handled) {
     handled = false;
+    auto require_tensor_descriptor = [&](const PointerRef &p, const std::string &what) -> bool {
+        if (p.kind == PtrKind::LocalAlloca) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "UNSUPPORTED(tensor: " + what +
+                            " local tensor wrapper is not a 272-byte GPU descriptor)");
+        }
+        if (p.kind != PtrKind::DeviceBuffer) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "UNSUPPORTED(tensor: " + what + " requires a descriptor buffer slot)");
+        }
+        const GmAirTensorSlotInfo *slot = find_tensor_slot(p.metal_index);
+        if (!slot || slot->kind != GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "UNSUPPORTED(tensor: " + what + " slot " +
+                            std::to_string(p.metal_index) +
+                            " is bound as data VA, not a 272-byte GPU descriptor)");
+        }
+        return true;
+    };
         // Production bounds-safe AIR simdgroup_matrix_8x8_* -> GFX12 Wave32 16x16x16 WMMA lowering.
         // Uses subgroup-isolated 16x16 LDS quadrant-0 staging so 8x8 loads/stores NEVER access
         // out-of-bounds elements past rows/cols [0..7], supporting device & threadgroup pointers,
@@ -369,6 +654,141 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
         }
 
+        // Native AIR strided tensor element address:
+        // @air.get_data_pointer_typed_global_tensor.s.i32.global(tensor_desc, rank, coords, slice)
+        // The descriptor stores native row-major axes (reversed vs Metal's innermost-first coords),
+        // so Metal coord[d] uses extents/byte_strides[rank - 1 - d]. The returned global-AS pointer
+        // carries a bounds/rank/type guard so subsequent loads return zero and stores are dropped OOB.
+        // The final i8 slice flag is validated as 0/1; both forms address the element at the supplied
+        // coordinates (multi-element slice views are not represented by this pointer intrinsic).
+        if (name == "air.get_data_pointer_typed_global_tensor.s.i32.global") {
+            handled = true;
+            if (args.size() != 4 || !args[0].is_ptr || !args[2].is_ptr)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
+            if (!require_tensor_descriptor(args[0].ptr, name)) return false;
+
+            auto const_operand = [&](size_t idx, uint64_t &out_val) -> bool {
+                if (idx >= inst.operands.size()) return false;
+                if (const AirConstant *c = cur_mod_->lookup_constant(cur_fn_, inst.operands[idx]);
+                    c && c->kind == ValueKind::ConstInt) {
+                    out_val = c->int_val;
+                    return true;
+                }
+                if (idx < args.size() && args[idx].ssa) {
+                    return eval_const_u64(args[idx].ssa, out_val);
+                }
+                return false;
+            };
+            uint64_t rank_u64 = 0u, slice_u64 = 0u;
+            if (!const_operand(1u, rank_u64) || rank_u64 < 1u || rank_u64 > 16u)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(tensor: " + name + " rank)");
+            if (!const_operand(3u, slice_u64) || slice_u64 > 1u)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(tensor: " + name + " slice mode)");
+            const uint32_t rank = static_cast<uint32_t>(rank_u64);
+
+            const auto *slot = find_tensor_slot(args[0].ptr.metal_index);
+            if (!slot || slot->rank != rank)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(tensor: " + name + " rank mismatch)");
+            if (!slot->element_bytes)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(tensor: " + name + " packed element)");
+            const uint32_t expected_elem_bytes = slot->element_bytes;
+
+            nir_def *desc_va = materialize_buffer_va(args[0].ptr);
+            if (!desc_va)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
+            nir_def *base = nir_load_global(&b_, 1, 64, desc_va, .align_mul = 8);
+            nir_def *desc_rank =
+                nir_load_global(&b_, 1, 32,
+                                nir_iadd_imm(&b_, desc_va, kGmAirTensorDescRankOffset),
+                                .align_mul = 4);
+            nir_def *desc_elem =
+                nir_load_global(&b_, 1, 32,
+                                nir_iadd_imm(&b_, desc_va, kGmAirTensorDescElementBytesOffset),
+                                .align_mul = 4);
+            nir_def *valid = nir_ieq_imm(&b_, desc_rank, static_cast<int>(rank));
+            valid = nir_iand(&b_, valid, nir_ine_imm(&b_, desc_elem, 0));
+            if (expected_elem_bytes > 0u) {
+                valid = nir_iand(&b_, valid,
+                                 nir_ieq_imm(&b_, desc_elem, static_cast<int>(expected_elem_bytes)));
+            }
+            valid = nir_iand(&b_, valid, nir_ine_imm(&b_, base, 0));
+
+            uint32_t i32_tid = 0u;
+            for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+                if (cur_mod_->types[t].kind == TypeKind::Integer &&
+                    cur_mod_->types[t].bit_width == 32u) {
+                    i32_tid = t;
+                    break;
+                }
+            }
+            if (i32_tid == 0u)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(tensor: " + name + " coord type)");
+
+            nir_def *offset = nir_imm_int64(&b_, 0);
+            nir_def *in_bounds = nir_imm_true(&b_);
+            for (uint32_t d = 0; d < rank; ++d) {
+                const uint32_t axis = gm_air_tensor_native_axis(rank, d);
+                const uint32_t coord_off = d * 4u;
+                PointerRef cp = args[2].ptr;
+                cp.byte_offset = cp.byte_offset
+                                     ? nir_iadd_imm(&b_, cp.byte_offset, static_cast<int>(coord_off))
+                                     : nir_imm_int(&b_, static_cast<int>(coord_off));
+                AirVal coord_val;
+                if (!lower_load(cp, i32_tid, 4u, coord_val) || !coord_val.ssa) return false;
+                nir_def *coord = nir_i2i64(&b_, as_u32(coord_val.ssa));
+                nir_def *extent = nir_load_global(
+                    &b_, 1, 64,
+                    nir_iadd_imm(&b_, desc_va,
+                                 static_cast<int>(kGmAirTensorDescExtentsOffset + axis * 8u)),
+                    .align_mul = 8);
+                nir_def *stride = nir_load_global(
+                    &b_, 1, 64,
+                    nir_iadd_imm(&b_, desc_va,
+                                 static_cast<int>(kGmAirTensorDescByteStridesOffset + axis * 8u)),
+                    .align_mul = 8);
+                nir_def *nonneg = nir_ige(&b_, coord, nir_imm_int64(&b_, 0));
+                nir_def *lt_extent = nir_ult(&b_, coord, extent);
+                in_bounds = nir_iand(&b_, in_bounds, nir_iand(&b_, nonneg, lt_extent));
+                offset = nir_iadd(&b_, offset, nir_imul(&b_, coord, stride));
+            }
+            nir_def *elem_addr = nir_iadd(&b_, base, offset);
+            nir_def *guard = nir_iand(&b_, valid, in_bounds);
+
+            PointerRef sel{};
+            sel.kind = PtrKind::Selected;
+            sel.pointee_tid = (inst.type_id < cur_mod_->types.size() &&
+                               cur_mod_->types[inst.type_id].kind == TypeKind::Pointer)
+                                  ? cur_mod_->types[inst.type_id].elem_type
+                                  : 0u;
+            sel.address_space = 1u;
+            sel.sel_cond = guard;
+            auto true_ptr = std::make_shared<PointerRef>();
+            true_ptr->kind = PtrKind::GlobalAddr;
+            true_ptr->global_va = elem_addr;
+            true_ptr->byte_offset = nir_imm_int(&b_, 0);
+            true_ptr->byte_offset_unsigned = true;
+            true_ptr->pointee_tid = sel.pointee_tid;
+            true_ptr->address_space = 1u;
+            true_ptr->is_constant_space = false;
+            auto false_ptr = std::make_shared<PointerRef>();
+            false_ptr->kind = PtrKind::PredicatedOff;
+            false_ptr->byte_offset = nir_imm_int(&b_, 0);
+            false_ptr->pointee_tid = sel.pointee_tid;
+            false_ptr->address_space = 1u;
+            sel.sel_true = std::move(true_ptr);
+            sel.sel_false = std::move(false_ptr);
+            sel.byte_offset = nir_imm_int(&b_, 0);
+            out.is_ptr = true;
+            out.type_id = inst.type_id;
+            out.ptr = std::move(sel);
+            return true;
+        }
+
         // Metal 4 air.tensor.* & mpp::tensor_ops::matmul2d lowering over 272-byte rdna4_tensor_gpu_descriptor.
         if (starts_with(op, "air.tensor.") || starts_with(op, "air.tensor_ops.matmul2d") ||
             starts_with(op, "mpp.tensor_ops.matmul2d") || contains(name, "tensor_ops8matmul2d")) {
@@ -386,18 +806,29 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
 
             if ((starts_with(op, "air.tensor.get_rank") || starts_with(op, "air.tensor.rank")) &&
                 !args.empty() && args[0].is_ptr) {
-                nir_def *rk = load_tensor_desc_u32(args[0].ptr, 264u);
+                if (!require_tensor_descriptor(args[0].ptr, name)) return false;
+                nir_def *rk = load_tensor_desc_u32(args[0].ptr, kGmAirTensorDescRankOffset);
                 if (!rk) return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
                 out.ssa = rk;
                 return true;
             }
             if ((starts_with(op, "air.tensor.get_extent") || starts_with(op, "air.tensor.get_dimensions")) &&
                 args.size() >= 2 && args[0].is_ptr && args[1].ssa) {
+                if (!require_tensor_descriptor(args[0].ptr, name)) return false;
                 nir_def *dva = materialize_buffer_va(args[0].ptr);
                 if (!dva) return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
                 nir_def *dim = nir_umin(&b_, as_u32(args[1].ssa), nir_imm_int(&b_, 15));
-                nir_def *off = nir_iadd_imm(&b_, nir_ishl_imm(&b_, dim, 3u), 8);
+                nir_def *desc_rank =
+                    nir_load_global(&b_, 1, 32,
+                                    nir_iadd_imm(&b_, dva, kGmAirTensorDescRankOffset),
+                                    .align_mul = 4);
+                nir_def *in_range = nir_ult(&b_, dim, desc_rank);
+                nir_def *axis = nir_umin(
+                    &b_, nir_isub(&b_, nir_iadd_imm(&b_, desc_rank, -1), dim), nir_imm_int(&b_, 15));
+                nir_def *off = nir_iadd_imm(&b_, nir_ishl_imm(&b_, axis, 3u),
+                                            static_cast<int>(kGmAirTensorDescExtentsOffset));
                 nir_def *ext64 = nir_load_global(&b_, 1, 64, nir_iadd(&b_, dva, nir_u2u64(&b_, off)), .align_mul = 8);
+                ext64 = nir_bcsel(&b_, in_range, ext64, nir_imm_int64(&b_, 0));
                 uint32_t nc = 1, bs = 64; bool fp = false;
                 get_vec_info(inst.type_id, nc, bs, fp);
                 out.ssa = (bs == 64u) ? ext64 : nir_u2u32(&b_, ext64);
@@ -405,21 +836,40 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             }
             if ((starts_with(op, "air.tensor.read") || starts_with(op, "air.tensor.write")) &&
                 args.size() >= 2 && args[0].is_ptr && args[1].ssa) {
+                if (!require_tensor_descriptor(args[0].ptr, name)) return false;
                 const bool is_write = starts_with(op, "air.tensor.write");
                 if (is_write && (args.size() < 3 || !args[2].ssa))
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
                 nir_def *dva = materialize_buffer_va(args[0].ptr);
                 if (!dva) return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
-                nir_def *base = load_tensor_desc_u64(args[0].ptr, 0u);
+                nir_def *base =
+                    load_tensor_desc_u64(args[0].ptr, kGmAirTensorDescAddressOffset);
+                nir_def *desc_rank =
+                    load_tensor_desc_u32(args[0].ptr, kGmAirTensorDescRankOffset);
+                nir_def *desc_elem =
+                    load_tensor_desc_u32(args[0].ptr, kGmAirTensorDescElementBytesOffset);
                 nir_def *coords = args[1].ssa;
                 const unsigned rank_c = std::min<unsigned>(coords->num_components, 4u);
+                uint32_t nc = 1, bs = 32; bool fp = false;
+                get_vec_info(inst.type_id, nc, bs, fp);
+                uint32_t elem_bits = bs;
+                if (starts_with(op, "air.tensor.write") && args.size() >= 3 && args[2].ssa)
+                    elem_bits = args[2].ssa->bit_size;
+                const uint32_t elem_bytes = std::max(1u, elem_bits / 8u);
+                nir_def *base_ok = nir_ine_imm(&b_, base, 0);
+                nir_def *rank_ok = nir_ieq_imm(&b_, desc_rank, static_cast<int>(rank_c));
+                nir_def *elem_ok = nir_ieq_imm(&b_, desc_elem, static_cast<int>(elem_bytes));
+                nir_def *in_bounds = nir_iand(&b_, base_ok, nir_iand(&b_, rank_ok, elem_ok));
                 nir_def *offset = nir_imm_int64(&b_, 0);
-                nir_def *in_bounds = nir_imm_true(&b_);
                 for (unsigned d = 0; d < rank_c; ++d) {
-                    nir_def *cd = nir_u2u64(&b_, as_u32(nir_channel(&b_, coords, d)));
-                    nir_def *ext = load_tensor_desc_u64(args[0].ptr, 8u + d * 8u);
-                    nir_def *str = load_tensor_desc_u64(args[0].ptr, 136u + d * 8u);
-                    in_bounds = nir_iand(&b_, in_bounds, nir_ult(&b_, cd, ext));
+                    const unsigned axis = rank_c - 1u - d;
+                    nir_def *cd = nir_i2i64(&b_, as_u32(nir_channel(&b_, coords, d)));
+                    nir_def *ext = load_tensor_desc_u64(
+                        args[0].ptr, kGmAirTensorDescExtentsOffset + axis * 8u);
+                    nir_def *str = load_tensor_desc_u64(
+                        args[0].ptr, kGmAirTensorDescByteStridesOffset + axis * 8u);
+                    nir_def *nonneg = nir_ige(&b_, cd, nir_imm_int64(&b_, 0));
+                    in_bounds = nir_iand(&b_, in_bounds, nir_iand(&b_, nonneg, nir_ult(&b_, cd, ext)));
                     offset = nir_iadd(&b_, offset, nir_imul(&b_, cd, str));
                 }
                 nir_def *elem_addr = nir_iadd(&b_, base, offset);
@@ -432,8 +882,6 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     nir_pop_if(&b_, ib_if);
                     return true;
                 } else {
-                    uint32_t nc = 1, bs = 32; bool fp = false;
-                    get_vec_info(inst.type_id, nc, bs, fp);
                     nir_if *ib_if = nir_push_if(&b_, in_bounds);
                     nir_def *loaded = nir_load_global(&b_, nc, bs, elem_addr, .align_mul = std::max(1u, bs / 8u));
                     nir_push_else(&b_, ib_if);
@@ -446,6 +894,10 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             if ((starts_with(op, "air.tensor_ops.matmul2d") || starts_with(op, "mpp.tensor_ops.matmul2d") ||
                  contains(name, "tensor_ops8matmul2d")) &&
                 args.size() >= 3 && args[0].is_ptr && args[1].is_ptr && args[2].is_ptr) {
+                if (!require_tensor_descriptor(args[0].ptr, name) ||
+                    !require_tensor_descriptor(args[1].ptr, name) ||
+                    !require_tensor_descriptor(args[2].ptr, name))
+                    return false;
                 /* Direct GFX12 Wave32 16x16x16 WMMA tile matmul2d over 3 rdna4_tensor_gpu_descriptors:
                  * args[0]=A[M,K], args[1]=B[K,N], args[2]=C[M,N] (row-major 16x16 tile per subgroup). */
                 meta_.uses_subgroups = true;
@@ -478,19 +930,137 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                                            ? 1u
                                            : 2u;
                 const unsigned cd_eb = (cd_elem == GLSL_TYPE_FLOAT16 || cd_elem == GLSL_TYPE_BFLOAT16) ? 2u : 4u;
-                nir_def *a_va = load_tensor_desc_u64(args[0].ptr, 0u);
-                nir_def *b_va = load_tensor_desc_u64(args[1].ptr, 0u);
-                nir_def *c_va = load_tensor_desc_u64(args[2].ptr, 0u);
-                nir_def *k_ext = nir_u2u32(&b_, load_tensor_desc_u64(args[0].ptr, 16u));
-                nir_def *lda_el = nir_udiv_imm(&b_, nir_u2u32(&b_, load_tensor_desc_u64(args[0].ptr, 136u)), ab_eb);
-                nir_def *ldb_el = nir_udiv_imm(&b_, nir_u2u32(&b_, load_tensor_desc_u64(args[1].ptr, 136u)), ab_eb);
-                nir_def *ldc_el = nir_udiv_imm(&b_, nir_u2u32(&b_, load_tensor_desc_u64(args[2].ptr, 136u)), cd_eb);
-                if (!a_va || !b_va || !c_va)
-                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor_matmul2d: " + name + ")");
+                const auto &shader = b_.shader->info;
+                const auto &size = shader.workgroup_size;
+                if (args.size() != 3 || shader.workgroup_size_variable ||
+                    uint64_t(size[0]) * size[1] * size[2] != 32)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "matrix descriptor requires one Wave32 group");
 
+                struct Matrix {
+                    nir_def *base, *rows, *cols, *pitch;
+                };
+                Matrix matrices[3]{};
+                nir_def *valid = nir_imm_true(&b_);
+                auto require = [&](nir_def *condition) { valid = nir_iand(&b_, valid, condition); };
+                for (unsigned index = 0; index < 3; ++index) {
+                    const auto &ptr = args[index].ptr;
+                    const auto *slot = find_tensor_slot(ptr.metal_index);
+                    const unsigned bytes = index == 2 ? cd_eb : ab_eb;
+                    const auto elem = index == 2 ? cd_elem : ab_elem;
+                    const unsigned type = elem == GLSL_TYPE_FLOAT16 ? GM_AIR_FC_HALF :
+                                          elem == GLSL_TYPE_BFLOAT16 ? GM_AIR_FC_BFLOAT :
+                                          elem == GLSL_TYPE_FLOAT ? GM_AIR_FC_FLOAT :
+                                          elem == GLSL_TYPE_INT8 ? GM_AIR_FC_INT8 :
+                                          elem == GLSL_TYPE_UINT8 ? GM_AIR_FC_UINT8 :
+                                          elem == GLSL_TYPE_INT ? GM_AIR_FC_INT32 :
+                                          elem == GLSL_TYPE_UINT ? GM_AIR_FC_UINT32 : 0;
+                    if (!slot || (slot->rank && (slot->rank != 2 || slot->element_bytes != bytes ||
+                                                 slot->element_type != type)))
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "incompatible matrix descriptor type or rank");
+                    auto &matrix = matrices[index];
+                    matrix.base = load_tensor_desc_u64(ptr, kGmAirTensorDescAddressOffset);
+                    if (!matrix.base)
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "missing matrix descriptor address");
+                    require(nir_ine_imm(&b_, matrix.base, 0));
+                    require(nir_ieq_imm(&b_, nir_iand_imm(&b_, matrix.base, bytes - 1), 0));
+                    require(nir_ieq_imm(&b_, load_tensor_desc_u32(ptr, kGmAirTensorDescRankOffset), 2));
+                    require(nir_ieq_imm(&b_, load_tensor_desc_u32(ptr, kGmAirTensorDescElementBytesOffset), bytes));
+                    auto dimension = [&](unsigned axis) {
+                        nir_def *extent = load_tensor_desc_u64(ptr, kGmAirTensorDescExtentsOffset + axis * 8);
+                        require(nir_ine_imm(&b_, extent, 0));
+                        require(nir_uge(&b_, nir_imm_int64(&b_, INT32_MAX), extent));
+                        return nir_u2u32(&b_, extent);
+                    };
+                    matrix.rows = dimension(0);
+                    matrix.cols = dimension(1);
+                    matrix.pitch = load_tensor_desc_u64(ptr, kGmAirTensorDescByteStridesOffset);
+                    require(nir_ieq_imm(&b_, load_tensor_desc_u64(ptr, kGmAirTensorDescByteStridesOffset + 8), bytes));
+                    require(nir_ieq_imm(&b_, nir_iand_imm(&b_, matrix.pitch, bytes - 1), 0));
+                    require(nir_uge(&b_, nir_imm_int64(&b_, UINT32_MAX), matrix.pitch));
+                    require(nir_uge(&b_, matrix.pitch, nir_imul_imm(&b_, nir_u2u64(&b_, matrix.cols), bytes)));
+                }
+                const auto &[left, right, output] = matrices;
+                nir_def *k_ext = left.cols;
+                require(nir_ieq(&b_, k_ext, right.rows));
+                require(nir_ieq(&b_, left.rows, output.rows));
+                require(nir_ieq(&b_, right.cols, output.cols));
                 nir_def *wg = nir_load_workgroup_id(&b_);
-                nir_def *tile_m = nir_ishl_imm(&b_, nir_channel(&b_, wg, 1), 4u);
-                nir_def *tile_n = nir_ishl_imm(&b_, nir_channel(&b_, wg, 0), 4u);
+                require(nir_ieq_imm(&b_, nir_channel(&b_, wg, 2), 0));
+                auto origin = [&](unsigned axis, nir_def *extent) {
+                    nir_def *group = nir_channel(&b_, wg, axis);
+                    require(nir_uge(&b_, nir_ushr_imm(&b_, nir_iadd_imm(&b_, extent, -1), 4), group));
+                    return nir_ishl_imm(&b_, group, 4);
+                };
+                nir_def *tile_m = origin(1, output.rows);
+                nir_def *tile_n = origin(0, output.cols);
+                nir_if *active = nir_push_if(&b_, valid);
+                meta_.uses_shared_mem = true;
+                const unsigned scratch = (shader.shared_size + 63u) & ~63u;
+                if (scratch > 65536u - 1024u)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "matrix tile exceeds shared memory");
+                b_.shader->info.shared_size = scratch + 1024u;
+                auto barrier = [&]() {
+                    struct _nir_barrier_indices indices{};
+                    indices.execution_scope = SCOPE_SUBGROUP;
+                    indices.memory_scope = SCOPE_SUBGROUP;
+                    indices.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+                    indices.memory_modes = nir_var_mem_shared;
+                    _nir_build_barrier(&b_, indices);
+                };
+                auto transfer = [&](const Matrix &matrix, nir_def *row, nir_def *col,
+                                    nir_deref_instr *fragment, bool store) {
+                    const unsigned bytes = store ? cd_eb : ab_eb;
+                    const auto *scalar = glsl_scalar_type(store ? cd_elem : ab_elem);
+                    nir_def *height = nir_isub(&b_, matrix.rows, row);
+                    nir_def *width = nir_isub(&b_, matrix.cols, col);
+                    auto address = [&](nir_def *vertical, nir_def *horizontal) {
+                        nir_def *offset = nir_imul(&b_, nir_u2u64(&b_, vertical), matrix.pitch);
+                        offset = nir_iadd(&b_, offset, nir_imul_imm(&b_, nir_u2u64(&b_, horizontal), bytes));
+                        return nir_iadd(&b_, matrix.base, offset);
+                    };
+                    nir_def *full = nir_iand(&b_, nir_uge_imm(&b_, height, 16), nir_uge_imm(&b_, width, 16));
+                    nir_if *direct = nir_push_if(&b_, full);
+                    auto *global = nir_build_deref_cast(&b_, address(row, col), nir_var_mem_global, scalar, bytes);
+                    nir_def *stride = nir_udiv_imm(&b_, nir_u2u32(&b_, matrix.pitch), bytes);
+                    if (store)
+                        nir_cmat_store(&b_, &global->def, &fragment->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                    else
+                        nir_cmat_load(&b_, &fragment->def, &global->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                    nir_push_else(&b_, direct);
+                    nir_def *base = nir_imm_int(&b_, scratch);
+                    auto *shared = nir_build_deref_cast(&b_, base, nir_var_mem_shared, scalar, bytes);
+                    nir_def *pitch = nir_imm_int(&b_, 16);
+                    if (store) {
+                        nir_cmat_store(&b_, &shared->def, &fragment->def, pitch, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                        barrier();
+                    }
+                    nir_def *lane = nir_load_subgroup_invocation(&b_);
+                    nir_def *horizontal = nir_iand_imm(&b_, lane, 15);
+                    for (unsigned pair = 0; pair < 8; ++pair) {
+                        nir_def *vertical = nir_iadd_imm(&b_, nir_ushr_imm(&b_, lane, 4), 2 * pair);
+                        nir_def *offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, lane, bytes), scratch + pair * 32 * bytes);
+                        nir_def *inside = nir_iand(&b_, nir_ult(&b_, vertical, height), nir_ult(&b_, horizontal, width));
+                        nir_if *element = nir_push_if(&b_, inside);
+                        nir_def *addr = address(nir_iadd(&b_, row, vertical), nir_iadd(&b_, col, horizontal));
+                        if (store) {
+                            nir_def *value = nir_load_shared(&b_, 1, bytes * 8, offset, .align_mul = bytes);
+                            nir_store_global(&b_, value, addr, .write_mask = 1, .align_mul = bytes);
+                            nir_pop_if(&b_, element);
+                        } else {
+                            nir_def *value = nir_load_global(&b_, 1, bytes * 8, addr, .align_mul = bytes);
+                            nir_push_else(&b_, element);
+                            nir_def *zero = nir_imm_zero(&b_, 1, bytes * 8);
+                            nir_pop_if(&b_, element);
+                            nir_store_shared(&b_, nir_if_phi(&b_, value, zero), offset, .write_mask = 1, .align_mul = bytes);
+                        }
+                    }
+                    if (!store) {
+                        barrier();
+                        nir_cmat_load(&b_, &fragment->def, &shared->def, pitch, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                    }
+                    barrier();
+                    nir_pop_if(&b_, direct);
+                };
 
                 struct glsl_cmat_description da_d{};
                 da_d.rows = 16; da_d.cols = 16; da_d.element_type = static_cast<uint16_t>(ab_elem);
@@ -515,26 +1085,18 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 nir_jump(&b_, nir_jump_break);
                 nir_pop_if(&b_, done);
 
-                nir_def *a_off = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, tile_m, lda_el), k), static_cast<int>(ab_eb));
-                nir_def *b_off = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, k, ldb_el), tile_n), static_cast<int>(ab_eb));
                 nir_deref_instr *da_ref = nir_build_deref_var(&b_, va);
                 nir_deref_instr *db_ref = nir_build_deref_var(&b_, vb);
-                nir_deref_instr *ap = nir_build_deref_cast(&b_, nir_iadd(&b_, a_va, nir_u2u64(&b_, a_off)),
-                                                           nir_var_mem_global, glsl_scalar_type(ab_elem), ab_eb);
-                nir_deref_instr *bp = nir_build_deref_cast(&b_, nir_iadd(&b_, b_va, nir_u2u64(&b_, b_off)),
-                                                           nir_var_mem_global, glsl_scalar_type(ab_elem), ab_eb);
-                nir_cmat_load(&b_, &da_ref->def, &ap->def, lda_el, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-                nir_cmat_load(&b_, &db_ref->def, &bp->def, ldb_el, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                transfer(left, tile_m, k, da_ref, false);
+                transfer(right, k, tile_n, db_ref, false);
                 nir_cmat_muladd(&b_, &dc_ref->def, &da_ref->def, &db_ref->def, &dc_ref->def,
                                 .saturate = false,
                                 .cmat_signed_mask = static_cast<nir_cmat_signed>(signed_mask));
                 nir_store_var(&b_, k_var, nir_iadd_imm(&b_, k, 16), 1);
                 nir_pop_loop(&b_, loop);
 
-                nir_def *c_off = nir_imul_imm(&b_, nir_iadd(&b_, nir_imul(&b_, tile_m, ldc_el), tile_n), static_cast<int>(cd_eb));
-                nir_deref_instr *cp = nir_build_deref_cast(&b_, nir_iadd(&b_, c_va, nir_u2u64(&b_, c_off)),
-                                                           nir_var_mem_global, glsl_scalar_type(cd_elem), cd_eb);
-                nir_cmat_store(&b_, &cp->def, &dc_ref->def, ldc_el, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                transfer(output, tile_m, tile_n, dc_ref, true);
+                nir_pop_if(&b_, active);
                 return true;
             }
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(tensor: " + name + ")");
