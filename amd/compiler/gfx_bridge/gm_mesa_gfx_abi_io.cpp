@@ -350,6 +350,7 @@ gm_gfx12_spi_col_format_for(GmColorAttachmentFormat fmt, bool alpha_to_coverage_
    case GM_COLOR_FMT_BGRA8_UNORM:
    case GM_COLOR_FMT_RGBA8_UNORM:
    case GM_COLOR_FMT_RGBA16_FLOAT:
+   case GM_COLOR_FMT_A8_UNORM:
       return V_028654_SPI_SHADER_FP16_ABGR;
    case GM_COLOR_FMT_RGB10A2_UNORM:
    case GM_COLOR_FMT_RGBA32_FLOAT:
