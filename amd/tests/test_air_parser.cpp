@@ -269,7 +269,9 @@ std::vector<uint8_t> build_synthetic_mtlb(uint16_t ver_maj, uint16_t ver_min,
 std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
                                                  bool add_simd_arg,
                                                  bool add_simdgroup_matrix_call,
-                                                 bool add_mesh_entry) {
+                                                 bool add_mesh_entry,
+                                                 uint64_t kernel_type_override = 12u,
+                                                 uint64_t constant_type = 4u) {
     BitWriter bw;
     bw.write_magic();
 
@@ -343,7 +345,7 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
     bw.emit_unabbrev(3u, 7u, {s_kmode.first, s_kmode.second, 4u, 0u | 2u | (0u << 2), 0u, 0u, 3u, 0u});
     // MOD_FUNCTION (code=8): [strtab_off, strtab_len, fn_ty, cc, isproto, linkage, paramattr, align, section]
     bw.emit_unabbrev(3u, 8u, {s_ctor.first, s_ctor.second, 11u, 0u, 0u, 0u, 0u, 0u, 1u});
-    bw.emit_unabbrev(3u, 8u, {s_kernel.first, s_kernel.second, 12u, 0u, 0u, 0u, 0u, 0u, 0u});
+    bw.emit_unabbrev(3u, 8u, {s_kernel.first, s_kernel.second, kernel_type_override, 0u, 0u, 0u, 0u, 0u, 0u});
     bw.emit_unabbrev(3u, 8u, {s_simd_fn.first, s_simd_fn.second, 13u, 0u, 1u, 0u, 0u, 0u, 0u});
     if (add_mesh_entry) {
         bw.emit_unabbrev(3u, 8u, {s_mesh_fn.first, s_mesh_fn.second, 11u, 0u, 0u, 0u, 0u, 0u, 0u});
@@ -359,7 +361,7 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
     // const_base+5: float 1.0f (0x3f800000)
     {
         auto c_blk = bw.enter_subblock(11u, 3u, 4u);
-        bw.emit_unabbrev(4u, 1u, {4u});           // CST_SETTYPE i32
+        bw.emit_unabbrev(4u, 1u, {constant_type});
         bw.emit_unabbrev(4u, 4u, {0u});           // +0: i32 0 (signed vbr: 0 -> 0)
         bw.emit_unabbrev(4u, 4u, {2u});           // +1: i32 1 (signed vbr: 1 -> 2)
         bw.emit_unabbrev(4u, 4u, {4u});           // +2: i32 2 (signed vbr: 2 -> 4)
@@ -694,6 +696,39 @@ void test_bitcode_corrupt_fail_closed() {
     std::printf("[PASS] test_bitcode_corrupt_fail_closed\n");
 }
 
+void test_bitcode_type_index_bounds() {
+    // Valid control: 14 declared input types, with derived pointer types interned
+    // above index 13 during module/function parsing.
+    auto valid = build_synthetic_air_bitcode(false, false, false, false);
+    AirModule control;
+    std::string err;
+    assert(parse_air_bitcode(valid.data(), valid.size(), control, err));
+    assert(control.types.size() > 14u);
+
+    const auto reject = [](const std::vector<uint8_t> &input, const char *reason) {
+        AirModule module;
+        std::string error;
+        assert(!parse_air_bitcode(input.data(), input.size(), module, error));
+        assert(error.find(reason) != std::string::npos);
+    };
+    for (uint64_t index : {14ull, 999ull, (1ull << 32) + 4ull}) {
+        reject(build_synthetic_air_bitcode(false, false, false, false, 12u, index),
+               "CST_SETTYPE invalid type ID");
+    }
+    for (uint64_t index : {14ull, 999ull, (1ull << 32) + 12ull}) {
+        reject(build_synthetic_air_bitcode(false, false, false, false, index),
+               "FUNCTION invalid type ID");
+    }
+
+    // Truncated input must fail closed rather than accepting a partial type table.
+    AirModule bad;
+    err.clear();
+    assert(!parse_air_bitcode(valid.data(), valid.size() / 2u, bad, err));
+    assert(!err.empty());
+
+    std::printf("[PASS] test_bitcode_type_index_bounds\n");
+}
+
 void test_standalone_lowering_fail_closed() {
 #ifndef GM_AIR_HAS_MESA
     auto bc = build_synthetic_air_bitcode(false, false, false, false);
@@ -717,6 +752,7 @@ int main() {
     test_mtlb_malformed_fail_closed();
     test_bitcode_and_metadata_extraction();
     test_bitcode_corrupt_fail_closed();
+    test_bitcode_type_index_bounds();
     test_standalone_lowering_fail_closed();
     std::printf("ALL AIR PARSER / BITCODE / METADATA TESTS PASSED!\n");
     return 0;

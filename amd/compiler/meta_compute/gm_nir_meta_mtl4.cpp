@@ -107,4 +107,3 @@ gm_meta_compile_arg_summary(enum radeon_family family, const gm_meta_compile_opt
    ralloc_free(nir);
    return res;
 }
-

@@ -278,6 +278,7 @@ int main(int argc, char **argv) {
                       rej.error_detail);
 
                 /* 3b. Split pass 0 [0..255] and pass 1 [256..511] both compile cleanly to GFX12 NGG MS */
+                std::vector<uint32_t> pass_codes[2];
                 for (uint32_t pass = 0; pass < 2u; ++pass) {
                     GmAirLoweringOptions sp;
                     sp.allow_mesh_prim_split = true;
@@ -286,6 +287,7 @@ int main(int argc, char **argv) {
                     check(sp_out.status == GM_AIR_OK && sp_out.nir &&
                               sp_out.meta.mesh_requires_prim_split &&
                               sp_out.meta.mesh_prim_split_passes == 2u &&
+                              sp_out.nir->info.mesh.max_vertices_out == 128u &&
                               sp_out.nir->info.mesh.max_primitives_out == 256u,
                           (std::string("lower 512->256 split pass ") + std::to_string(pass) + " " + ftag).c_str(),
                           sp_out.error_detail);
@@ -307,9 +309,47 @@ int main(int argc, char **argv) {
                         check(pipe.ok && pipe.mesh.ok && !pipe.mesh.code.empty(),
                               (std::string("ACO compile 512->256 mesh pass ") + std::to_string(pass) + " " + ftag).c_str(),
                               pipe.error);
+                        if (pipe.ok && pipe.mesh.ok)
+                            pass_codes[pass] = pipe.mesh.code;
                         ralloc_free(sp_out.nir);
                     }
                 }
+                check(!pass_codes[0].empty() && !pass_codes[1].empty() &&
+                          pass_codes[0] != pass_codes[1],
+                      (std::string("split pass 0/1 compile to distinct sliced ISA ") + ftag).c_str());
+
+                /* 3c. Non-multiple boundary: 400 prims -> pass 0 [0..255], pass 1 [256..399] */
+                AirEntryPointMeta ep400 = *mep512;
+                ep400.mesh_max_primitives = 400u;
+                std::vector<uint32_t> pass400_codes[2];
+                for (uint32_t pass = 0; pass < 2u; ++pass) {
+                    GmAirLoweringOptions sp;
+                    sp.allow_mesh_prim_split = true;
+                    sp.mesh_prim_pass_index = pass;
+                    auto sp_out = lower_air_to_nir(copts, mod, ep400, sp);
+                    const uint32_t expected_cap = (pass == 0u) ? 256u : 144u;
+                    check(sp_out.status == GM_AIR_OK && sp_out.nir &&
+                              sp_out.meta.mesh_prim_split_passes == 2u &&
+                              sp_out.nir->info.mesh.max_vertices_out == 128u &&
+                              sp_out.nir->info.mesh.max_primitives_out == expected_cap,
+                          (std::string("lower 400->256/144 split pass ") + std::to_string(pass) + " " + ftag).c_str(),
+                          sp_out.error_detail);
+                    if (sp_out.nir) {
+                        GmMeshCompileOptions mopts;
+                        mopts.family = fam;
+                        mopts.has_task_shader = false;
+                        auto pipe = gm_mesa_compile_mesh_gfx12(sp_out.nir, nullptr, &rad_info, mopts);
+                        check(pipe.ok && pipe.mesh.ok && !pipe.mesh.code.empty(),
+                              (std::string("ACO compile 400->256/144 mesh pass ") + std::to_string(pass) + " " + ftag).c_str(),
+                              pipe.error);
+                        if (pipe.ok && pipe.mesh.ok)
+                            pass400_codes[pass] = pipe.mesh.code;
+                        ralloc_free(sp_out.nir);
+                    }
+                }
+                check(!pass400_codes[0].empty() && !pass400_codes[1].empty() &&
+                          pass400_codes[0] != pass400_codes[1],
+                      (std::string("400-prim split pass 0/1 compile to distinct windows ") + ftag).c_str());
             }
         }
 

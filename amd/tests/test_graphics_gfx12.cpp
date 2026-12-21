@@ -275,6 +275,22 @@ test_vertex_descriptor_and_divisor(const struct radeon_info &rad,
    GM_CHECK(!pipe.io_link.metal_y_flip_viewport, "flip_y_in_vs=true disables viewport Y-flip flag");
    GM_CHECK(has_exp_target(pipe.vs.disasm, "prim"), "VS must emit NGG exp prim");
 
+   for (unsigned fmt = GM_VTX_FMT_FLOAT; fmt <= GM_VTX_FMT_FLOATRGB9E5; ++fmt) {
+      nir_builder fetch = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "format_vs");
+      nir_def *value = emit_load_vs_attr(fetch, 0, 4);
+      emit_store_out(fetch, value, 0, VARYING_SLOT_POS);
+      fetch.shader->num_outputs = 1;
+      GmGfxCompileOptions single;
+      single.family = rad.family;
+      single.vertex_descriptor.layouts[0] = {16, false, GM_VERTEX_STEP_PER_VERTEX, 1};
+      single.vertex_descriptor.attributes = {{0, 0, 0, static_cast<GmVertexFormat>(fmt)}};
+      auto compiled = gm_mesa_compile_graphics_gfx12(fetch.shader, nullptr, &rad, single);
+      ralloc_free(fetch.shader);
+      if (!compiled.ok)
+         std::fprintf(stderr, "Vertex format %u: %s\n", fmt, compiled.error.c_str());
+      GM_CHECK(compiled.ok, "vertex fetch compilation failed");
+   }
+
    /* Fail-closed verification: missing vertex attribute must return error, never fake zeros. */
    nir_builder bad_vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "missing_attr_vs");
    nir_def *missing = emit_load_vs_attr(bad_vb, 7, 4, 32, nir_type_float32);
@@ -402,7 +418,7 @@ test_discard_depth_and_early_z(const struct radeon_info &rad,
       nir_def *fc = nir_load_frag_coord(&fb);
       nir_def *z = nir_channel(&fb, fc, 2);
       nir_demote_if(&fb, nir_flt_imm(&fb, z, 0.1f));
-      emit_store_out(fb, nir_vec4(&fb, z, z, z, nir_imm_float(&fb, 1.0f)), 0, FRAG_RESULT_DATA0);
+      emit_store_out(fb, nir_vec4(&fb, z, z, z, nir_channel(&fb, fc, 3)), 0, FRAG_RESULT_DATA0);
       emit_store_out(fb, nir_fadd_imm(&fb, z, 0.05f), 1, FRAG_RESULT_DEPTH);
       fb.shader->info.fs.depth_layout = layouts[i];
       fb.shader->num_outputs = 2;
@@ -416,6 +432,9 @@ test_discard_depth_and_early_z(const struct radeon_info &rad,
       ralloc_free(fb.shader);
 
       GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(G_02865C_POS_W_FLOAT_ENA(pipe.io_link.spi_ps_input_ena) &&
+                   G_02865C_PERSP_CENTER_ENA(pipe.io_link.spi_ps_input_ena),
+               "reading frag_coord.w without varyings requires perspective interpolation");
       GM_CHECK(pipe.io_link.fs_uses_discard, "fs_uses_discard");
       GM_CHECK(pipe.io_link.fs_writes_depth, "fs_writes_depth");
       GM_CHECK(G_02806C_KILL_ENABLE(pipe.io_link.db_shader_control) == 1u, "DB KILL_ENABLE");
@@ -687,9 +706,12 @@ test_meta_gfx_shaders(enum radeon_family family)
          GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
          GM_CHECK(contains(pipe.fs.disasm, "image_load"), "MSAA resolve FS must emit image_load");
          GM_CHECK(has_exp_target(pipe.fs.disasm, "mrt0"), "MSAA resolve FS must emit exp mrt0");
-         GM_CHECK((pipe.io_link.spi_ps_input_ena & S_02865C_POS_X_FLOAT_ENA(1)) != 0u &&
-                      (pipe.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0u,
-                  "frag_coord MSAA resolve FS must enable PERSP_CENTER_ENA alongside POS_W_FLOAT_ENA");
+         const uint32_t ena = pipe.io_link.spi_ps_input_ena;
+         GM_CHECK(G_02865C_POS_X_FLOAT_ENA(ena) && G_02865C_POS_Y_FLOAT_ENA(ena),
+                  "resolve needs both pixel coordinates");
+         GM_CHECK(G_02865C_PERSP_CENTER_ENA(ena) ||
+                      (!G_02865C_POS_W_FLOAT_ENA(ena) && G_02865C_PERSP_SAMPLE_ENA(ena)),
+                  "resolve must keep a barycentric input even when NIR drops unused W");
       }
    }
 

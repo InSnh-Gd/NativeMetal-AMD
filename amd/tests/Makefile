@@ -42,6 +42,17 @@ all: test
 fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
 	$(LLVM_AS) $< -o $@
 
+fixtures/air_section1_intrinsics.bc: fixtures/air_section1_intrinsics.ll
+	$(LLVM_AS) $< -o $@
+
+TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc)
+
+fixtures/air_tensor_%.bc: fixtures/air_tensor_%.ll
+	$(LLVM_AS) $< -o $@
+
+fixtures/air_mpp_matmul.bc: fixtures/air_mpp_matmul.ll
+	$(LLVM_AS) $< -o $@
+
 fixtures/air_m3_ai_wmma_mtl4.bc: fixtures/air_m3_ai_wmma_mtl4.ll
 	$(LLVM_AS) $< -o $@
 
@@ -51,7 +62,7 @@ fixtures/air_m4a_mesh_tess_tile.bc: fixtures/air_m4a_mesh_tess_tile.ll
 fixtures/air_m4b_rt.bc: fixtures/air_m4b_rt.ll
 	$(LLVM_AS) $< -o $@
 
-fixtures: fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc
+fixtures: fixtures/air_mpp_matmul.bc fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc $(TENSOR_FIXTURES)
 
 test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
 	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -I$(COMPILER_DIR) -o $@ test_air_parser.cpp $(AIR_FRONTEND_SRCS)
@@ -97,7 +108,7 @@ test_mesa_nir_aco_abi_release: test_mesa_nir_aco_abi.cpp $(BRIDGE_SRC)
 abi-release: test_mesa_nir_aco_abi_release
 	ACO_DEBUG=validateir,validatera ./test_mesa_nir_aco_abi_release
 
-test_air_to_aco_e2e_debug: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc
+test_air_to_aco_e2e_debug: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc
 	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
@@ -106,10 +117,11 @@ test_air_to_aco_e2e_debug: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE
 		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
 		$(MESA_SYS_LIBS)
 
-e2e-debug: test_air_to_aco_e2e_debug
+e2e-debug: test_air_to_aco_e2e_debug fixtures/air_section1_intrinsics.bc
 	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_debug --bc fixtures/air_e2e_kernels.bc
+	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_debug --section1-bc fixtures/air_section1_intrinsics.bc
 
-test_air_to_aco_e2e_release: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc
+test_air_to_aco_e2e_release: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
@@ -118,8 +130,9 @@ test_air_to_aco_e2e_release: test_air_to_aco_e2e.cpp $(AIR_FRONTEND_SRCS) $(BRID
 		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
 		$(MESA_SYS_LIBS)
 
-e2e-release: test_air_to_aco_e2e_release
+e2e-release: test_air_to_aco_e2e_release fixtures/air_section1_intrinsics.bc
 	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_release --bc fixtures/air_e2e_kernels.bc
+	ACO_DEBUG=validateir,validatera ./test_air_to_aco_e2e_release --section1-bc fixtures/air_section1_intrinsics.bc
 
 test_corpus_and_oracle_debug: test_corpus_and_oracle.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC)
 	$(CXX) -std=gnu++20 -O2 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
@@ -180,7 +193,7 @@ test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRID
 graphics-release: test_graphics_gfx12_release
 	ACO_DEBUG=validateir,validatera ./test_graphics_gfx12_release
 
-test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc
+test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
 	$(CXX) -std=gnu++20 -O0 -U_FORTIFY_SOURCE -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
@@ -192,7 +205,7 @@ test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRID
 ai-wmma-debug: test_m3_ai_wmma_mtl4_debug
 	ACO_DEBUG=validateir,validatera ./test_m3_ai_wmma_mtl4_debug --bc fixtures/air_m3_ai_wmma_mtl4.bc
 
-test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc
+test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
@@ -269,4 +282,4 @@ clean:
 		test_m4a_mesh_tess_tile_icb_release test_m4a_mesh_tess_tile_icb_release.map \
 		test_m4b_rt_compiler_debug test_m4b_rt_compiler_debug.map \
 		test_m4b_rt_compiler_release test_m4b_rt_compiler_release.map \
-		fixtures/air_e2e_kernels.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc
+		fixtures/air_mpp_matmul.bc fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc $(TENSOR_FIXTURES)

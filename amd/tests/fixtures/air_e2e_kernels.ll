@@ -65,9 +65,41 @@ entry:
   ret void
 }
 
+; Color-only and sparse AIR calls share the same result type. The second field
+; holds a failure flag, with a clear low bit denoting resident texels.
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+define void @texture_feedback(ptr addrspace(1) %t, ptr addrspace(1) %h, ptr addrspace(2) %s, ptr addrspace(1) %out, <2 x i32> %p) {
+entry:
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %a = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> %p, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %a, 0
+  %b = extractvalue { <4 x float>, i8 } %a, 1
+  %x = extractelement <2 x i32> %p, i32 0
+  %is_lod = icmp eq i32 %x, 0
+  %coord = uitofp <2 x i32> %p to <2 x float>
+  %h0 = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %h, ptr addrspace(2) %s, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 %is_lod, float 1.0, float 0.0, i32 0)
+  %hv = extractvalue { <4 x half>, i8 } %h0, 0
+  %hb = extractvalue { <4 x half>, i8 } %h0, 1
+  %h1 = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %h, ptr addrspace(2) %s, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 true, float 2.0, float 0.0, i32 0)
+  %dense = extractvalue { <4 x half>, i8 } %h1, 0
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  %p1 = getelementptr i8, ptr addrspace(1) %out, i32 16
+  store <4 x half> %hv, ptr addrspace(1) %p1, align 8
+  %p2 = getelementptr i8, ptr addrspace(1) %out, i32 24
+  store <4 x half> %dense, ptr addrspace(1) %p2, align 8
+  %p3 = getelementptr i8, ptr addrspace(1) %out, i32 32
+  store i8 %b, ptr addrspace(1) %p3, align 1
+  %p4 = getelementptr i8, ptr addrspace(1) %out, i32 33
+  store i8 %hb, ptr addrspace(1) %p4, align 1
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30}
+!air.kernel = !{!10, !20, !30, !40}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -98,3 +130,11 @@ entry:
 !35 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
 !36 = !{i32 3, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}
 !37 = !{!"air.reqd_workgroup_size", i32 32, i32 1, i32 1}
+
+!40 = !{ptr @texture_feedback, !11, !41, !17}
+!41 = !{!42, !43, !44, !45, !46}
+!42 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!43 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<half, sample>", !"air.arg_name", !"h"}
+!44 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!45 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"out"}
+!46 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"p"}

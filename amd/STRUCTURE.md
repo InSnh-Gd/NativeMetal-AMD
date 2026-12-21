@@ -12,6 +12,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_module.h` | In-memory LLVM/AIR IR data model (types, layouts, constants, globals, functions, basic blocks, instructions, metadata). |
 | `gm_bitcode_reader.h` | Zero-`libLLVM` LLVM/AIR bitcode stream decoder entrypoint (`parse_air_bitcode`). |
 | `gm_air_metadata.h` | Apple AIR metadata extractor (`!air.kernel`, `!air.vertex`, `!air.fragment`, function constants, inline samplers, `simdgroup=32` detection). |
+| `gm_air_mpp.h` | Verified MPP matrix multiply shape, input type, output precision and logical SIMD group count. |
 | `gm_air_to_nir.h` | Backend-neutral AIR-to-NIR lowering interface, Stage Binding Table slot contract, reflection metadata, and lowering options. |
 | `gm_mesa_aco_bridge.h` | Compile-time Mesa 27 C++20 struct ABI locks, GFX12 16-SGPR compute ABI, software partial-threadgroup lowering, NIR/ACO compilation, `nir_serialize`/`nir_deserialize`, and WMMA coalescing. |
 | `gm_mesa_gfx_bridge.h` | GFX12 NGG vertex and pixel shader I/O linking, attribute ring ABI, VS/FS ACO compilation, and standalone VS prolog / PS prolog / PS epilog parts. |
@@ -23,6 +24,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 
 ### 1. Container & Metadata Frontend (flat small units)
 - `gm_mtlb_parser.cpp`: `MTLB` header, section directory, and function bitcode slice parser.
+- `gm_air_mpp.cpp` checks whole-kernel MPP data flow before the Metal runtime selects an existing WMMA builder.
 - `gm_air_metadata.cpp`: Apple AIR entry-point, resource binding, function-constant, and simdgroup-requirement extraction.
 
 ### 2. LLVM/AIR Bitcode Reader (`amd/compiler/bitcode/`)
@@ -42,7 +44,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir_mem_cast.cpp` | GEP calculation, Tier-1/Tier-2 argument-buffer pointer resolution, loads, stores, casts (including `bfloat16`), and atomics. |
 | `gm_air_to_nir_tex_img.cpp` | Texture sample/fetch/read/write/query lowering (`1D`/`2D`/`2DArray`/`3D`/`Cube`/`Buffer`) and tile imageblock ops. |
 | `gm_air_to_nir_intrinsics.cpp` | Scalar/vector math, `bfloat16` math intrinsics, bit manipulation, barriers, and subgroup/quad shuffles & reductions. |
-| `gm_air_to_nir_wmma_tensor.cpp` | Bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering and Metal 4 `air.tensor.*` / `matmul2d` lowering. |
+| `gm_air_to_nir_wmma_tensor.cpp` | `classify_entry_tensor_slots` entry-slot semantics (`DATA_VA` vs `GPU_DESCRIPTOR_272`), bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering, and Metal 4 `air.tensor.*` / `matmul2d` / `air.get_data_pointer_typed_global_tensor` descriptor lowering. |
 | `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), and `!air.tile` LDS imageblock lowering. |
 | `gm_air_to_nir_rt.cpp` | Metal Hardware Ray Tracing frontend (`air.ray_*`, `air.intersector_*`, `air.intersect_*`, `air.acceleration_structure_*`, IFT/VFT dual-strategy inline vs ACO indirect call lowering). |
 | `gm_air_to_nir_insts.cpp` | Stage output emission and non-terminator LLVM instruction lowering (`BinOp`, `UnOp`, `Cast`, `Cmp`, `Select`, `Shuffle`, `Extract`/`Insert`, `Call`). |

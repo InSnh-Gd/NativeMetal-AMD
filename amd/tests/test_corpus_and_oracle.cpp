@@ -556,7 +556,7 @@ static int run_framework_sweep(const fs::path &fw_dir,
     size_t total_fns = 0;
     size_t total_kernel = 0, kernel_pass = 0, kernel_unsup = 0, kernel_fail = 0, kernel_crash = 0;
     size_t total_vsfs = 0, vsfs_pass = 0, vsfs_unsup = 0, vsfs_fail = 0, vsfs_crash = 0;
-    size_t total_other = 0;
+    size_t total_other = 0, limited = 0;
 
     std::map<std::string, size_t> unsup_hist;
     std::map<std::string, size_t> fail_hist;
@@ -602,8 +602,10 @@ static int run_framework_sweep(const fs::path &fw_dir,
                 ++f_other;
                 continue;
             }
-            if (max_fns_per_file > 0 && processed_in_file >= max_fns_per_file)
+            if (max_fns_per_file > 0 && processed_in_file >= max_fns_per_file) {
+                ++limited;
                 continue;
+            }
             ++processed_in_file;
             if (verbose) {
                 std::fprintf(stderr, "[run] %s::%s\n", path.filename().string().c_str(), fn.name.c_str());
@@ -614,6 +616,10 @@ static int run_framework_sweep(const fs::path &fw_dir,
             FunctionRunResult r = isolate
                 ? run_single_function_isolated(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false)
                 : run_single_function_inproc(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false);
+
+            if (verbose && r.unsupported)
+                std::printf("  UNSUP %s %s::%s -> %s\n", fn.type == 2 ? "kernel" : "vs/fs",
+                            path.c_str(), fn.name.c_str(), r.reason.c_str());
 
             if (fn.type == 2) {
                 ++total_kernel;
@@ -684,6 +690,8 @@ static int run_framework_sweep(const fs::path &fw_dir,
     std::printf("Files:  total=%zu air_parsed=%zu precompiled_bin_only=%zu parse_err=%zu\n",
                 files_total, files_parsed, files_precompiled_bin, files_parse_err);
     std::printf("Funcs:  total=%zu other(non-entry/no-bc)=%zu\n", total_fns, total_other);
+    if (limited)
+        std::printf("Entries omitted by --max-per-file: %zu\n", limited);
     std::printf("Kernel: total=%zu pass=%zu unsup=%zu fail=%zu crash=%zu\n",
                 total_kernel, kernel_pass, kernel_unsup, kernel_fail, kernel_crash);
     std::printf("VS/FS:  total=%zu pass=%zu unsup=%zu fail=%zu crash=%zu\n",
@@ -711,7 +719,11 @@ static int run_framework_sweep(const fs::path &fw_dir,
     print_hist("FAIL(reason) Histogram", fail_hist, 40);
     print_hist("CRASH Histogram", crash_hist, 40);
 
-    return (files_parse_err > 0 || kernel_crash > 0 || vsfs_crash > 0) ? 1 : 0;
+    if (total_kernel == 0 && total_vsfs == 0) {
+        std::fprintf(stderr, "No compute, vertex or fragment AIR entries tested\n");
+        return 1;
+    }
+    return files_parse_err || kernel_pass != total_kernel || vsfs_pass != total_vsfs;
 }
 
 } // namespace

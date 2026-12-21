@@ -471,4 +471,3 @@ gm_meta_compile_tex2d_copy(enum radeon_family family, const gm_meta_compile_opti
    nir_pop_if(&b, in_bounds);
    return finish_meta_compile(b.shader, rad_info, ac, 7u, true, opts);
 }
-

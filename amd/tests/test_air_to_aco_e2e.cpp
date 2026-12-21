@@ -330,6 +330,7 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
         {"vec_add_kernel", 64u, false, false, false, "v_add_f32"},
         {"loop_accum_kernel", 64u, false, true, true, "s_cbranch"},
         {"simd_ballot_kernel", 32u, true, false, false, "s_endpgm"},
+        {"texture_feedback", 64u, false, false, false, "tfe"},
     };
 
     for (const auto &kc : cases) {
@@ -385,6 +386,29 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
                          kc.expect_simd32 ? 1 : 0);
             ralloc_free(nir);
             return 1;
+        }
+
+        if (std::strcmp(kc.name, "texture_feedback") == 0) {
+            unsigned reads = 0, samples = 0, plain_half = 0;
+            nir_foreach_function_impl (impl, nir) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_tex) continue;
+                        const auto *tex = nir_instr_as_tex(instr);
+                        if (tex->is_sparse && tex->def.num_components == 5 && tex->def.bit_size == 32) {
+                            if (tex->op == nir_texop_txf) ++reads;
+                            if (tex->op == nir_texop_txl) ++samples;
+                        } else if (!tex->is_sparse && tex->def.bit_size == 16)
+                            ++plain_half;
+                    }
+                }
+            }
+            if (reads != 1 || samples != 2 || plain_half != 1) {
+                std::fprintf(stderr, "FAIL: %s texture feedback reads=%u lod branches=%u dense half=%u\n",
+                             family_name, reads, samples, plain_half);
+                ralloc_free(nir);
+                return 1;
+            }
         }
 
         // Verify K$ coherence invariant before Stage Binding Table lowering.
@@ -475,6 +499,137 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
                     compiled.config.num_vgprs, compiled.config.num_sgprs,
                     compiled.config.lds_size, compiled.config.scratch_bytes_per_wave,
                     ssbo_loads, ubo_loads, compiled.code.size());
+    }
+    return 0;
+}
+
+static int run_section1_intrinsics_for_family(const std::vector<uint8_t> &mtlb_bytes,
+                                              enum radeon_family family,
+                                              const char *family_name) {
+    struct radeon_info rad_info = {};
+    nir_shader_compiler_options nir_opts = {};
+    if (!gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts)) {
+        std::fprintf(stderr, "FAIL: gm_mesa_init_gfx12_target(%s)\n", family_name);
+        return 1;
+    }
+
+    gm::air::MtlbArchive arch;
+    std::string err;
+    if (!gm::air::parse_mtlb(mtlb_bytes.data(), mtlb_bytes.size(), true, arch, err)) {
+        std::fprintf(stderr, "FAIL: parse_mtlb(%s): %s\n", family_name, err.c_str());
+        return 1;
+    }
+
+    const auto *fn = arch.find_function("section1_intrinsics_kernel");
+    if (!fn || !fn->has_bitcode) {
+        std::fprintf(stderr, "FAIL: %s missing kernel section1_intrinsics_kernel in MTLB\n",
+                     family_name);
+        return 1;
+    }
+
+    gm::air::AirModule mod;
+    if (!gm::air::parse_air_bitcode(fn->bitcode_ptr, fn->bitcode_size, mod, err)) {
+        std::fprintf(stderr, "FAIL: parse_air_bitcode(%s/section1_intrinsics_kernel): %s\n",
+                     family_name, err.c_str());
+        return 1;
+    }
+    if (!gm::air::parse_air_metadata(mod, err)) {
+        std::fprintf(stderr, "FAIL: parse_air_metadata(%s/section1_intrinsics_kernel): %s\n",
+                     family_name, err.c_str());
+        return 1;
+    }
+
+    const gm::air::AirEntryPointMeta *entry = nullptr;
+    for (const auto &e : mod.entries) {
+        if (e.func_name == "section1_intrinsics_kernel") {
+            entry = &e;
+            break;
+        }
+    }
+    if (!entry) {
+        std::fprintf(stderr, "FAIL: %s missing AirEntryPointMeta for section1_intrinsics_kernel\n",
+                     family_name);
+        return 1;
+    }
+
+    gm::air::GmAirCompilerOptions comp_opts;
+    comp_opts.nir_options = &nir_opts;
+    comp_opts.max_shared_memory_bytes = 65536u;
+    comp_opts.default_wave_size = 64u;
+    comp_opts.simdgroup_wave_size = 32u;
+
+    gm::air::GmAirLoweringOptions lopts;
+    lopts.bindless = true;
+    lopts.allow_fp16 = true;
+    gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(comp_opts, mod, *entry, lopts);
+    if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
+        std::fprintf(stderr, "FAIL: lower_air_to_nir(%s/section1_intrinsics_kernel): status=%d err=%s\n",
+                     family_name, static_cast<int>(lowered.status),
+                     lowered.error_detail.c_str());
+        return 1;
+    }
+
+    nir_shader *nir = lowered.nir;
+    gm_mesa_cleanup_air_nir(nir);
+    nir_validate_shader(nir, "test_air_to_aco_e2e: section1 post-air-cleanup");
+
+    StageTableComputeArgs args = make_stage_table_args(rad_info);
+    if (!gm_mesa_lower_stage_table_descriptors(nir, &args.ac, args.stage_table_va)) {
+        std::fprintf(stderr, "FAIL: %s/section1_intrinsics_kernel stage table descriptor lowering made no progress\n",
+                     family_name);
+        ralloc_free(nir);
+        return 1;
+    }
+    nir_validate_shader(nir, "test_air_to_aco_e2e: section1 post-stage-table");
+
+    gm_aco_compute_compile_options copts;
+    copts.family = family;
+    copts.requires_simdgroup_32 = lowered.meta.requires_simdgroup_32;
+    copts.record_asm = true;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir(nir, &rad_info, &args.ac, copts);
+    ralloc_free(nir);
+
+    if (!compiled.ok) {
+        std::fprintf(stderr, "FAIL: %s/section1_intrinsics_kernel ACO compile failed: %s\n",
+                     family_name, compiled.error.c_str());
+        return 1;
+    }
+    if (compiled.code.empty()) {
+        std::fprintf(stderr, "FAIL: %s/section1_intrinsics_kernel emitted empty ACO code\n",
+                     family_name);
+        return 1;
+    }
+
+    const std::string &dasm = compiled.disasm;
+    const bool has_endpgm = dasm.find("s_endpgm") != std::string::npos;
+    const bool has_mul_hi = dasm.find("mul_hi") != std::string::npos;
+    const bool has_cmpswap = dasm.find("cmpswap") != std::string::npos;
+    const bool has_log = dasm.find("log") != std::string::npos;
+    const bool has_sqrt = dasm.find("sqrt") != std::string::npos;
+    const bool has_permlane = dasm.find("permlane") != std::string::npos;
+    const bool has_bpermute = dasm.find("bpermute") != std::string::npos;
+    const bool has_shuffle = dasm.find("shuffle") != std::string::npos;
+    const bool has_quad_swizzle = has_permlane || has_bpermute || has_shuffle;
+
+    std::printf("PASS [SECTION1 AIR->NIR->ACO %s]: wave=%u vgpr=%u sgpr=%u lds=%u scratch=%u "
+                "code_dw=%zu endpgm=%d mul_hi=%d cmpswap=%d log=%d sqrt=%d permlane=%d "
+                "bpermute=%d shuffle=%d quad_swizzle=%d\n",
+                family_name, compiled.wave_size, compiled.config.num_vgprs,
+                compiled.config.num_sgprs, compiled.config.lds_size,
+                compiled.config.scratch_bytes_per_wave, compiled.code.size(),
+                has_endpgm ? 1 : 0, has_mul_hi ? 1 : 0, has_cmpswap ? 1 : 0,
+                has_log ? 1 : 0, has_sqrt ? 1 : 0, has_permlane ? 1 : 0,
+                has_bpermute ? 1 : 0, has_shuffle ? 1 : 0, has_quad_swizzle ? 1 : 0);
+
+    if (!has_endpgm || !has_mul_hi || !has_cmpswap || !has_quad_swizzle) {
+        std::fprintf(stderr,
+                     "FAIL: %s/section1_intrinsics_kernel disasm missing required mnemonic(s): "
+                     "endpgm=%d mul_hi=%d cmpswap=%d quad_swizzle=%d\n%s\n",
+                     family_name, has_endpgm ? 1 : 0, has_mul_hi ? 1 : 0,
+                     has_cmpswap ? 1 : 0, has_quad_swizzle ? 1 : 0, dasm.c_str());
+        return 1;
     }
     return 0;
 }
@@ -640,10 +795,37 @@ static int run_wmma_proof_for_family(enum radeon_family family, const char *fami
 
 int main(int argc, char **argv) {
     std::string bc_path = "fixtures/air_e2e_kernels.bc";
+    std::string section1_bc_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bc") == 0 && i + 1 < argc) {
             bc_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--section1-bc") == 0 && i + 1 < argc) {
+            section1_bc_path = argv[++i];
         }
+    }
+
+    if (!section1_bc_path.empty()) {
+        std::vector<uint8_t> raw_section1_bc;
+        if (!read_file_bytes(section1_bc_path, raw_section1_bc)) {
+            std::fprintf(stderr, "FAIL: unable to read AIR section1 intrinsics bitcode fixture: %s\n",
+                         section1_bc_path.c_str());
+            return 1;
+        }
+
+        const std::vector<uint8_t> section1_mtlb_bytes = build_mtlb_archive(
+            {"section1_intrinsics_kernel"}, raw_section1_bc);
+
+        glsl_type_singleton_init_or_ref();
+        int rc = 0;
+        if (run_section1_intrinsics_for_family(section1_mtlb_bytes, CHIP_GFX1200, "gfx1200") != 0)
+            rc = 1;
+        if (run_section1_intrinsics_for_family(section1_mtlb_bytes, CHIP_GFX1201, "gfx1201") != 0)
+            rc = 1;
+        glsl_type_singleton_decref();
+
+        if (rc == 0)
+            std::printf("ALL SECTION-1 INTRINSICS AIR->NIR->ACO GFX1200/GFX1201 TESTS PASSED!\n");
+        return rc;
     }
 
     std::vector<uint8_t> raw_bc;
@@ -653,7 +835,7 @@ int main(int argc, char **argv) {
     }
 
     const std::vector<uint8_t> mtlb_bytes = build_mtlb_archive(
-        {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel"}, raw_bc);
+        {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel", "texture_feedback"}, raw_bc);
 
     glsl_type_singleton_init_or_ref();
 
