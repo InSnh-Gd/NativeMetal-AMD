@@ -416,7 +416,7 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                                 }
                                 if (!lookup_ptr_bases(rvid, ret_bases)) {
                                     return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                "helper pointer return exceeds 16 distinct storage bases");
+                                                "helper pointer return exceeds max distinct storage bases");
                                 }
                                 if (is_vid_maybe_null(rvid)) ret_slot.has_null_state = true;
                             }
@@ -443,7 +443,7 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                                         bool dummy = false;
                                         if (!merge_pre_summary(merged_ret_fields[path], sum, dummy, true)) {
                                             return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "helper aggregate pointer return exceeds 16 distinct storage bases");
+                                                        "helper aggregate pointer return exceeds max distinct storage bases");
                                         }
                                     }
                                 }

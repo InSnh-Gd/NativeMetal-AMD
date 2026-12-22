@@ -654,6 +654,155 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
         }
 
+        // Metal simdgroup_event & cooperative simdgroup_async_copy_2d:
+        // Lowered synchronously via a real 32-lane cooperative 2D tile copy +
+        // subgroup memory/execution barrier, preserving real null/non-null event state.
+        if (op == "air.get_null_simdgroup_event") {
+            handled = true;
+            meta_.uses_subgroups = true;
+            out.is_ptr = true;
+            out.ptr.kind = PtrKind::PredicatedOff;
+            out.ptr.is_null_tex = true;
+            out.ptr.null_tex_cond = nir_imm_bool(&b_, true);
+            return true;
+        }
+        if (op == "air.is_null_simdgroup_event") {
+            handled = true;
+            meta_.uses_subgroups = true;
+            if (args.empty() || !args[0].is_ptr) {
+                return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing event pointer");
+            }
+            out.ssa = eval_ptr_null_flag_rec(args[0].ptr);
+            return true;
+        }
+        if (op == "air.wait_simdgroup_events") {
+            handled = true;
+            meta_.uses_subgroups = true;
+            struct _nir_barrier_indices bi{};
+            bi.execution_scope = SCOPE_SUBGROUP;
+            bi.memory_scope = SCOPE_SUBGROUP;
+            bi.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+            bi.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_global);
+            _nir_build_barrier(&b_, bi);
+            return true;
+        }
+        if (starts_with(op, "air.simdgroup_async_copy_2d")) {
+            handled = true;
+            meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
+            if (args.size() < 12 || !args[2].is_ptr || !args[6].is_ptr ||
+                !args[0].ssa || !args[3].ssa || !args[5].ssa ||
+                !args[7].ssa || !args[9].ssa || !args[10].ssa || !args[11].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(simdgroup_async_copy_2d: invalid operands in " + name + ")");
+            }
+            uint64_t eb64 = 0u;
+            if (!eval_const_u64(args[0].ssa, eb64) ||
+                !(eb64 == 1u || eb64 == 2u || eb64 == 4u || eb64 == 8u || eb64 == 16u)) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(simdgroup_async_copy_2d: unsupported elem_size in " + name + ")");
+            }
+            const unsigned eb = static_cast<unsigned>(eb64);
+            const unsigned nc = (eb >= 8u) ? (eb / 4u) : 1u;
+            const unsigned bs = (eb >= 4u) ? 32u : (eb * 8u);
+            const unsigned wmask = (1u << nc) - 1u;
+
+            const PointerRef &dst_ptr = args[2].ptr;
+            const PointerRef &src_ptr = args[6].ptr;
+            const bool dst_tg = (dst_ptr.kind == PtrKind::ThreadgroupBuffer);
+            const bool src_tg = (src_ptr.kind == PtrKind::ThreadgroupBuffer);
+            nir_def *dst_tg_base = dst_tg
+                ? threadgroup_offset(dst_ptr, dst_ptr.byte_offset ? as_u32(dst_ptr.byte_offset) : nir_imm_int(&b_, 0))
+                : nullptr;
+            nir_def *src_tg_base = src_tg
+                ? threadgroup_offset(src_ptr, src_ptr.byte_offset ? as_u32(src_ptr.byte_offset) : nir_imm_int(&b_, 0))
+                : nullptr;
+            nir_def *dst_va = dst_tg ? nullptr : materialize_buffer_va(dst_ptr);
+            nir_def *src_va = src_tg ? nullptr : materialize_buffer_va(src_ptr);
+            if ((!dst_tg && !dst_va) || (!src_tg && !src_va)) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(simdgroup_async_copy_2d: non-global/non-threadgroup pointer in " + name + ")");
+            }
+            if (dst_tg || src_tg) meta_.uses_shared_mem = true;
+
+            nir_def *dst_stride = as_u32(args[3].ssa);
+            nir_def *dst_cols = as_u32(args[5].ssa->num_components >= 1 ? nir_channel(&b_, args[5].ssa, 0) : args[5].ssa);
+            nir_def *dst_rows = as_u32(args[5].ssa->num_components >= 2 ? nir_channel(&b_, args[5].ssa, 1) : nir_imm_int(&b_, 1));
+            nir_def *src_stride = as_u32(args[7].ssa);
+            nir_def *src_cols = as_u32(args[9].ssa->num_components >= 1 ? nir_channel(&b_, args[9].ssa, 0) : args[9].ssa);
+            nir_def *src_rows = as_u32(args[9].ssa->num_components >= 2 ? nir_channel(&b_, args[9].ssa, 1) : nir_imm_int(&b_, 1));
+            nir_def *ox = as_u32(args[10].ssa->num_components >= 1 ? nir_channel(&b_, args[10].ssa, 0) : args[10].ssa);
+            nir_def *oy = as_u32(args[10].ssa->num_components >= 2 ? nir_channel(&b_, args[10].ssa, 1) : nir_imm_int(&b_, 0));
+            nir_def *clamp_edge = nir_ine_imm(&b_, as_u32(args[11].ssa), 0);
+
+            nir_def *total = nir_imul(&b_, dst_cols, dst_rows);
+            nir_def *lane = nir_load_subgroup_invocation(&b_);
+            nir_def *valid_dims = nir_iand(&b_, nir_ugt_imm(&b_, dst_cols, 0), nir_ugt_imm(&b_, total, 0));
+            nir_if *if_dims = nir_push_if(&b_, valid_dims);
+            {
+                nir_variable *idx_var = create_temp_var(glsl_uint_type(), "sg_ac2d_idx");
+                nir_store_var(&b_, idx_var, lane, 1);
+                nir_push_loop(&b_);
+                {
+                    nir_def *idx = nir_load_var(&b_, idx_var);
+                    nir_push_if(&b_, nir_uge(&b_, idx, total));
+                    nir_jump(&b_, nir_jump_break);
+                    nir_pop_if(&b_, nullptr);
+
+                    nir_def *r = nir_udiv(&b_, idx, dst_cols);
+                    nir_def *c = nir_umod(&b_, idx, dst_cols);
+                    nir_def *src_nonempty = nir_iand(&b_, nir_ugt_imm(&b_, src_rows, 0),
+                                                     nir_ugt_imm(&b_, src_cols, 0));
+                    nir_def *in_src = nir_iand(&b_, nir_ult(&b_, r, src_rows), nir_ult(&b_, c, src_cols));
+                    nir_def *do_load = nir_iand(&b_, src_nonempty, nir_ior(&b_, in_src, clamp_edge));
+
+                    nir_def *rr = nir_bcsel(&b_, in_src, r,
+                                            nir_umin(&b_, r, nir_iadd_imm(&b_, src_rows, -1)));
+                    nir_def *cc = nir_bcsel(&b_, in_src, c,
+                                            nir_umin(&b_, c, nir_iadd_imm(&b_, src_cols, -1)));
+                    nir_def *src_elem = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, oy, rr), src_stride),
+                                                 nir_iadd(&b_, ox, cc));
+                    nir_def *src_off = nir_imul_imm(&b_, src_elem, static_cast<int>(eb));
+
+                    nir_def *zero_v = nir_imm_zero(&b_, nc, bs);
+                    nir_if *if_ld = nir_push_if(&b_, do_load);
+                    nir_def *loaded = src_tg
+                        ? nir_load_shared(&b_, nc, bs, nir_iadd(&b_, src_tg_base, src_off), .align_mul = eb)
+                        : nir_load_global(&b_, nc, bs, nir_iadd(&b_, src_va, nir_u2u64(&b_, src_off)),
+                                          .access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE),
+                                          .align_mul = eb);
+                    nir_pop_if(&b_, if_ld);
+                    nir_def *val = nir_if_phi(&b_, loaded, zero_v);
+
+                    nir_def *dst_elem = nir_iadd(&b_, nir_imul(&b_, r, dst_stride), c);
+                    nir_def *dst_off = nir_imul_imm(&b_, dst_elem, static_cast<int>(eb));
+                    if (dst_tg) {
+                        nir_store_shared(&b_, val, nir_iadd(&b_, dst_tg_base, dst_off),
+                                         .write_mask = wmask, .align_mul = eb);
+                    } else {
+                        nir_store_global(&b_, val, nir_iadd(&b_, dst_va, nir_u2u64(&b_, dst_off)),
+                                         .write_mask = wmask, .align_mul = eb);
+                    }
+                    nir_store_var(&b_, idx_var, nir_iadd_imm(&b_, idx, 32), 1);
+                }
+                nir_pop_loop(&b_, nullptr);
+            }
+            nir_pop_if(&b_, if_dims);
+
+            struct _nir_barrier_indices bi{};
+            bi.execution_scope = SCOPE_SUBGROUP;
+            bi.memory_scope = SCOPE_SUBGROUP;
+            bi.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+            bi.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_global);
+            _nir_build_barrier(&b_, bi);
+
+            out.is_ptr = true;
+            out.ptr.kind = PtrKind::PredicatedOff;
+            out.ptr.is_null_tex = false;
+            out.ptr.null_tex_cond = nir_imm_bool(&b_, false);
+            return true;
+        }
+
         // Native AIR strided tensor element address:
         // @air.get_data_pointer_typed_global_tensor.s.i32.global(tensor_desc, rank, coords, slice)
         // The descriptor stores native row-major axes (reversed vs Metal's innermost-first coords),

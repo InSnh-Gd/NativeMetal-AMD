@@ -574,27 +574,42 @@ inline bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
 
 inline bool collect_ptr_active_bases(const PointerRef &p,
                                      std::vector<PointerRef> &out,
-                                     size_t max_bases = 64u,
-                                     int depth = 0) {
-    if (depth > 32) return false;
-    if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return true;
-    if (p.kind == PtrKind::Selected) {
-        if (p.sel_true && !collect_ptr_active_bases(*p.sel_true, out, max_bases, depth + 1)) return false;
-        if (p.sel_false && !collect_ptr_active_bases(*p.sel_false, out, max_bases, depth + 1)) return false;
-        return true;
+                                     size_t max_bases = 256u,
+                                     int /*depth*/ = 0) {
+    /* Iterative worklist traversal handles deep Select chains (e.g. >32 chained
+     * selects over a small set of real storage bases) without false depth caps
+     * or exponential revisiting of shared DAG nodes. */
+    std::vector<const PointerRef *> stack;
+    std::unordered_set<const PointerRef *> visited;
+    stack.push_back(&p);
+    while (!stack.empty()) {
+        const PointerRef *cur = stack.back();
+        stack.pop_back();
+        if (!cur || !visited.insert(cur).second) continue;
+        if (cur->kind == PtrKind::Invalid || cur->kind == PtrKind::PredicatedOff) continue;
+        if (cur->kind == PtrKind::Selected) {
+            if (cur->sel_false) stack.push_back(cur->sel_false.get());
+            if (cur->sel_true) stack.push_back(cur->sel_true.get());
+            continue;
+        }
+        if (cur->kind == PtrKind::Texture && cur->is_null_tex) continue;
+        bool found = false;
+        for (const auto &e : out) {
+            if (ptr_same_storage_base(e, *cur)) {
+                found = true;
+                break;
+            }
+        }
+        if (found) continue;
+        if (out.size() >= max_bases) return false;
+        PointerRef leaf = *cur;
+        leaf.byte_offset = nullptr;
+        leaf.null_tex_cond = nullptr;
+        leaf.sel_cond = nullptr;
+        leaf.sel_true.reset();
+        leaf.sel_false.reset();
+        out.push_back(std::move(leaf));
     }
-    if (p.kind == PtrKind::Texture && p.is_null_tex) return true;
-    for (const auto &e : out) {
-        if (ptr_same_storage_base(e, p)) return true;
-    }
-    if (out.size() >= max_bases) return false;
-    PointerRef leaf = p;
-    leaf.byte_offset = nullptr;
-    leaf.null_tex_cond = nullptr;
-    leaf.sel_cond = nullptr;
-    leaf.sel_true.reset();
-    leaf.sel_false.reset();
-    out.push_back(std::move(leaf));
     return true;
 }
 

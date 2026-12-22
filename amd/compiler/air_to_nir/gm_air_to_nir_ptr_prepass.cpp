@@ -580,15 +580,15 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             if (is_ptr_store) {
                                 PrePtrSummary vsum;
                                 if (!build_vid_summary(val_vid, vsum)) {
-                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 16 distinct storage bases");
+                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds max distinct storage bases");
                                 }
                                 bool m = false;
                                 if (!merge_pre_summary(alloca_state.all_summaries[akey], vsum, m)) {
-                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds max distinct storage bases");
                                 }
                                 if (exact_off) {
                                     if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo], vsum, m)) {
-                                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds max distinct storage bases");
                                     }
                                 } else {
                                     if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -601,12 +601,12 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                 for (const auto &[path, fsum] : ait->second) {
                                     bool m = false;
                                     if (!merge_pre_summary(alloca_state.all_summaries[akey], fsum, m)) {
-                                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds max distinct storage bases");
                                     }
                                     uint64_t fbo = 0u;
                                     if (exact_off && compute_agg_path_byte_offset(vtid, path, fbo)) {
                                         if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo + fbo], fsum, m)) {
-                                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds max distinct storage bases");
                                         }
                                     } else {
                                         if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -765,7 +765,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             for (const auto &[path, sum] : src_map) {
                                 bool m = false;
                                 if (!merge_pre_summary(dst_map[path], sum, m, filter_synth)) {
-                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 16 distinct storage bases");
+                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds max distinct storage bases");
                                 }
                                 if (m) changed = true;
                             }
@@ -786,7 +786,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             if (itid < cur_mod_->types.size() && cur_mod_->types[itid].kind == TypeKind::Pointer) {
                                 PrePtrSummary isum;
                                 if (!build_vid_summary(ins_vid, isum)) {
-                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 16 distinct storage bases");
+                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds max distinct storage bases");
                                 }
                                 if (isum.has_tmpl || !isum.bases.empty() || isum.maybe_null) {
                                     next_map[inst.indices] = std::move(isum);
@@ -807,7 +807,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                         std::vector<uint32_t> suf(p.begin() + inst.indices.size(), p.end());
                                         bool m = false;
                                         if (!merge_pre_summary(dst_map[suf], s, m)) {
-                                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 16 distinct storage bases");
+                                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds max distinct storage bases");
                                         }
                                         if (m) changed = true;
                                     }
@@ -862,7 +862,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                         if (src_s) {
                                             bool m = false;
                                             if (!merge_pre_summary(dst_map[path], *src_s, m)) {
-                                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 16 distinct storage bases");
+                                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds max distinct storage bases");
                                             }
                                             if (m) changed = true;
                                         }
@@ -918,14 +918,14 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                     if (inst.kind == InstKind::Gep && !inst.operands.empty()) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
+                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds max distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Cast && !inst.operands.empty() &&
                                (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
+                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds max distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3) {
@@ -934,7 +934,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                         bool hf = lookup_ptr_tmpl(inst.operands[2], fp);
                         if (!lookup_ptr_bases(inst.operands[1], cand_bases) ||
                             !lookup_ptr_bases(inst.operands[2], cand_bases)) {
-                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
+                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds max distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[1]) || is_vid_maybe_null(inst.operands[2])) maybe_null = true;
                         if (ht && hf && tp.kind != PtrKind::Invalid && fp.kind != PtrKind::Invalid &&
@@ -960,7 +960,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                 have_cand = true;
                             }
                             if (!lookup_ptr_bases(inc.val_id, cand_bases)) {
-                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
+                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds max distinct storage bases");
                             }
                             if (is_vid_maybe_null(inc.val_id)) maybe_null = true;
                         }
@@ -968,7 +968,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                         if (auto sit = an.agg_ptr_fields.find(inst.operands[0]); sit != an.agg_ptr_fields.end()) {
                             if (auto fit = sit->second.find(inst.indices); fit != sit->second.end()) {
                                 if (!merge_summary_into_cand(fit->second)) {
-                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 16 distinct storage bases");
+                                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds max distinct storage bases");
                                 }
                             }
                         }
@@ -1237,6 +1237,15 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             cand.is_null_tex = true;
                             have_cand = true;
                             maybe_null = true;
+                        } else if (callee && callee->name == "air.get_null_simdgroup_event") {
+                            cand.kind = PtrKind::PredicatedOff;
+                            cand.is_null_tex = true;
+                            have_cand = true;
+                            maybe_null = true;
+                        } else if (callee && starts_with(callee->name, "air.simdgroup_async_copy_2d")) {
+                            cand.kind = PtrKind::PredicatedOff;
+                            cand.is_null_tex = false;
+                            have_cand = true;
                         } else if (callee && (callee->name == "air.get_function_pointer_visible_function_table" ||
                                               callee->name == "air.visible_function_table_get_function_pointer") &&
                                    !inst.operands.empty()) {
@@ -1287,13 +1296,13 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                         for (const auto &b : bit->second) {
                                             if (!is_synth_local_alloca(b) && !collect_ptr_active_bases(b, rsum.bases)) {
                                                 return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                            "internal call pointer return exceeds 16 distinct storage bases");
+                                                            "internal call pointer return exceeds max distinct storage bases");
                                             }
                                         }
                                     } else if (rsum.has_tmpl && !is_synth_local_alloca(rsum.tmpl)) {
                                         if (!collect_ptr_active_bases(rsum.tmpl, rsum.bases)) {
                                             return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                        "internal call pointer return exceeds 16 distinct storage bases");
+                                                        "internal call pointer return exceeds max distinct storage bases");
                                         }
                                     }
                                     if (sub_an.ptr_maybe_null.count(rvid)) {
@@ -1309,7 +1318,7 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                                     }
                                     if (!merge_summary_into_cand(rsum, true)) {
                                         return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                                    "internal call pointer return exceeds 16 distinct storage bases");
+                                                    "internal call pointer return exceeds max distinct storage bases");
                                     }
                                 }
                             }
