@@ -172,6 +172,7 @@ struct PointerRef {
     nir_variable *rq_var = nullptr;            // Opaque ray query nir_var_shader_temp (data.ray_query = true)
     nir_variable *rq_motion_time_var = nullptr;// Optional f32 motion time sidecar variable
     nir_variable *rq_curve_param_var = nullptr;// Optional f32 curve parameter sidecar variable
+    bool rq_has_sidecar_curve_param = false;   // True iff a sidecar curve intersection actually stored into rq_curve_param_var
     uint32_t rt_table_slot_count = 0;          // Runtime slot count for IFT/VFT indirect call bounds clamp
     bool rt_is_ift = false;                    // True for IFT dispatch, false for VFT dispatch
 };
@@ -1265,6 +1266,24 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                                    const std::vector<AirVal> &cargs, AirVal &out_ret);
     nir_def *load_stage_table_slot_va(uint32_t slot);
     nir_def *load_vft_remap_target_id(uint32_t loc, nir_def *slot_idx);
+    void emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
+                                         nir_def *prim_id,
+                                         nir_def *ro,
+                                         nir_def *rd,
+                                         nir_def *tmin,
+                                         nir_def *tmax_cur,
+                                         nir_def *&out_hit,
+                                         nir_def *&out_t,
+                                         nir_def *&out_u);
+    void emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
+                                          nir_def *prim_id,
+                                          nir_def *ro,
+                                          nir_def *rd,
+                                          nir_def *tmin,
+                                          nir_def *tmax_cur,
+                                          nir_def *motion_time,
+                                          nir_def *&out_hit,
+                                          nir_def *&out_t);
     uint32_t rt_indirect_call_counter_ = 0;
 
     bool emit_stage_outputs(const AirVal &ret_val) {

@@ -13,6 +13,7 @@ target triple = "air64-apple-macosx15.0.0"
 ; Ray query & intersector intrinsics
 declare ptr @air.ray_query_create() local_unnamed_addr
 declare ptr @air.ray_query_create.bounding_box() local_unnamed_addr
+declare ptr @air.ray_query_create.curve() local_unnamed_addr
 declare ptr @air.ray_query_create.curve.motion() local_unnamed_addr
 declare ptr @air.ray_query_create.multi_level() local_unnamed_addr
 declare void @air.ray_initialize(ptr, ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float) local_unnamed_addr
@@ -40,6 +41,9 @@ declare <3 x float> @air.intersect_get_object_ray_direction(ptr) local_unnamed_a
 declare float @air.intersect_get_curve_parameter(ptr) local_unnamed_addr
 declare <4 x float> @air.intersector_intersect_motion_curve(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, float) local_unnamed_addr
 declare <4 x float> @air.intersector_intersect(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, ptr addrspace(1)) local_unnamed_addr
+declare <4 x float> @air.intersector_intersect_curve_ift(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, ptr addrspace(1)) local_unnamed_addr
+declare <4 x float> @air.intersector_intersect_motion(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, float)
+declare <4 x float> @air.intersector_intersect_motion_ift(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, float, ptr addrspace(1)) local_unnamed_addr
 
 ; Acceleration structure & IFT/VFT intrinsics
 declare i1 @air.acceleration_structure_is_null(ptr addrspace(1)) local_unnamed_addr
@@ -381,12 +385,60 @@ entry:
   ret void
 }
 
+; 12. RT04: Curve sidecar + curve_parameter IFT & Motion sidecar (consumes motion_time)
+define i1 @ift_curve_filter(float %u) local_unnamed_addr {
+entry:
+  %ok = fcmp oge float %u, 0.5
+  ret i1 %ok
+}
+
+define void @rt_curve_sidecar_ift(ptr addrspace(1) %accel, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %hit4 = call <4 x float> @air.intersector_intersect_curve_ift(ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float -3.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float 1.0>, float 100.0, ptr addrspace(1) %ift)
+  %d = extractelement <4 x float> %hit4, i32 1
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %d, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_motion_sidecar_query(ptr addrspace(1) %accel, ptr addrspace(1) readonly %time_buf, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %t_ptr = getelementptr inbounds float, ptr addrspace(1) %time_buf, i32 %tid
+  %mt = load float, ptr addrspace(1) %t_ptr, align 4
+  %hit4 = call <4 x float> @air.intersector_intersect_motion(ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float -3.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float 1.0>, float 100.0, float %mt)
+  %d = extractelement <4 x float> %hit4, i32 1
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %d, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_motion_sidecar_ift(ptr addrspace(1) %accel, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %hit4 = call <4 x float> @air.intersector_intersect_motion_ift(ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float -3.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float 1.0>, float 100.0, float 0.5, ptr addrspace(1) %ift)
+  %d = extractelement <4 x float> %hit4, i32 1
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %d, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_curve_twophase_param(ptr addrspace(1) %accel, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %rq = call ptr @air.ray_query_create.curve()
+  call void @air.ray_initialize(ptr %rq, ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float -3.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float 1.0>, float 100.0)
+  %cont = call i1 @air.ray_proceed(ptr %rq)
+  %u = call float @air.intersect_get_curve_parameter(ptr %rq)
+  %res = select i1 %cont, float %u, float 0.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %res, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
-!air.intersection = !{!140, !150}
+!air.intersection = !{!140, !150, !180}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -473,3 +525,17 @@ entry:
 !152 = !{!154}
 !153 = !{!"air.intersection_tags", !"triangle", !"triangle_data", !"instancing"}
 !154 = !{i32 0, !"air.barycentric_coord", !"air.arg_type_name", !"float2"}
+
+; 12. RT04: Curve sidecar + IFT and Motion sidecar metadata
+!160 = !{ptr @rt_curve_sidecar_ift, !11, !51, !16}
+
+!170 = !{ptr @rt_motion_sidecar_query, !11, !171, !16}
+!171 = !{!52, !172, !54, !55}
+!172 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}
+
+!180 = !{ptr @ift_curve_filter, !151, !181, !182}
+!181 = !{!183}
+!182 = !{!"air.intersection_tags", !"curve", !"curve_data", !"instancing"}
+!183 = !{i32 0, !"air.curve_parameter", !"air.arg_type_name", !"float"}
+!190 = !{ptr @rt_motion_sidecar_ift, !11, !51, !16}
+!200 = !{ptr @rt_curve_twophase_param, !11, !12, !16}

@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_shadow_fs = find_entry(*mod, "shadow_fs");
     const AirEntryPointMeta *ep_ift_remap = find_entry(*mod, "rt_ift_intersector_remap");
     const AirEntryPointMeta *ep_ift_remap_bad = find_entry(*mod, "rt_ift_remap_bad_slot");
+    const AirEntryPointMeta *ep_curve_sc = find_entry(*mod, "rt_curve_sidecar_ift");
+    const AirEntryPointMeta *ep_motion_sc = find_entry(*mod, "rt_motion_sidecar_query");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -589,6 +591,201 @@ int main(int argc, char **argv) {
                 check(nout.status == GM_AIR_ERR_BUDGET_EXCEEDED && !nout.nir,
                       (std::string(fam_tag) + ": IFT remap rejects location_index >= 31").c_str(),
                       nout.error_detail);
+            }
+        }
+
+        /* 6f. RT04: Curves ('RTCV', 80B seg) & Motion ('RTMG', motion_time live) sidecar analytic intersection */
+        {
+            check(ep_curve_sc != nullptr && ep_motion_sc != nullptr,
+                  (std::string(fam_tag) + ": RT04 sidecar fixture entries present").c_str());
+            if (ep_curve_sc) {
+                GmAirLinkedFunctionTarget tc;
+                tc.module = mod;
+                tc.entry_name = "ift_curve_filter";
+                GmAirLoweringOptions copts_rt;
+                copts_rt.intersection_function_tables[1u] = {tc};
+                copts_rt.rt_ift_use_remap_table = true;
+                copts_rt.rt_enable_sidecar_curves_motion = true;
+                copts_rt.rt_sidecar_slot = 5u;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_curve_sc, copts_rt);
+
+                bool saw_rtcv_magic = false;
+                bool saw_seg_stride_80 = false;
+                bool saw_gen = false;
+                bool saw_curve_cmp = false; /* fge(u, 0.5) from inlined ift_curve_filter */
+                if (nout.nir) {
+                    nir_foreach_function_impl (impl, nout.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (instr, blk) {
+                                if (instr->type == nir_instr_type_intrinsic) {
+                                    auto *intr = nir_instr_as_intrinsic(instr);
+                                    if (intr->intrinsic == nir_intrinsic_rq_generate_intersection)
+                                        saw_gen = true;
+                                } else if (instr->type == nir_instr_type_load_const) {
+                                    auto *lc = nir_instr_as_load_const(instr);
+                                    if (lc->def.num_components == 1) {
+                                        if (lc->def.bit_size == 32 &&
+                                            lc->value[0].u32 == kGmNativeRtCurveMetaMagic)
+                                            saw_rtcv_magic = true;
+                                        if ((lc->def.bit_size == 32 && lc->value[0].u32 == kGmNativeRtCurveSegGpuBytes) ||
+                                            (lc->def.bit_size == 64 && lc->value[0].u64 == kGmNativeRtCurveSegGpuBytes))
+                                            saw_seg_stride_80 = true;
+                                    }
+                                } else if (instr->type == nir_instr_type_alu) {
+                                    auto *alu = nir_instr_as_alu(instr);
+                                    if (alu->op == nir_op_fge) saw_curve_cmp = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                const uint32_t gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          saw_rtcv_magic && saw_seg_stride_80 && saw_gen && saw_curve_cmp &&
+                          gloads >= 6u && nout.meta.rt_uses_curve && nout.meta.rt_uses_ift,
+                      (std::string(fam_tag) + ": RT04 curve sidecar NIR ('RTCV', 80B seg, curve_parameter IFT)").c_str(),
+                      "rtcv=" + std::to_string(saw_rtcv_magic) + " s80=" + std::to_string(saw_seg_stride_80) +
+                          " gen=" + std::to_string(saw_gen) + " cmp=" + std::to_string(saw_curve_cmp) +
+                          " gloads=" + std::to_string(gloads) + " err=" + nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                          (std::string(fam_tag) + ": RT04 curve sidecar compiles cleanly to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+            if (ep_motion_sc) {
+                GmAirLoweringOptions mopts_rt;
+                mopts_rt.rt_enable_sidecar_curves_motion = true;
+                mopts_rt.rt_sidecar_slot = 6u;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_motion_sc, mopts_rt);
+
+                bool saw_rtmg_magic = false;
+                bool saw_tri_stride_36 = false;
+                bool saw_aabb_stride_24 = false;
+                bool saw_gen = false;
+                bool saw_motion_eval_floor = false;
+                bool saw_time_buf_to_motion_eval = false;
+                if (nout.nir) {
+                    /* Verify time_buf load genuinely feeds motion_time_eval (fclamp/ffloor)
+                     * and is not dead-eliminated or confused with Stage Table load_ubo. */
+                    auto def_feeds_fmin_fmax_or_cmp = [](nir_def *d) -> bool {
+                        if (!d) return false;
+                        nir_foreach_use (use, d) {
+                            nir_instr *ui = nir_src_use_instr(use);
+                            if (ui->type == nir_instr_type_alu) {
+                                nir_op op = nir_instr_as_alu(ui)->op;
+                                if (op == nir_op_fmin || op == nir_op_fmax ||
+                                    op == nir_op_flt || op == nir_op_fge ||
+                                    op == nir_op_iand || op == nir_op_ffloor)
+                                    return true;
+                            }
+                        }
+                        return false;
+                    };
+                    uint32_t gload_count = 0u;
+                    nir_foreach_function_impl (impl, nout.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (instr, blk) {
+                                if (instr->type == nir_instr_type_intrinsic) {
+                                    auto *intr = nir_instr_as_intrinsic(instr);
+                                    if (intr->intrinsic == nir_intrinsic_rq_generate_intersection)
+                                        saw_gen = true;
+                                    if (intr->intrinsic == nir_intrinsic_load_global) {
+                                        ++gload_count;
+                                        if (def_feeds_fmin_fmax_or_cmp(&intr->def))
+                                            saw_time_buf_to_motion_eval = true;
+                                    }
+                                    if (intr->intrinsic == nir_intrinsic_load_ssbo &&
+                                        def_feeds_fmin_fmax_or_cmp(&intr->def)) {
+                                        saw_time_buf_to_motion_eval = true;
+                                    }
+                                } else if (instr->type == nir_instr_type_alu) {
+                                    auto *alu = nir_instr_as_alu(instr);
+                                    if (alu->op == nir_op_ffloor) saw_motion_eval_floor = true;
+                                } else if (instr->type == nir_instr_type_load_const) {
+                                    auto *lc = nir_instr_as_load_const(instr);
+                                    if (lc->def.bit_size == 32 && lc->def.num_components == 1) {
+                                        if (lc->value[0].u32 == kGmNativeRtMotionGeomMagic)
+                                            saw_rtmg_magic = true;
+                                        if (lc->value[0].u32 == kGmNativeRtMotionTriStrideBytes)
+                                            saw_tri_stride_36 = true;
+                                        if (lc->value[0].u32 == kGmNativeRtMotionAabbStrideBytes)
+                                            saw_aabb_stride_24 = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check(nout.status == GM_AIR_OK && saw_rtmg_magic && saw_tri_stride_36 &&
+                              saw_aabb_stride_24 && saw_gen && saw_motion_eval_floor &&
+                              saw_time_buf_to_motion_eval && gload_count >= 6u &&
+                              nout.meta.rt_uses_motion,
+                          (std::string(fam_tag) + ": RT04 motion sidecar NIR ('RTMG', 36B/24B strides, live motion_time_eval)").c_str(),
+                          "rtmg=" + std::to_string(saw_rtmg_magic) + " s36=" + std::to_string(saw_tri_stride_36) +
+                              " s24=" + std::to_string(saw_aabb_stride_24) + " gen=" + std::to_string(saw_gen) +
+                              " flr=" + std::to_string(saw_motion_eval_floor) +
+                              " mt=" + std::to_string(saw_time_buf_to_motion_eval) +
+                              " gloads=" + std::to_string(gload_count) + " err=" + nout.error_detail);
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                          (std::string(fam_tag) + ": RT04 motion sidecar compiles cleanly to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                } else {
+                    check(false, (std::string(fam_tag) + ": RT04 motion sidecar NIR failed").c_str(),
+                          nout.error_detail);
+                }
+
+                /* Fail-closed: rt_sidecar_slot >= 31 rejected */
+                GmAirLoweringOptions bad_slot;
+                bad_slot.rt_enable_sidecar_curves_motion = true;
+                bad_slot.rt_sidecar_slot = 31u;
+                GmAirNirOutput bout = lower_air_to_nir(copts, *mod, *ep_motion_sc, bad_slot);
+                check(bout.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bout.nir,
+                      (std::string(fam_tag) + ": RT04 sidecar rejects rt_sidecar_slot >= 31").c_str(),
+                      bout.error_detail);
+
+                /* Fail-closed: combined curve+motion intersector under sidecar rejected */
+                GmAirLoweringOptions cm_opts;
+                cm_opts.rt_enable_sidecar_curves_motion = true;
+                cm_opts.rt_sidecar_slot = 6u;
+                GmAirNirOutput cmout = lower_air_to_nir(copts, *mod, *ep_curve, cm_opts);
+                check(cmout.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !cmout.nir,
+                      (std::string(fam_tag) + ": RT04 sidecar rejects combined curve+motion").c_str(),
+                      cmout.error_detail);
+
+                /* Fail-closed: motion intersector + IFT remap under sidecar rejected */
+                const AirEntryPointMeta *ep_mot_ift = find_entry(*mod, "rt_motion_sidecar_ift");
+                check(ep_mot_ift != nullptr, (std::string(fam_tag) + ": rt_motion_sidecar_ift entry present").c_str());
+                if (ep_mot_ift) {
+                    GmAirLoweringOptions mi_opts;
+                    mi_opts.rt_enable_sidecar_curves_motion = true;
+                    mi_opts.rt_sidecar_slot = 6u;
+                    mi_opts.rt_ift_use_remap_table = true;
+                    GmAirNirOutput miout = lower_air_to_nir(copts, *mod, *ep_mot_ift, mi_opts);
+                    check(miout.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !miout.nir,
+                          (std::string(fam_tag) + ": RT04 sidecar rejects motion+IFT remap").c_str(),
+                          miout.error_detail);
+                }
+
+                /* Fail-closed: two-phase get_curve_parameter without sidecar store rejected */
+                const AirEntryPointMeta *ep_cv_2p = find_entry(*mod, "rt_curve_twophase_param");
+                check(ep_cv_2p != nullptr, (std::string(fam_tag) + ": rt_curve_twophase_param entry present").c_str());
+                if (ep_cv_2p) {
+                    GmAirLoweringOptions tp_opts;
+                    tp_opts.rt_enable_sidecar_curves_motion = true;
+                    tp_opts.rt_sidecar_slot = 5u;
+                    GmAirNirOutput tpout = lower_air_to_nir(copts, *mod, *ep_cv_2p, tp_opts);
+                    check(tpout.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !tpout.nir,
+                          (std::string(fam_tag) + ": RT04 sidecar rejects two-phase get_curve_parameter without store").c_str(),
+                          tpout.error_detail);
+                }
             }
         }
     }

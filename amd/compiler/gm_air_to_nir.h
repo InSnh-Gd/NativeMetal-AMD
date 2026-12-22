@@ -160,6 +160,17 @@ inline constexpr uint32_t kGmNativeVftRemapMagic = 0x54465647u; /* "GVFT" LE */
 inline constexpr uint32_t kGmNativeVftEmptySlot = 0xFFFFFFFFu;
 inline constexpr uint32_t kGmNativeIftOpaqueTriSlot = 0xFFFFFFFEu; /* Opaque triangle override sentinel */
 inline constexpr uint32_t kGmNativeVftRemapHeaderBytes = 8u;
+/* RT04 sidecar ABI constants (exact match to garnet_rt_curves.h / garnet_rt_motion.h). */
+inline constexpr uint32_t kGmNativeRtCurveMetaMagic = 0x52544356u;  /* 'RTCV' */
+inline constexpr uint32_t kGmNativeRtCurveMetaHeaderBytes = 48u;
+inline constexpr uint32_t kGmNativeRtCurveSegGpuBytes = 80u;      /* b[4][4]@0, t0@64, t1@68, seg_id@72, geom_idx@76 */
+inline constexpr uint32_t kGmNativeRtMotionGeomMagic = 0x52544D47u; /* 'RTMG' */
+inline constexpr uint32_t kGmNativeRtMotionGeomHeaderBytes = 48u;
+inline constexpr uint32_t kGmNativeRtMotionTriStrideBytes = 36u;
+inline constexpr uint32_t kGmNativeRtMotionAabbStrideBytes = 24u;
+inline constexpr uint32_t kGmNativeRtMotionTlasMagic = 0x52544D54u; /* 'RTMT' */
+inline constexpr uint32_t kGmNativeRtMotionTlasHeaderBytes = 32u;
+inline constexpr uint32_t kGmNativeRtMotionTlasInstBytes = 64u;
 
 struct GmAirBinding {
     uint32_t kind = GM_AIR_BIND_BUFFER_DEVICE;
@@ -300,6 +311,9 @@ struct GmAirLoweringOptions {
     bool rt_force_indirect_vft = false;
     bool rt_vft_use_remap_table = false;
     bool rt_ift_use_remap_table = false;
+    // RT04 GPU-side sidecar analytic curves & motion-blur intersection (default off).
+    bool rt_enable_sidecar_curves_motion = false;
+    uint32_t rt_sidecar_slot = UINT32_MAX;
     std::unordered_map<std::string, GmAirStitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0;
