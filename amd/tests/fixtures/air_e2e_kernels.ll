@@ -210,9 +210,52 @@ entry:
   ret void
 }
 
+; Wide-vector (<64 x float>) regression kernel: load, insertelement, shufflevector,
+; cross-branch PHI, loop spill across basic blocks, extractelement, and store.
+define void @wide_vec64_phi_spill_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %base = load <64 x float>, ptr addrspace(1) %in, align 4
+  %even = and i32 %tid, 1
+  %cond = icmp eq i32 %even, 0
+  br i1 %cond, label %then_bb, label %else_bb
+
+then_bb:
+  %ins_a = insertelement <64 x float> %base, float 2.0, i32 7
+  br label %merge_bb
+
+else_bb:
+  %shuf_b = shufflevector <64 x float> %base, <64 x float> zeroinitializer, <64 x i32> <i32 63, i32 62, i32 61, i32 60, i32 59, i32 58, i32 57, i32 56, i32 55, i32 54, i32 53, i32 52, i32 51, i32 50, i32 49, i32 48, i32 47, i32 46, i32 45, i32 44, i32 43, i32 42, i32 41, i32 40, i32 39, i32 38, i32 37, i32 36, i32 35, i32 34, i32 33, i32 32, i32 31, i32 30, i32 29, i32 28, i32 27, i32 26, i32 25, i32 24, i32 23, i32 22, i32 21, i32 20, i32 19, i32 18, i32 17, i32 16, i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>
+  br label %merge_bb
+
+merge_bb:
+  %merged = phi <64 x float> [ %ins_a, %then_bb ], [ %shuf_b, %else_bb ]
+  br label %loop_hdr
+
+loop_hdr:
+  %i = phi i32 [ 0, %merge_bb ], [ %i_next, %loop_body ]
+  %acc = phi float [ 0.0, %merge_bb ], [ %acc_next, %loop_body ]
+  %go = icmp ult i32 %i, 4
+  br i1 %go, label %loop_body, label %exit_bb
+
+loop_body:
+  %ev = extractelement <64 x float> %merged, i32 %i
+  %acc_next = fadd float %acc, %ev
+  %i_next = add i32 %i, 1
+  br label %loop_hdr
+
+exit_bb:
+  %v0 = extractelement <64 x float> %merged, i32 0
+  %v7 = extractelement <64 x float> %merged, i32 7
+  %s0 = fadd float %acc, %v0
+  %s1 = fadd float %s0, %v7
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %tid
+  store float %s1, ptr addrspace(1) %p, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -282,3 +325,10 @@ entry:
 !82 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"in"}
 !83 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
 !84 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; wide_vec64_phi_spill_kernel metadata
+!90 = !{ptr @wide_vec64_phi_spill_kernel, !11, !91, !17}
+!91 = !{!92, !93, !94}
+!92 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
+!93 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!94 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

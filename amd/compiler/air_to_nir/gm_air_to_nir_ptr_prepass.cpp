@@ -30,7 +30,8 @@ bool AirToNirLowerer::create_spill_slot_rec(uint32_t tid, const char *prefix, Sp
             }
             return true;
         }
-        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= 256) {
+        if ((t.kind == TypeKind::Array && t.count > 0 && t.count <= 256) ||
+            is_wide_vector_type(tid)) {
             out.is_agg = true;
             out.agg_children.resize(static_cast<size_t>(t.count));
             for (size_t ei = 0; ei < static_cast<size_t>(t.count); ++ei) {

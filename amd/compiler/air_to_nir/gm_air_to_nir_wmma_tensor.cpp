@@ -441,11 +441,16 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             };
 
             if ((starts_with(op, "air.simdgroup_matrix_8x8_init_filled.") ||
-                 starts_with(op, "air.simdgroup_matrix_8x8_init_diagonal.")) &&
+                 starts_with(op, "air.simdgroup_matrix_8x8_init_diagonal.") ||
+                 starts_with(op, "air.simdgroup_matrix_8x8_init_diag.")) &&
                 args.size() >= 1 && args[0].ssa) {
-                const bool is_diag = starts_with(op, "air.simdgroup_matrix_8x8_init_diagonal.");
-                const char *pfx = is_diag ? "air.simdgroup_matrix_8x8_init_diagonal."
-                                          : "air.simdgroup_matrix_8x8_init_filled.";
+                const bool is_diag = starts_with(op, "air.simdgroup_matrix_8x8_init_diagonal.") ||
+                                     starts_with(op, "air.simdgroup_matrix_8x8_init_diag.");
+                const char *pfx = starts_with(op, "air.simdgroup_matrix_8x8_init_diagonal.")
+                                      ? "air.simdgroup_matrix_8x8_init_diagonal."
+                                      : (starts_with(op, "air.simdgroup_matrix_8x8_init_diag.")
+                                             ? "air.simdgroup_matrix_8x8_init_diag."
+                                             : "air.simdgroup_matrix_8x8_init_filled.");
                 bool is_signed = false;
                 enum glsl_base_type elem = parse_cmat_elem(op, pfx, is_signed);
                 if (elem == GLSL_TYPE_ERROR)

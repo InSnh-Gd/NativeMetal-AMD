@@ -596,8 +596,32 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
             case InstKind::ExtractElement: {
                 AirVal vv = get_val(fn, vals, inst.operands[0]);
                 AirVal iv = get_val(fn, vals, inst.operands[1]);
-                if (!vv.ssa || !iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
+                if (!iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
+                if (vv.is_agg && !vv.agg.empty()) {
+                    if (ic && ic->kind == ValueKind::ConstInt && ic->int_val >= 0 &&
+                        static_cast<size_t>(ic->int_val) < vv.agg.size()) {
+                        res = vv.agg[static_cast<size_t>(ic->int_val)];
+                    } else if (ic && ic->kind == ValueKind::ConstNull) {
+                        res = vv.agg[0];
+                    } else {
+                        nir_def *idx_u = as_u32(iv.ssa);
+                        nir_def *acc = vv.agg.back().ssa;
+                        if (!acc) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing wide-vector lane");
+                        for (size_t k = vv.agg.size() - 1; k > 0; --k) {
+                            const size_t lane = k - 1;
+                            if (!vv.agg[lane].ssa) {
+                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing wide-vector lane");
+                            }
+                            acc = nir_bcsel(&b_, nir_ieq_imm(&b_, idx_u, static_cast<int>(lane)),
+                                            vv.agg[lane].ssa, acc);
+                        }
+                        res.ssa = acc;
+                    }
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
+                if (!vv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
                 if (ic && ic->kind == ValueKind::ConstInt && ic->int_val < vv.ssa->num_components) {
                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
                 } else if (ic && ic->kind == ValueKind::ConstNull) {
@@ -612,8 +636,28 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 AirVal vv = get_val(fn, vals, inst.operands[0]);
                 AirVal ev = get_val(fn, vals, inst.operands[1]);
                 AirVal iv = get_val(fn, vals, inst.operands[2]);
-                if (!vv.ssa || !ev.ssa || !iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
+                if (!ev.ssa || !iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+                if (vv.is_agg && !vv.agg.empty()) {
+                    res.is_agg = true;
+                    res.agg = vv.agg;
+                    if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
+                        const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
+                        if (lane < res.agg.size()) res.agg[lane] = ev;
+                    } else {
+                        nir_def *idx_u = as_u32(iv.ssa);
+                        for (size_t k = 0; k < res.agg.size(); ++k) {
+                            if (!res.agg[k].ssa) {
+                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing wide-vector lane");
+                            }
+                            res.agg[k].ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, idx_u, static_cast<int>(k)),
+                                                       ev.ssa, res.agg[k].ssa);
+                        }
+                    }
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
+                if (!vv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
                     res.ssa = nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane);
@@ -626,16 +670,23 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
             case InstKind::ShuffleVector: {
                 AirVal v1 = get_val(fn, vals, inst.operands[0]);
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
-                if (!v1.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                if (!v1.ssa && !v1.is_agg) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
-                const uint32_t n1 = v1.ssa->num_components;
-                const uint32_t bs = v1.ssa->bit_size;
+                const uint32_t n1 = v1.is_agg ? static_cast<uint32_t>(v1.agg.size()) : v1.ssa->num_components;
+                const uint32_t n2 = v2.is_agg ? static_cast<uint32_t>(v2.agg.size()) : (v2.ssa ? v2.ssa->num_components : 0u);
+                const uint32_t bs = (v1.is_agg && !v1.agg.empty() && v1.agg[0].ssa)
+                                        ? v1.agg[0].ssa->bit_size
+                                        : (v1.ssa ? v1.ssa->bit_size : 32u);
                 uint32_t out_n = 1;
+                uint32_t elem_tid = 0u;
                 if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
                     out_n = static_cast<uint32_t>(cur_mod_->types[inst.type_id].count);
+                    elem_tid = cur_mod_->types[inst.type_id].elem_type;
                 }
-                nir_def *lanes[16];
-                for (uint32_t i = 0; i < out_n && i < 16; ++i) {
+                if (out_n > 256u) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector output width exceeds 256");
+                }
+                auto pick_lane = [&](uint32_t i) -> nir_def * {
                     int64_t idx = 0;
                     bool is_undef = false;
                     if (!mc || mc->kind == ValueKind::ConstNull) {
@@ -650,17 +701,33 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         else if (ec->kind == ValueKind::ConstInt) idx = static_cast<int32_t>(ec->int_val);
                         else is_undef = true;
                     }
-                    if (is_undef || idx < 0) {
-                        lanes[i] = nir_undef(&b_, 1, bs);
-                    } else if (static_cast<uint32_t>(idx) < n1) {
-                        lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx));
-                    } else if (v2.ssa && static_cast<uint32_t>(idx) - n1 < v2.ssa->num_components) {
-                        lanes[i] = nir_channel(&b_, v2.ssa, static_cast<unsigned>(idx) - n1);
-                    } else {
-                        lanes[i] = nir_undef(&b_, 1, bs);
+                    if (is_undef || idx < 0) return nir_undef(&b_, 1, bs);
+                    const uint32_t uidx = static_cast<uint32_t>(idx);
+                    if (uidx < n1) {
+                        if (v1.is_agg) return v1.agg[uidx].ssa ? v1.agg[uidx].ssa : nir_undef(&b_, 1, bs);
+                        return nir_channel(&b_, v1.ssa, uidx);
                     }
+                    if (uidx - n1 < n2) {
+                        const uint32_t j = uidx - n1;
+                        if (v2.is_agg) return v2.agg[j].ssa ? v2.agg[j].ssa : nir_undef(&b_, 1, bs);
+                        if (v2.ssa) return nir_channel(&b_, v2.ssa, j);
+                    }
+                    return nir_undef(&b_, 1, bs);
+                };
+                if (out_n > 16u) {
+                    res.is_agg = true;
+                    res.agg.reserve(out_n);
+                    for (uint32_t i = 0; i < out_n; ++i) {
+                        AirVal lv;
+                        lv.type_id = elem_tid;
+                        lv.ssa = pick_lane(i);
+                        res.agg.push_back(std::move(lv));
+                    }
+                } else {
+                    nir_def *lanes[16];
+                    for (uint32_t i = 0; i < out_n; ++i) lanes[i] = pick_lane(i);
+                    res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
                 }
-                res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
                 vals[inst.value_id] = std::move(res);
                 return true;
             }

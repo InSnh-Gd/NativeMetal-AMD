@@ -368,8 +368,9 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             }
             return true;
         }
-        if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Array &&
-            cur_mod_->types[res_tid].count <= 64u) {
+        if (res_tid < cur_mod_->types.size() &&
+            ((cur_mod_->types[res_tid].kind == TypeKind::Array && cur_mod_->types[res_tid].count <= 64u) ||
+             is_wide_vector_type(res_tid))) {
             out.is_agg = true;
             const AirType &at = cur_mod_->types[res_tid];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
@@ -1068,7 +1069,8 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             }
             return true;
         }
-        if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Array) {
+        if (val.is_agg && val.type_id < cur_mod_->types.size() &&
+            (cur_mod_->types[val.type_id].kind == TypeKind::Array || is_wide_vector_type(val.type_id))) {
             const AirType &at = cur_mod_->types[val.type_id];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
             const uint32_t eal = cur_mod_->type_align_bytes(at.elem_type);

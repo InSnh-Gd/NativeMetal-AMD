@@ -418,6 +418,7 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
         {"simd_fill_u32_kernel", 32u, true, false, false, "bpermute"},
         {"simd_fill_v4f16_kernel", 32u, true, false, false, "bpermute"},
         {"bf16_convert_kernel", 64u, false, false, false, "s_endpgm"},
+        {"wide_vec64_phi_spill_kernel", 64u, false, false, false, "s_endpgm"},
         {"texture_feedback", 64u, false, false, false, "tfe"},
     };
 
@@ -982,7 +983,7 @@ int main(int argc, char **argv) {
     const std::vector<uint8_t> mtlb_bytes = build_mtlb_archive(
         {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel", "texture_feedback",
          "simd_fill_default_width_kernel", "simd_fill_u32_kernel", "simd_fill_v4f16_kernel",
-         "bf16_convert_kernel"}, raw_bc);
+         "bf16_convert_kernel", "wide_vec64_phi_spill_kernel"}, raw_bc);
 
     glsl_type_singleton_init_or_ref();
 

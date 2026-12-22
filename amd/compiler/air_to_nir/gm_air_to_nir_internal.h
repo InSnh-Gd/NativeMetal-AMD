@@ -1004,6 +1004,15 @@ private:
                t.kind == TypeKind::Float || t.kind == TypeKind::Double;
     }
 
+    bool is_wide_vector_type(uint32_t tid) const {
+        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
+        const AirType &t = cur_mod_->types[tid];
+        if (t.kind != TypeKind::Vector || t.count <= 16u || t.count > 256u) return false;
+        uint32_t enc = 1u, ebs = 32u;
+        bool efp = false;
+        return get_vec_info(t.elem_type, enc, ebs, efp) && enc == 1u;
+    }
+
     bool get_vec_info(uint32_t tid, uint32_t &ncomp, uint32_t &bit_size, bool &is_fp) const;
 
     const struct glsl_type *glsl_type_for(uint32_t tid) const;
@@ -1358,7 +1367,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth);
 
     bool create_spill_slot(uint32_t tid, const char *prefix, SpillSlot &out) {
-        uint32_t budget = 512u;
+        uint32_t budget = 1024u;
         return create_spill_slot_rec(tid, prefix, out, budget, 0);
     }
 

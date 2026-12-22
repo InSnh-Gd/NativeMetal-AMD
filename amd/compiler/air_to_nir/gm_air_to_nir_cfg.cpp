@@ -559,6 +559,9 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                     }
                     nir_store_var(&b_, ss.null_tex_var, flag, 1);
                 }
+            } else if (dv.is_cmat) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            "cannot spill simdgroup_matrix (cmat) across PHI/basic-block slot");
             } else if (ss.is_agg && dv.is_agg) {
                 for (size_t fi = 0; fi < ss.agg_children.size() && fi < dv.agg.size(); ++fi) {
                     if (!store_to_slot(0u, ss.agg_children[fi], dv.agg[fi])) return false;

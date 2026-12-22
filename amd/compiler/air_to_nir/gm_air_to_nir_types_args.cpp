@@ -1839,7 +1839,7 @@ AirVal AirToNirLowerer::make_zero_val(uint32_t tid) {
             for (uint32_t f : t.fields) av.agg.push_back(make_zero_val(f));
             return av;
         }
-        if (t.kind == TypeKind::Array) {
+        if (t.kind == TypeKind::Array || is_wide_vector_type(tid)) {
             av.is_agg = true;
             const size_t n = std::min<size_t>(static_cast<size_t>(t.count), 256);
             av.agg.reserve(n);
@@ -1896,6 +1896,21 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;
                 return zv;
             }
+            if (is_wide_vector_type(c.type_id)) {
+                const AirType &wt = cur_mod_->types[c.type_id];
+                uint32_t enc = 1, ebs = 32;
+                bool efp = false;
+                get_vec_info(wt.elem_type, enc, ebs, efp);
+                av.is_agg = true;
+                av.agg.reserve(static_cast<size_t>(wt.count));
+                for (size_t i = 0; i < static_cast<size_t>(wt.count); ++i) {
+                    AirVal ev;
+                    ev.type_id = wt.elem_type;
+                    ev.ssa = nir_undef(&b_, enc, ebs);
+                    av.agg.push_back(std::move(ev));
+                }
+                return av;
+            }
             uint32_t nc = 1, bs = 32;
             bool fp = false;
             get_vec_info(c.type_id, nc, bs, fp);
@@ -1930,13 +1945,21 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
                 return av;
             }
-            if (t.kind == TypeKind::Array) {
+            if (t.kind == TypeKind::Array || is_wide_vector_type(c.type_id)) {
                 av.is_agg = true;
-                for (uint64_t dv : c.data) {
+                const size_t n = static_cast<size_t>(t.count);
+                av.agg.reserve(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint64_t dv = i < c.data.size() ? c.data[i] : 0;
                     AirVal ev;
                     ev.type_id = t.elem_type;
-                    if (is_fp_type(t.elem_type)) ev.ssa = make_scalar_const_float(t.elem_type, dv);
-                    else ev.ssa = nir_imm_intN_t(&b_, dv, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
+                    if (is_fp_type(t.elem_type)) {
+                        ev.ssa = make_scalar_const_float(t.elem_type, dv);
+                    } else {
+                        const uint32_t bs = nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]);
+                        ev.ssa = (bs == 1) ? nir_imm_bool(&b_, (dv & 1u) != 0)
+                                           : nir_imm_intN_t(&b_, dv, bs);
+                    }
                     av.agg.push_back(std::move(ev));
                 }
                 return av;
