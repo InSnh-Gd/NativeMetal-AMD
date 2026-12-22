@@ -1459,6 +1459,18 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(op, "air.min.u.") || starts_with(op, "llvm.umin.")) && a0() && a1()) {
             out.ssa = nir_umin(&b_, a0(), a1()); return true;
         }
+        if (starts_with(op, "llvm.uadd.sat.") && a0() && a1()) {
+            out.ssa = nir_uadd_sat(&b_, a0(), a1()); return true;
+        }
+        if (starts_with(op, "llvm.usub.sat.") && a0() && a1()) {
+            out.ssa = nir_usub_sat(&b_, a0(), a1()); return true;
+        }
+        if (starts_with(op, "llvm.sadd.sat.") && a0() && a1()) {
+            out.ssa = nir_iadd_sat(&b_, a0(), a1()); return true;
+        }
+        if (starts_with(op, "llvm.ssub.sat.") && a0() && a1()) {
+            out.ssa = nir_isub_sat(&b_, a0(), a1()); return true;
+        }
         if ((starts_with(op, "air.abs.s.") || starts_with(op, "llvm.abs.")) && a0()) {
             out.ssa = nir_iabs(&b_, a0()); return true;
         }
@@ -1647,6 +1659,33 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *thresh = nir_imm_floatN_t(&b_, (bs == 16u) ? 64.0 : 4096.0, bs);
             nir_def *mag = nir_bcsel(&b_, nir_flt(&b_, thresh, ax), large, small);
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, mag), mag);
+            return true;
+        }
+        if (starts_with(op, "air.acosh.") && a0()) {
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *ln2 = nir_imm_floatN_t(&b_, 0.6931471805599453, bs);
+            // acosh(x) = ln(x + sqrt(x^2 - 1)) for x >= 1, NaN for x < 1.
+            // Switch to ln(x) + ln(2) above sqrt-overflow threshold to keep large FP16/FP32 finite.
+            nir_def *x2m1 = nir_fsub(&b_, nir_fmul(&b_, x, x), one);
+            nir_def *small = nir_fmul(&b_, nir_flog2(&b_, nir_fadd(&b_, x, nir_fsqrt(&b_, x2m1))), ln2);
+            nir_def *large = nir_fmul(&b_, nir_fadd(&b_, nir_flog2(&b_, x), one), ln2);
+            nir_def *thresh = nir_imm_floatN_t(&b_, (bs == 16u) ? 64.0 : 4096.0, bs);
+            nir_def *mag = nir_bcsel(&b_, nir_flt(&b_, thresh, x), large, small);
+            out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, one),
+                                nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs),
+                                mag);
+            return true;
+        }
+        if (starts_with(op, "air.atanh.") && a0()) {
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *half_ln2 = nir_imm_floatN_t(&b_, 0.34657359027997264, bs);
+            // atanh(x) = 0.5 * ln((1 + x) / (1 - x)); yields +-inf at +-1 and NaN for |x| > 1.
+            nir_def *ratio = nir_fdiv(&b_, nir_fadd(&b_, one, x), nir_fsub(&b_, one, x));
+            out.ssa = nir_fmul(&b_, nir_flog2(&b_, ratio), half_ln2);
             return true;
         }
         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
