@@ -7,6 +7,34 @@ namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
 
+uint16_t air_f32_bits_to_bfloat_rte(uint32_t bits) {
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    const uint32_t raw_upper = bits >> 16u;
+    if (abs_bits > 0x7F800000u)
+        return static_cast<uint16_t>(raw_upper | 0x0040u);
+    const uint32_t upper = (bits + 0x7FFFu + (raw_upper & 1u)) >> 16u;
+    return static_cast<uint16_t>(upper);
+}
+
+nir_def *air_to_nir_f32_to_bfloat_rte(nir_builder *b, nir_def *value) {
+    if (!b || !value || value->bit_size != 32u) return nullptr;
+    if (value->num_components == 1u && nir_src_is_const(nir_src_for_ssa(value))) {
+        const float f = nir_src_as_float(nir_src_for_ssa(value));
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return nir_imm_intN_t(b, air_f32_bits_to_bfloat_rte(bits), 16u);
+    }
+    nir_def *bits = nir_bitcast_vector(b, value, 32u);
+    nir_def *raw_upper = nir_ushr_imm(b, bits, 16u);
+    nir_def *lsb = nir_iand_imm(b, raw_upper, 1);
+    nir_def *rounded = nir_iadd(b, nir_iadd_imm(b, bits, 0x7FFF), lsb);
+    nir_def *upper = nir_u2u16(b, nir_ushr_imm(b, rounded, 16u));
+    nir_def *nan_val = nir_ior_imm(b, nir_u2u16(b, raw_upper), 0x0040);
+    nir_def *abs_bits = nir_iand_imm(b, bits, 0x7FFFFFFF);
+    nir_def *is_nan = nir_ugt_imm(b, abs_bits, 0x7F800000);
+    return nir_bcsel(b, is_nan, nan_val, upper);
+}
+
 bool AirToNirLowerer::ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
         const AirType &rt = cur_mod_->types[res_ptr_tid];
@@ -1278,7 +1306,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     idx.range = kGmStageTableTotalBytes;
                     nir_def *tbl_grid = _nir_build_load_ubo(
                         &b_, 3, 32, tbl, nir_imm_int(&b_, static_cast<int>(kGmStageTableGridSizeBase)), idx);
-                    if (opts_.partial_threadgroups) {
+                    if (opts_.partial_threadgroups || opts_.dynamic_workgroup_size) {
                         grid_sz = tbl_grid;
                     } else {
                         nir_def *uniform_grid = nir_imul(&b_, nir_load_num_workgroups(&b_),
@@ -1393,6 +1421,67 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 break;
             }
             case AirArgKind::FragmentInput: {
+                if (arg.interpolation_function) {
+                    uint32_t loc = 0;
+                    uint32_t parsed_locn = 0;
+                    if (parse_user_locn_tag(arg.stage_io_tag, parsed_locn)) {
+                        if (parsed_locn >= 32u) {
+                            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                        "pull-model interpolant location out of range: " +
+                                            arg.stage_io_tag);
+                        }
+                        loc = parsed_locn;
+                    } else if (arg.has_location_index) {
+                        if (arg.location_index >= 32u) {
+                            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                        "pull-model interpolant location out of range: " +
+                                            std::to_string(arg.location_index));
+                        }
+                        loc = arg.location_index;
+                    } else {
+                        if (!alloc_frag_input_base(loc)) return false;
+                    }
+                    uint32_t nc = 1, bs = 32;
+                    bool fp = true;
+                    if (!parse_air_vec_type_name(arg.type_name, nc, bs, fp) ||
+                        !fp || (bs != 16u && bs != 32u) || nc < 1u || nc > 4u) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    "pull-model interpolant requires float/half scalar or vector: " +
+                                        arg.type_name);
+                    }
+                    if (arg.interp == AirInterpMode::Flat) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    "UNSUPPORTED(pull_model: flat interpolant handle: " + arg.arg_name + ")");
+                    }
+                    const uint32_t vslot = VARYING_SLOT_VAR0 + loc;
+                    meta_.input_interp_by_slot[vslot] =
+                        (arg.interp == AirInterpMode::Flat)
+                            ? 1u
+                            : ((arg.interp == AirInterpMode::NoPerspective) ? 2u : 0u);
+                    if (starts_with(arg.stage_io_tag, "user(") ||
+                        starts_with(arg.stage_io_tag, "generated(")) {
+                        meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
+                    }
+                    FragInputHandleInfo h;
+                    h.loc = loc;
+                    h.vslot = vslot;
+                    h.nc = nc;
+                    h.bs = bs;
+                    h.fp = fp;
+                    h.interp = arg.interp;
+                    h.stage_io_tag = arg.stage_io_tag;
+                    frag_input_handles_[arg.arg_index] = h;
+                    b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1u);
+                    av.is_ptr = true;
+                    av.ptr.kind = PtrKind::InterpolantHandle;
+                    av.ptr.metal_index = arg.arg_index;
+                    av.ptr.pointee_tid =
+                        (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
+                            ? cur_mod_->types[tid].elem_type
+                            : 0u;
+                    av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    return true;
+                }
                 uint32_t loc = 0;
                 uint32_t parsed_locn = 0;
                 if (parse_user_locn_tag(arg.stage_io_tag, parsed_locn)) {

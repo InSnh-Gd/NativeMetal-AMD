@@ -6,6 +6,22 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 target triple = "air64-apple-macosx15.0.0"
 
 declare i32 @air.simd_ballot(i1) local_unnamed_addr
+declare i32 @air.simd_shuffle_and_fill_up.u.i32(i32, i32, i16, i16) local_unnamed_addr
+declare i32 @air.simd_shuffle_and_fill_down.u.i32(i32, i32, i16, i16) local_unnamed_addr
+declare <4 x half> @air.simd_shuffle_and_fill_up.v4f16(<4 x half>, <4 x half>, i16, i16) local_unnamed_addr
+declare <4 x half> @air.simd_shuffle_and_fill_down.v4f16(<4 x half>, <4 x half>, i16, i16) local_unnamed_addr
+declare float @air.simd_shuffle_and_fill_up.f32(float, float, i16) local_unnamed_addr
+declare float @air.simd_shuffle_and_fill_down.f32(float, float, i16) local_unnamed_addr
+declare i16 @air.get_simdgroup_size.i16() local_unnamed_addr
+declare <4 x bfloat> @air.convert.f.v4bf16.f.v4f32(<4 x float>) local_unnamed_addr
+declare <4 x float> @air.convert.f.v4f32.f.v4bf16(<4 x bfloat>) local_unnamed_addr
+declare i32 @air.convert.s.i32.f.bf16(bfloat) local_unnamed_addr
+declare i32 @air.convert.u.i32.f.bf16(bfloat) local_unnamed_addr
+declare half @air.convert.f.f16.f.bf16(bfloat) local_unnamed_addr
+declare bfloat @air.convert.f.bf16.f.f32(float) local_unnamed_addr
+declare bfloat @air.convert.f.bf16.s.i32(i32) local_unnamed_addr
+declare bfloat @air.convert.f.bf16.u.i16(i16) local_unnamed_addr
+declare bfloat @air.convert.f.bf16.f.f16(half) local_unnamed_addr
 
 ; Kernel 1: Wave64-eligible vector add (device const float*, device const float*, device float*)
 define void @vec_add_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %dst, i32 %tid) local_unnamed_addr {
@@ -65,6 +81,103 @@ entry:
   ret void
 }
 
+; Kernel 4: Metal 3.2 simd_shuffle_and_fill_{up,down} default width (3 args)
+define void @simd_fill_default_width_kernel(ptr addrspace(1) readonly %data, ptr addrspace(1) readonly %fill, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %idx = zext i32 %tid to i64
+  %pd = getelementptr inbounds float, ptr addrspace(1) %data, i64 %idx
+  %pf = getelementptr inbounds float, ptr addrspace(1) %fill, i64 %idx
+  %d = load float, ptr addrspace(1) %pd, align 4
+  %f = load float, ptr addrspace(1) %pf, align 4
+  %up = call float @air.simd_shuffle_and_fill_up.f32(float %d, float %f, i16 1)
+  %dn = call float @air.simd_shuffle_and_fill_down.f32(float %d, float %f, i16 5)
+  %base = shl i64 %idx, 1
+  %o0 = getelementptr inbounds float, ptr addrspace(1) %out, i64 %base
+  store float %up, ptr addrspace(1) %o0, align 4
+  %i1 = add i64 %base, 1
+  %o1 = getelementptr inbounds float, ptr addrspace(1) %out, i64 %i1
+  store float %dn, ptr addrspace(1) %o1, align 4
+  ret void
+}
+
+; Kernel 5: Metal 3.2 simd_shuffle_and_fill_{up,down} scalar and v4f16 explicit widths
+define void @simd_fill_u32_kernel(ptr addrspace(1) readonly %data, ptr addrspace(1) readonly %fill, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %idx = zext i32 %tid to i64
+  %pd = getelementptr inbounds i32, ptr addrspace(1) %data, i64 %idx
+  %pf = getelementptr inbounds i32, ptr addrspace(1) %fill, i64 %idx
+  %d = load i32, ptr addrspace(1) %pd, align 4
+  %f = load i32, ptr addrspace(1) %pf, align 4
+  %sg = call i16 @air.get_simdgroup_size.i16()
+  %up1 = call i32 @air.simd_shuffle_and_fill_up.u.i32(i32 %d, i32 %f, i16 1, i16 %sg)
+  %up3 = call i32 @air.simd_shuffle_and_fill_up.u.i32(i32 %d, i32 %f, i16 3, i16 %sg)
+  %dn1 = call i32 @air.simd_shuffle_and_fill_down.u.i32(i32 %d, i32 %f, i16 1, i16 %sg)
+  %dn5 = call i32 @air.simd_shuffle_and_fill_down.u.i32(i32 %d, i32 %f, i16 5, i16 %sg)
+  %up2m8 = call i32 @air.simd_shuffle_and_fill_up.u.i32(i32 %d, i32 %f, i16 2, i16 8)
+  %dn3m8 = call i32 @air.simd_shuffle_and_fill_down.u.i32(i32 %d, i32 %f, i16 3, i16 8)
+  %base = mul i64 %idx, 6
+  %o0 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %base
+  store i32 %up1, ptr addrspace(1) %o0, align 4
+  %i1 = add i64 %base, 1
+  %o1 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i1
+  store i32 %up3, ptr addrspace(1) %o1, align 4
+  %i2 = add i64 %base, 2
+  %o2 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i2
+  store i32 %dn1, ptr addrspace(1) %o2, align 4
+  %i3 = add i64 %base, 3
+  %o3 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i3
+  store i32 %dn5, ptr addrspace(1) %o3, align 4
+  %i4 = add i64 %base, 4
+  %o4 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i4
+  store i32 %up2m8, ptr addrspace(1) %o4, align 4
+  %i5 = add i64 %base, 5
+  %o5 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i5
+  store i32 %dn3m8, ptr addrspace(1) %o5, align 4
+  ret void
+}
+
+define void @simd_fill_v4f16_kernel(ptr addrspace(1) readonly %data, ptr addrspace(1) readonly %fill, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %idx = zext i32 %tid to i64
+  %pd = getelementptr inbounds <4 x half>, ptr addrspace(1) %data, i64 %idx
+  %pf = getelementptr inbounds <4 x half>, ptr addrspace(1) %fill, i64 %idx
+  %d = load <4 x half>, ptr addrspace(1) %pd, align 8
+  %f = load <4 x half>, ptr addrspace(1) %pf, align 8
+  %sg = call i16 @air.get_simdgroup_size.i16()
+  %dn = call <4 x half> @air.simd_shuffle_and_fill_down.v4f16(<4 x half> %d, <4 x half> %f, i16 3, i16 %sg)
+  %up = call <4 x half> @air.simd_shuffle_and_fill_up.v4f16(<4 x half> %d, <4 x half> %f, i16 2, i16 8)
+  %base = shl i64 %idx, 1
+  %o0 = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i64 %base
+  store <4 x half> %dn, ptr addrspace(1) %o0, align 8
+  %i1 = add i64 %base, 1
+  %o1 = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i64 %i1
+  store <4 x half> %up, ptr addrspace(1) %o1, align 8
+  ret void
+}
+
+; Kernel 7: bfloat16 air.convert variants (scalar int/uint/float/half and vector)
+define void @bf16_convert_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %idx = zext i32 %tid to i64
+  %pi = getelementptr inbounds <4 x float>, ptr addrspace(1) %in, i64 %idx
+  %v = load <4 x float>, ptr addrspace(1) %pi, align 16
+  %b4 = call <4 x bfloat> @air.convert.f.v4bf16.f.v4f32(<4 x float> %v)
+  %fback = call <4 x float> @air.convert.f.v4f32.f.v4bf16(<4 x bfloat> %b4)
+  %b0 = extractelement <4 x bfloat> %b4, i32 0
+  %f0 = extractelement <4 x float> %v, i32 0
+  %s = call i32 @air.convert.s.i32.f.bf16(bfloat %b0)
+  %u = call i32 @air.convert.u.i32.f.bf16(bfloat %b0)
+  %h = call half @air.convert.f.f16.f.bf16(bfloat %b0)
+  %t = trunc i32 %s to i16
+  %b1 = call bfloat @air.convert.f.bf16.f.f32(float %f0)
+  %b2 = call bfloat @air.convert.f.bf16.s.i32(i32 %s)
+  %b3 = call bfloat @air.convert.f.bf16.u.i16(i16 %t)
+  %b4h = call bfloat @air.convert.f.bf16.f.f16(half %h)
+  %po = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %idx
+  store <4 x float> %fback, ptr addrspace(1) %po, align 16
+  ret void
+}
+
 ; Color-only and sparse AIR calls share the same result type. The second field
 ; holds a failure flag, with a clear low bit denoting resident texels.
 declare ptr addrspace(2) @air.get_read_sampler()
@@ -99,7 +212,7 @@ entry:
 
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -138,3 +251,34 @@ entry:
 !44 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 !45 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"out"}
 !46 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"p"}
+
+; simd_fill_u32_kernel metadata
+!50 = !{ptr @simd_fill_u32_kernel, !11, !51, !17}
+!51 = !{!52, !53, !54, !55}
+!52 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
+!53 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"fill"}
+!54 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!55 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; simd_fill_v4f16_kernel metadata
+!60 = !{ptr @simd_fill_v4f16_kernel, !11, !61, !17}
+!61 = !{!62, !63, !64, !65}
+!62 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"data"}
+!63 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"fill"}
+!64 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"out"}
+!65 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; simd_fill_default_width_kernel metadata
+!70 = !{ptr @simd_fill_default_width_kernel, !11, !71, !17}
+!71 = !{!72, !73, !74, !75}
+!72 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"data"}
+!73 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"fill"}
+!74 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!75 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; bf16_convert_kernel metadata
+!80 = !{ptr @bf16_convert_kernel, !11, !81, !17}
+!81 = !{!82, !83, !84}
+!82 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"in"}
+!83 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!84 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

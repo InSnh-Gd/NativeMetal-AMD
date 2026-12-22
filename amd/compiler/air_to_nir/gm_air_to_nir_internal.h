@@ -58,6 +58,11 @@ namespace gm::air {
 
 namespace detail {
 
+/* MSL bfloat conversions are round-to-nearest-even; Mesa's generic Vulkan
+ * lowering may legally truncate, so AIR-originated casts use this explicit path. */
+uint16_t air_f32_bits_to_bfloat_rte(uint32_t bits);
+nir_def *air_to_nir_f32_to_bfloat_rte(nir_builder *b, nir_def *value);
+
 enum class PtrKind : uint8_t {
     Invalid,
     DeviceBuffer,
@@ -85,6 +90,7 @@ enum class PtrKind : uint8_t {
     IntersectionFuncTable, // Metal raytracing::intersection_function_table<...> Stage Table VA slot
     IntersectionFuncPtr, // Resolved IFT function handle (table_slot + dynamic index)
     RayQuery, // Metal raytracing::intersector / ray query opaque NIR variable handle
+    InterpolantHandle, // Metal pull-model `interpolant<T>` fragment-input handle (ptr addrspace(1))
 };
 
 inline const char *ptr_kind_name(PtrKind k) {
@@ -115,6 +121,7 @@ inline const char *ptr_kind_name(PtrKind k) {
         case PtrKind::IntersectionFuncTable: return "IntersectionFuncTable";
         case PtrKind::IntersectionFuncPtr: return "IntersectionFuncPtr";
         case PtrKind::RayQuery: return "RayQuery";
+        case PtrKind::InterpolantHandle: return "InterpolantHandle";
     }
     return "Unknown";
 }
@@ -410,6 +417,16 @@ struct AirVal {
     nir_def *cmat_origin_y = nullptr;
 };
 
+struct FragInputHandleInfo {
+    uint32_t loc = 0;
+    uint32_t vslot = 0;
+    uint32_t nc = 1;
+    uint32_t bs = 32;
+    bool fp = true;
+    AirInterpMode interp = AirInterpMode::Smooth;
+    std::string stage_io_tag;
+};
+
 inline bool starts_with(const std::string &s, const char *prefix) {
     return s.rfind(prefix, 0) == 0;
 }
@@ -478,6 +495,32 @@ inline bool parse_user_locn_tag(const std::string &tag, uint32_t &out_locn) {
         if (v > 1024u) return false;
     }
     out_locn = static_cast<uint32_t>(v);
+    return true;
+}
+
+inline bool parse_air_vec_type_name(const std::string &tn, uint32_t &out_nc, uint32_t &out_bs, bool &out_fp) {
+    if (tn.empty()) return false;
+    size_t end = tn.size();
+    uint32_t nc = 1;
+    const char last = tn[end - 1];
+    if (last >= '1' && last <= '4') {
+        nc = static_cast<uint32_t>(last - '0');
+        --end;
+    } else if (last >= '5' && last <= '9') {
+        return false;
+    }
+    const std::string base = tn.substr(0, end);
+    uint32_t bs = 0;
+    bool fp = false;
+    if (base == "float") { bs = 32; fp = true; }
+    else if (base == "half" || base == "bfloat") { bs = 16; fp = true; }
+    else if (base == "uint" || base == "int") { bs = 32; fp = false; }
+    else if (base == "ushort" || base == "short") { bs = 16; fp = false; }
+    else if (base == "uchar" || base == "char") { bs = 8; fp = false; }
+    else return false;
+    out_nc = nc;
+    out_bs = bs;
+    out_fp = fp;
     return true;
 }
 
@@ -582,6 +625,7 @@ private:
     nir_builder b_{};
     GmAirReflectionMeta meta_;
     std::vector<GmAirTensorSlotInfo> tensor_slots_;
+    std::unordered_map<uint32_t, FragInputHandleInfo> frag_input_handles_;
     GmAirStatus status_ = GM_AIR_OK;
     std::string err_;
     uint32_t next_temp_id_ = 0;
@@ -1214,9 +1258,13 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
     bool lower_rt_intrinsic(const std::string &name, const std::string &op, const AirInst &inst,
                             const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_icb_compute_intrinsic(const std::string &name, const std::string &op,
+                                     const AirInst &inst, const std::vector<AirVal> &args,
+                                     AirVal &out, bool &handled);
     bool lower_rt_indirect_fn_call(const PointerRef &fp, const AirInst &inst,
                                    const std::vector<AirVal> &cargs, AirVal &out_ret);
     nir_def *load_stage_table_slot_va(uint32_t slot);
+    nir_def *load_vft_remap_target_id(uint32_t loc, nir_def *slot_idx);
     uint32_t rt_indirect_call_counter_ = 0;
 
     bool emit_stage_outputs(const AirVal &ret_val) {

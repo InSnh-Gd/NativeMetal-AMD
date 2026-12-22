@@ -154,6 +154,49 @@ gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
    return progress;
 }
 
+/* ICB Stage Binding Tables are 512-byte strided but only 448 bytes (buffer VAs,
+ * grid/workgroup/local-size metadata) are populated. Reject NIR that would read
+ * buffer lengths (+512), image/sampler T#/V# (+1024/+5120), or Tier-1 argbuf
+ * descriptors (+6144) before the descriptor pass rewrites them. */
+bool
+icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *out_reason)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               *out_reason = "texture/sampler access exceeds ICB stage-table 448-byte descriptor budget";
+               return true;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_get_ssbo_size:
+               *out_reason = "buffer length query (+512) is outside ICB 448-byte stage-table ABI";
+               return true;
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_bindless_image_size:
+            case nir_intrinsic_bindless_image_samples:
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_image_size:
+            case nir_intrinsic_image_samples:
+               *out_reason = "image/argbuf descriptor access exceeds ICB 448-byte stage-table ABI";
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 } // namespace
 
 gm_aco_compiled_shader
@@ -322,11 +365,23 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+   /* Fold constants exposed by subgroup lowering before idiv/mod strength reduction. */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
 
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
    nir_lower_idiv_options idiv_opts = {};
    idiv_opts.allow_fp16 = true;
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+
+   if (opts.dynamic_workgroup_size && opts.stage_table_va_arg.used) {
+      if (!gm_mesa_lower_dynamic_workgroup_size(nir, args, opts.stage_table_va_arg)) {
+         result.error = "gm_mesa_lower_dynamic_workgroup_size failed";
+         return result;
+      }
+      result.has_partial_tg_guard = true;
+      result.uses_stage_table = true;
+      nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-dynamic-wg");
+   }
 
    const unsigned wg_size =
        nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
@@ -529,7 +584,20 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
 
    bool uses_grid_tiles = false;
    bool has_partial_tg = false;
-   if (opts.partial_threadgroups) {
+   if (opts.dynamic_workgroup_size) {
+      if (!gm_mesa_lower_partial_threadgroups(nir, &gargs.ac, gargs.stage_table_va,
+                                              &uses_grid_tiles, true)) {
+         result.error = "ICB dynamic workgroup-size / tail-guard lowering failed";
+         return result;
+      }
+      std::string icb_desc_reason;
+      if (icb_nir_uses_unsupported_stage_table_descriptor(nir, &icb_desc_reason)) {
+         result.error = "ICB dynamic workgroup-size unsupported descriptor: " + icb_desc_reason;
+         return result;
+      }
+      has_partial_tg = true;
+      gargs.uses_stage_table = true;
+   } else if (opts.partial_threadgroups) {
       if (!gm_mesa_lower_partial_threadgroups(nir, &gargs.ac, gargs.stage_table_va,
                                               &uses_grid_tiles)) {
          result.error = "gm_mesa_lower_partial_threadgroups failed";

@@ -69,7 +69,18 @@ GmAirNirOutput AirToNirLowerer::run() {
         }
         apply_stage_info_post_init(stage);
 
-        if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
+        if (stage == MESA_SHADER_COMPUTE && opts_.dynamic_workgroup_size) {
+            /* ICB compute kernels run with dispatch-time threadsPerThreadgroup:
+             * never bake a static local size or full-subgroup wave assumption. */
+            for (int i = 0; i < 3; ++i) {
+                b_.shader->info.workgroup_size[i] = 0;
+                meta_.local_size[i] = 0;
+            }
+            b_.shader->info.workgroup_size_variable = true;
+            meta_.has_partial_tg_guard = true;
+            meta_.uses_grid_size = true;
+            meta_.uses_stage_table = true;
+        } else if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
             const bool has_fixed_ls =
                 (opts_.local_size_override[0] || opts_.local_size_override[1] || opts_.local_size_override[2]) ||
                 (entry_.reqd_workgroup_size[0] || entry_.reqd_workgroup_size[1] || entry_.reqd_workgroup_size[2]);

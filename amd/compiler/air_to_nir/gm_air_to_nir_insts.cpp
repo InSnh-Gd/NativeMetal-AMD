@@ -285,7 +285,7 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         case 5: case 6: r = nir_frem(&b_, a, c); break;
                         default: return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
                     }
-                    res.ssa = bf ? nir_f2bf(&b_, r) : r;
+                    res.ssa = bf ? air_to_nir_f32_to_bfloat_rte(&b_, r) : r;
                 } else {
                     switch (inst.opcode) {
                         case 0:  res.ssa = nir_iadd(&b_, a, c); break;
@@ -1141,8 +1141,17 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     return inline_call_target(*t.mod, *t.fn, cargs, inst.type_id, ret_out, t.fcs);
                 };
                 nir_def *idx_def = fpv.ptr.vft_index ? fpv.ptr.vft_index : nir_imm_int(&b_, 0);
+                const bool use_remap = opts_.rt_vft_use_remap_table;
+                if (use_remap) {
+                    if (fpv.ptr.vft_location >= kGmStageTableSlot) {
+                        return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                                    "VFT location_index exceeds Stage Table direct buffer slots (0..30)");
+                    }
+                    idx_def = load_vft_remap_target_id(fpv.ptr.vft_location, as_u32(idx_def));
+                }
                 uint64_t const_idx = 0;
-                if (targets.size() == 1 || (eval_const_u64(idx_def, const_idx) && const_idx < targets.size())) {
+                if (!use_remap &&
+                    (targets.size() == 1 || (eval_const_u64(idx_def, const_idx) && const_idx < targets.size()))) {
                     const size_t pick = (targets.size() == 1) ? 0u : static_cast<size_t>(const_idx);
                     AirVal sub_ret;
                     if (!invoke_vft_target(targets[pick], sub_ret)) {
@@ -1199,9 +1208,12 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     }
                     return out_v;
                 };
+                if (has_ret && use_remap) {
+                    store_vft(ret_slot, make_zero_val(inst.type_id));
+                }
                 std::vector<nir_if *> ifs;
                 for (size_t k = 0; k < targets.size(); ++k) {
-                    const bool is_last = (k + 1 == targets.size());
+                    const bool is_last = !use_remap && (k + 1 == targets.size());
                     if (!is_last) {
                         nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, idx_def, static_cast<int64_t>(k)));
                         ifs.push_back(nif);

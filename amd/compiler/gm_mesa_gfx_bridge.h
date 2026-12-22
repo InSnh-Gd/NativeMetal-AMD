@@ -297,6 +297,8 @@ struct GmGfxCompileOptions {
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */
+   bool enable_rt_lowering = true;       /* Lower ray_query (rq_*) in VS/FS stages */
+   gm_gfx12_rt_lower_options rt_opts = {};
    bool fs_has_epilog = false;
    bool vs_wave32 = false; /* GFX12 default Wave64 unless forced Wave32 */
    bool fs_wave32 = false; /* GFX12 default Wave64 unless simdgroup=32 or forced */

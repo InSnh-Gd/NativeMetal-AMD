@@ -1425,7 +1425,7 @@ bool AirToNirLowerer::lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32
             case 5: // UIToFP
                 if (dst_bf) {
                     nir_def *f32 = (sbs == 1) ? nir_b2f32(&b_, s) : nir_u2f32(&b_, s);
-                    out.ssa = nir_f2bf(&b_, f32);
+                    out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, f32);
                 } else {
                     out.ssa = (sbs == 1) ? nir_b2fN(&b_, s, dbs) : nir_u2fN(&b_, s, dbs);
                 }
@@ -1433,7 +1433,7 @@ bool AirToNirLowerer::lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32
             case 6: // SIToFP
                 if (dst_bf) {
                     nir_def *f32 = (sbs == 1) ? nir_fneg(&b_, nir_b2f32(&b_, s)) : nir_i2f32(&b_, s);
-                    out.ssa = nir_f2bf(&b_, f32);
+                    out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, f32);
                 } else {
                     out.ssa = (sbs == 1) ? nir_fneg(&b_, nir_b2fN(&b_, s, dbs)) : nir_i2fN(&b_, s, dbs);
                 }
@@ -1443,7 +1443,7 @@ bool AirToNirLowerer::lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32
                     out.ssa = s;
                 } else if (dst_bf) {
                     nir_def *f32 = (sbs == 32) ? s : nir_f2f32(&b_, s);
-                    out.ssa = nir_f2bf(&b_, f32);
+                    out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, f32);
                 } else if (src_bf) {
                     nir_def *f32 = nir_bf2f(&b_, s);
                     out.ssa = (dbs == 32) ? f32 : nir_f2fN(&b_, f32, dbs);
@@ -1459,7 +1459,7 @@ bool AirToNirLowerer::lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32
                     out.ssa = (dbs == 32) ? f32 : nir_f2fN(&b_, f32, dbs);
                 } else if (dst_bf) {
                     nir_def *f32 = (sbs == 32) ? s : nir_f2f32(&b_, s);
-                    out.ssa = nir_f2bf(&b_, f32);
+                    out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, f32);
                 } else {
                     out.ssa = nir_f2fN(&b_, s, dbs);
                 }
@@ -1528,11 +1528,35 @@ nir_def * AirToNirLowerer::lower_air_convert(const std::string &name, nir_def *s
             if (ty[p] == 'f' && bw == 16 && !opts_.allow_fp16) return 32;
             return bw;
         };
-        const uint32_t dbs = parse_bits(dty);
+        auto is_bf_ty = [](const std::string &ty) {
+            return contains(ty, "bf16") || contains(ty, "bfloat");
+        };
+        const bool dbf = is_bf_ty(dty);
+        const bool sbf = is_bf_ty(parts[5]);
+        const uint32_t dbs = dbf ? 16u : parse_bits(dty);
         nir_def *x = src;
 
+        if (dcls != "f" && scls == "f" && sbf) x = nir_bf2f(&b_, x);
+
         if (dcls == "f") {
+            if (dbf) {
+                if (scls == "f") {
+                    if (sbf) return x;
+                    nir_def *f32 = (x->bit_size == 32) ? x : nir_f2fN(&b_, x, 32);
+                    return air_to_nir_f32_to_bfloat_rte(&b_, f32);
+                }
+                if (scls == "u") {
+                    nir_def *f32 = (x->bit_size == 1) ? nir_b2fN(&b_, x, 32) : nir_u2fN(&b_, x, 32);
+                    return air_to_nir_f32_to_bfloat_rte(&b_, f32);
+                }
+                if (scls == "s") {
+                    nir_def *f32 = (x->bit_size == 1) ? nir_fneg(&b_, nir_b2fN(&b_, x, 32))
+                                                      : nir_i2fN(&b_, x, 32);
+                    return air_to_nir_f32_to_bfloat_rte(&b_, f32);
+                }
+            }
             if (scls == "f") {
+                if (sbf) x = nir_bf2f(&b_, x);
                 return (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
             }
             if (scls == "u") {

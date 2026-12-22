@@ -7,6 +7,264 @@ namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
 
+/* ---- Metal 3 GPU Compute Indirect Command Buffer (ICB) encoding lowering ----
+ * Maps air.*_compute_command intrinsics onto the 384-byte NativeIcbComputeSlot
+ * ABI (gm_native_icb.h). A compute_pipeline_state handle is a 64-bit GPU VA of
+ * a 64-byte NativeIcbComputePsoMirror whose reserved0 (+60) holds the mirror
+ * table index. All slot accesses are bounds-guarded to fail closed. */
+bool AirToNirLowerer::lower_icb_compute_intrinsic(const std::string &name,
+                                                  const std::string &op,
+                                                  const AirInst &inst,
+                                                  const std::vector<AirVal> &args,
+                                                  AirVal &out, bool &handled) {
+    (void)inst;
+    handled = false;
+    const bool is_reset = (op == "air.reset_compute_command");
+    const bool is_pso = (op == "air.set_pipeline_state_compute_command");
+    const bool is_kbuf = starts_with(op, "air.set_kernel_buffer_compute_command");
+    const bool is_set_bar = (op == "air.set_barrier_compute_command");
+    const bool is_clr_bar = (op == "air.clear_barrier_compute_command");
+    const bool is_tgmem = (op == "air.set_threadgroup_memory_length_compute_command");
+    const bool is_stage = (op == "air.set_stage_in_region_compute_command");
+    const bool is_disp_tg = (op == "air.concurrent_dispatch_threadgroups_compute_command");
+    const bool is_disp_t = (op == "air.concurrent_dispatch_threads_compute_command");
+    const bool is_copy = (op == "air.copy_compute_command");
+    if (!is_reset && !is_pso && !is_kbuf && !is_set_bar && !is_clr_bar && !is_tgmem &&
+        !is_stage && !is_disp_tg && !is_disp_t && !is_copy)
+        return false;
+    handled = true;
+
+    constexpr uint32_t kSlotBytes = 384u;
+    constexpr uint32_t kSlotOffKind = 0u;
+    constexpr uint32_t kSlotOffFlags = 4u;
+    constexpr uint32_t kSlotOffPsoId = 8u;
+    constexpr uint32_t kSlotOffBindMask = 12u;
+    constexpr uint32_t kSlotOffTgMask = 16u;
+    constexpr uint32_t kSlotOffTotalTg = 20u;
+    constexpr uint32_t kSlotOffGrid = 24u;
+    constexpr uint32_t kSlotOffThreads = 36u;
+    constexpr uint32_t kSlotOffStageOrigin = 48u;
+    constexpr uint32_t kSlotOffStageSize = 60u;
+    constexpr uint32_t kSlotOffBufVas = 88u;
+    constexpr uint32_t kSlotOffTgLens = 336u;
+    constexpr uint32_t kMaxSlots = 65536u;
+    constexpr uint32_t kMaxBind = 31u;
+    constexpr uint32_t kMaxTgLens = 12u;
+    constexpr uint32_t kSlotFlagPipelineSet = 1u << 0;
+    constexpr uint32_t kSlotFlagInvalid = 1u << 1;
+    constexpr uint32_t kSlotFlagBarrier = 1u << 2;
+    constexpr uint32_t kSlotFlagStageIn = 1u << 3;
+    constexpr uint32_t kKindDispatch = 1u;
+    constexpr uint32_t kKindDispatchThreads = 2u;
+    constexpr uint32_t kPsoMirrorIdOff = 60u; /* NativeIcbComputePsoMirror::reserved0 */
+
+    auto resolve_va = [&](const AirVal &v) -> nir_def * {
+        if (v.is_ptr) {
+            if (v.ptr.kind == PtrKind::GlobalAddr) return effective_global_va(v.ptr);
+            if (v.ptr.kind == PtrKind::DeviceBuffer ||
+                v.ptr.kind == PtrKind::ConstantBuffer ||
+                v.ptr.kind == PtrKind::ArgumentBuffer)
+                return materialize_buffer_va(v.ptr);
+        }
+        if (v.ssa) {
+            if (v.ssa->bit_size == 64) return v.ssa;
+            return nir_u2u64(&b_, as_u32(v.ssa));
+        }
+        return nullptr;
+    };
+    auto load_u32 = [&](nir_def *base, uint32_t off) -> nir_def * {
+        return nir_load_global(&b_, 1, 32, nir_iadd_imm(&b_, base, static_cast<int>(off)),
+                               .align_mul = 4);
+    };
+    auto load_u32_dyn = [&](nir_def *base, nir_def *off32) -> nir_def * {
+        return nir_load_global(&b_, 1, 32, nir_iadd(&b_, base, nir_u2u64(&b_, off32)),
+                               .align_mul = 4);
+    };
+    auto store_u32 = [&](nir_def *base, uint32_t off, nir_def *val) {
+        nir_store_global(&b_, as_u32(val), nir_iadd_imm(&b_, base, static_cast<int>(off)),
+                         .write_mask = 1, .align_mul = 4);
+    };
+    auto store_u32_dyn = [&](nir_def *base, nir_def *off32, nir_def *val) {
+        nir_store_global(&b_, as_u32(val), nir_iadd(&b_, base, nir_u2u64(&b_, off32)),
+                         .write_mask = 1, .align_mul = 4);
+    };
+    auto slot_va = [&](nir_def *icb_va, nir_def *slot) -> nir_def * {
+        return nir_iadd(&b_, icb_va,
+                        nir_u2u64(&b_, nir_imul_imm(&b_, slot, static_cast<int>(kSlotBytes))));
+    };
+    auto set_flag = [&](nir_def *sva, uint32_t mask) {
+        nir_def *flags = load_u32(sva, kSlotOffFlags);
+        store_u32(sva, kSlotOffFlags, nir_ior_imm(&b_, flags, static_cast<int>(mask)));
+    };
+
+    if (is_reset) {
+        if (args.size() < 2 || !args[1].ssa)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing operands");
+        nir_def *icb_va = resolve_va(args[0]);
+        if (!icb_va) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid ICB handle");
+        nir_def *slot = as_u32(args[1].ssa);
+        nir_if *guard = nir_push_if(
+            &b_, nir_iand(&b_, nir_ine_imm(&b_, icb_va, 0),
+                          nir_ult_imm(&b_, slot, static_cast<int>(kMaxSlots))));
+        nir_def *sva = slot_va(icb_va, slot);
+        nir_variable *zi = create_temp_var(glsl_uint_type(), "icb_zero_i");
+        nir_store_var(&b_, zi, nir_imm_int(&b_, 0), 1);
+        nir_loop *lp = nir_push_loop(&b_);
+        nir_def *cur = nir_load_var(&b_, zi);
+        nir_if *done = nir_push_if(
+            &b_, nir_uge_imm(&b_, cur, static_cast<int>(kSlotBytes / 4u)));
+        nir_jump(&b_, nir_jump_break);
+        nir_pop_if(&b_, done);
+        store_u32_dyn(sva, nir_ishl_imm(&b_, cur, 2), nir_imm_int(&b_, 0));
+        nir_store_var(&b_, zi, nir_iadd_imm(&b_, cur, 1), 1);
+        nir_pop_loop(&b_, lp);
+        nir_pop_if(&b_, guard);
+        out.ssa = nullptr;
+        return true;
+    }
+
+    if (is_copy) {
+        if (args.size() < 4 || !args[1].ssa || !args[3].ssa)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing operands");
+        nir_def *dst_va = resolve_va(args[0]);
+        nir_def *src_va = resolve_va(args[2]);
+        if (!dst_va || !src_va)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid ICB handle");
+        nir_def *dst_slot = as_u32(args[1].ssa);
+        nir_def *src_slot = as_u32(args[3].ssa);
+        nir_if *guard = nir_push_if(
+            &b_, nir_iand(&b_, nir_ine_imm(&b_, dst_va, 0),
+                          nir_iand(&b_, nir_ine_imm(&b_, src_va, 0),
+                                   nir_iand(&b_, nir_ult_imm(&b_, dst_slot, static_cast<int>(kMaxSlots)),
+                                            nir_ult_imm(&b_, src_slot, static_cast<int>(kMaxSlots))))));
+        nir_def *dst_sva = slot_va(dst_va, dst_slot);
+        nir_def *src_sva = slot_va(src_va, src_slot);
+        nir_variable *ci = create_temp_var(glsl_uint_type(), "icb_copy_i");
+        nir_store_var(&b_, ci, nir_imm_int(&b_, 0), 1);
+        nir_loop *lp = nir_push_loop(&b_);
+        nir_def *cur = nir_load_var(&b_, ci);
+        nir_if *done = nir_push_if(
+            &b_, nir_uge_imm(&b_, cur, static_cast<int>(kSlotBytes / 4u)));
+        nir_jump(&b_, nir_jump_break);
+        nir_pop_if(&b_, done);
+        nir_def *off = nir_ishl_imm(&b_, cur, 2);
+        store_u32_dyn(dst_sva, off, load_u32_dyn(src_sva, off));
+        nir_store_var(&b_, ci, nir_iadd_imm(&b_, cur, 1), 1);
+        nir_pop_loop(&b_, lp);
+        nir_pop_if(&b_, guard);
+        out.ssa = nullptr;
+        return true;
+    }
+
+    if (args.size() < 2 || !args[1].ssa)
+        return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing operands");
+    nir_def *icb_va = resolve_va(args[0]);
+    if (!icb_va) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid ICB handle");
+    nir_def *slot = as_u32(args[1].ssa);
+    nir_if *guard = nir_push_if(
+        &b_, nir_iand(&b_, nir_ine_imm(&b_, icb_va, 0),
+                      nir_ult_imm(&b_, slot, static_cast<int>(kMaxSlots))));
+    nir_def *sva = slot_va(icb_va, slot);
+
+    if (is_pso) {
+        if (args.size() < 3) return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing pso");
+        nir_def *pso_va = resolve_va(args[2]);
+        nir_variable *pv = create_temp_var(glsl_uint_type(), "icb_pso_id");
+        nir_store_var(&b_, pv, nir_imm_int(&b_, -1), 1);
+        if (pso_va) {
+            nir_if *pif = nir_push_if(&b_, nir_ine_imm(&b_, pso_va, 0));
+            nir_store_var(&b_, pv, load_u32(pso_va, kPsoMirrorIdOff), 1);
+            nir_pop_if(&b_, pif);
+        }
+        store_u32(sva, kSlotOffPsoId, nir_load_var(&b_, pv));
+        set_flag(sva, kSlotFlagPipelineSet);
+    } else if (is_kbuf) {
+        if (args.size() < 5 || !args[3].ssa || !args[4].ssa)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing kernel buffer operands");
+        nir_def *buf_va = resolve_va(args[2]);
+        nir_def *idx = as_u32(args[4].ssa);
+        nir_if *bguard = nir_push_if(
+            &b_, nir_ult_imm(&b_, idx, static_cast<int>(kMaxBind)));
+        nir_def *off64 = args[3].ssa;
+        if (off64->bit_size == 32) off64 = nir_i2i64(&b_, off64);
+        else if (off64->bit_size != 64) off64 = nir_u2u64(&b_, as_u32(off64));
+        nir_def *eff_off = nir_bcsel(&b_, nir_ilt_imm(&b_, off64, 0),
+                                     nir_imm_int64(&b_, 0), off64);
+        nir_def *base_va = buf_va ? buf_va : nir_imm_int64(&b_, 0);
+        nir_def *va64 = nir_iadd(&b_, base_va, eff_off);
+        nir_def *vas_off = nir_iadd_imm(
+            &b_, nir_ishl_imm(&b_, nir_u2u64(&b_, idx), 3),
+            static_cast<int>(kSlotOffBufVas));
+        store_u32_dyn(sva, nir_u2u32(&b_, vas_off), nir_unpack_64_2x32_split_x(&b_, va64));
+        store_u32_dyn(sva, nir_iadd_imm(&b_, nir_u2u32(&b_, vas_off), 4),
+                      nir_unpack_64_2x32_split_y(&b_, va64));
+        nir_def *mask = nir_ishl(&b_, nir_imm_int(&b_, 1), idx);
+        store_u32(sva, kSlotOffBindMask,
+                  nir_ior(&b_, load_u32(sva, kSlotOffBindMask), mask));
+        nir_pop_if(&b_, bguard);
+    } else if (is_set_bar) {
+        set_flag(sva, kSlotFlagBarrier);
+    } else if (is_clr_bar) {
+        nir_def *flags = load_u32(sva, kSlotOffFlags);
+        store_u32(sva, kSlotOffFlags,
+                  nir_iand_imm(&b_, flags, ~static_cast<int>(kSlotFlagBarrier)));
+    } else if (is_tgmem) {
+        if (args.size() < 4 || !args[2].ssa || !args[3].ssa)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing tgmem operands");
+        nir_def *length = as_u32(args[2].ssa);
+        if (args[2].ssa->bit_size > 32u) {
+            nir_def *hi = nir_ushr_imm(&b_, args[2].ssa, 32u);
+            length = nir_bcsel(&b_, nir_ine_imm(&b_, hi, 0),
+                               nir_imm_int(&b_, -1), length);
+        }
+        nir_def *idx = as_u32(args[3].ssa);
+        nir_if *tguard = nir_push_if(
+            &b_, nir_ult_imm(&b_, idx, static_cast<int>(kMaxTgLens)));
+        nir_def *lens_off = nir_iadd_imm(
+            &b_, nir_ishl_imm(&b_, idx, 2), static_cast<int>(kSlotOffTgLens));
+        nir_def *old_len = load_u32_dyn(sva, lens_off);
+        nir_def *total = load_u32(sva, kSlotOffTotalTg);
+        nir_def *base = nir_isub(&b_, total, old_len);
+        nir_def *sum = nir_iadd(&b_, base, length);
+        nir_def *wrapped = nir_ior(&b_, nir_ult(&b_, total, old_len),
+                                   nir_ult(&b_, sum, base));
+        nir_def *stored_total = nir_bcsel(&b_, wrapped, nir_imm_int(&b_, -1), sum);
+        store_u32_dyn(sva, lens_off, length);
+        store_u32(sva, kSlotOffTotalTg, stored_total);
+        nir_def *mask = nir_ishl(&b_, nir_imm_int(&b_, 1), idx);
+        store_u32(sva, kSlotOffTgMask,
+                  nir_ior(&b_, load_u32(sva, kSlotOffTgMask), mask));
+        nir_push_else(&b_, tguard);
+        store_u32(sva, kSlotOffFlags,
+                  nir_ior(&b_, load_u32(sva, kSlotOffFlags),
+                          nir_imm_int(&b_, static_cast<int>(kSlotFlagInvalid))));
+        nir_pop_if(&b_, tguard);
+    } else if (is_stage) {
+        if (args.size() < 4 || !args[2].ssa || !args[3].ssa ||
+            args[2].ssa->num_components < 3u || args[3].ssa->num_components < 3u)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing stage region operands");
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            store_u32(sva, kSlotOffStageOrigin + c * 4u, nir_channel(&b_, args[2].ssa, c));
+            store_u32(sva, kSlotOffStageSize + c * 4u, nir_channel(&b_, args[3].ssa, c));
+        }
+        set_flag(sva, kSlotFlagStageIn);
+    } else if (is_disp_tg || is_disp_t) {
+        if (args.size() < 4 || !args[2].ssa || !args[3].ssa ||
+            args[2].ssa->num_components < 3u || args[3].ssa->num_components < 3u)
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing dispatch operands");
+        store_u32(sva, kSlotOffKind,
+                  nir_imm_int(&b_, static_cast<int>(is_disp_tg ? kKindDispatch
+                                                               : kKindDispatchThreads)));
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            store_u32(sva, kSlotOffGrid + c * 4u, nir_channel(&b_, args[2].ssa, c));
+            store_u32(sva, kSlotOffThreads + c * 4u, nir_channel(&b_, args[3].ssa, c));
+        }
+    }
+    nir_pop_if(&b_, guard);
+    out.ssa = nullptr;
+    return true;
+}
+
 bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
         out.type_id = inst.type_id;
 
@@ -25,6 +283,107 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             bool mesh_handled = false;
             if (!lower_mesh_object_call(name, inst, args, out, mesh_handled)) return false;
             if (mesh_handled) return true;
+        }
+
+        if (starts_with(name, "air.interpolate_")) {
+            auto stem_is = [&name](const char *s) -> bool {
+                const size_t n = std::strlen(s);
+                return name.size() >= n && name.compare(0, n, s) == 0 &&
+                       (name.size() == n || name[n] == '.');
+            };
+            enum { kAtCenter, kAtCentroid, kAtSample, kAtOffset } at = kAtCenter;
+            unsigned imode = INTERP_MODE_SMOOTH;
+            if (stem_is("air.interpolate_center_perspective")) {
+                at = kAtCenter;
+            } else if (stem_is("air.interpolate_center_no_perspective")) {
+                at = kAtCenter;
+                imode = INTERP_MODE_NOPERSPECTIVE;
+            } else if (stem_is("air.interpolate_centroid_perspective")) {
+                at = kAtCentroid;
+            } else if (stem_is("air.interpolate_centroid_no_perspective")) {
+                at = kAtCentroid;
+                imode = INTERP_MODE_NOPERSPECTIVE;
+            } else if (stem_is("air.interpolate_sample_perspective")) {
+                at = kAtSample;
+            } else if (stem_is("air.interpolate_sample_no_perspective")) {
+                at = kAtSample;
+                imode = INTERP_MODE_NOPERSPECTIVE;
+            } else if (stem_is("air.interpolate_offset_perspective")) {
+                at = kAtOffset;
+            } else if (stem_is("air.interpolate_offset_no_perspective")) {
+                at = kAtOffset;
+                imode = INTERP_MODE_NOPERSPECTIVE;
+            } else {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(pull_model: " + name + ")");
+            }
+            if (entry_.stage != AirStage::Fragment) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: non-fragment stage: " + name + ")");
+            }
+            if (args.empty() || !args[0].is_ptr || args[0].ptr.kind != PtrKind::InterpolantHandle) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: non-interpolant handle: " + name + ")");
+            }
+            auto hit = frag_input_handles_.find(args[0].ptr.metal_index);
+            if (hit == frag_input_handles_.end()) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: unknown interpolant handle: " + name + ")");
+            }
+            const FragInputHandleInfo &h = hit->second;
+            uint32_t nc = 1, bs = 32;
+            bool fp = false;
+            if (!get_vec_info(inst.type_id, nc, bs, fp) || !fp ||
+                (bs != 16u && bs != 32u) || nc < 1u || nc > 4u) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: result type: " + name + ")");
+            }
+            if (nc != h.nc || bs != h.bs) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: handle/result type mismatch: " + name + ")");
+            }
+            const unsigned expected_mode = (h.interp == AirInterpMode::NoPerspective)
+                                               ? INTERP_MODE_NOPERSPECTIVE
+                                               : INTERP_MODE_SMOOTH;
+            if (imode != expected_mode) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "UNSUPPORTED(pull_model: handle/suffix interp mismatch: " + name + ")");
+            }
+            nir_def *bary = nullptr;
+            if (at == kAtCenter) {
+                struct _nir_load_barycentric_pixel_indices bi{};
+                bi.interp_mode = imode;
+                bary = _nir_build_load_barycentric_pixel(&b_, 32, bi);
+            } else if (at == kAtCentroid) {
+                struct _nir_load_barycentric_centroid_indices bi{};
+                bi.interp_mode = imode;
+                bary = _nir_build_load_barycentric_centroid(&b_, 32, bi);
+            } else if (at == kAtSample) {
+                if (args.size() < 2 || !args[1].ssa) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "UNSUPPORTED(pull_model: missing sample id: " + name + ")");
+                }
+                struct _nir_load_barycentric_at_sample_indices si{};
+                si.interp_mode = imode;
+                bary = _nir_build_load_barycentric_at_sample(&b_, 32, as_u32(args[1].ssa), si);
+            } else {
+                if (args.size() < 2 || !args[1].ssa || args[1].ssa->num_components != 2 ||
+                    args[1].ssa->bit_size != 32) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "UNSUPPORTED(pull_model: bad offset operand: " + name + ")");
+                }
+                struct _nir_load_barycentric_at_offset_indices oi{};
+                oi.interp_mode = imode;
+                bary = _nir_build_load_barycentric_at_offset(&b_, 32, args[1].ssa, oi);
+            }
+            struct _nir_load_interpolated_input_indices idx{};
+            idx.base = static_cast<int>(h.loc);
+            idx.component = 0;
+            idx.dest_type = nir_alu_type_for(inst.type_id);
+            idx.io_semantics.location = h.vslot;
+            idx.io_semantics.num_slots = 1;
+            out.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, bary, nir_imm_int(&b_, 0), idx);
+            b_.shader->num_inputs = std::max(b_.shader->num_inputs, h.loc + 1u);
+            return true;
         }
 
         // No-op LLVM metadata/lifetime/hint intrinsics
@@ -657,7 +1016,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                  starts_with(op, "llvm.fma.") || starts_with(op, "llvm.fmuladd.")) &&
                 a0() && a1() && a2()) {
                 nir_def *r = nir_ffma_weak(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1()), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, r);
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, r);
                 return true;
             }
             if ((starts_with(op, "air.fabs.") || starts_with(op, "llvm.fabs.")) && a0()) {
@@ -665,35 +1024,35 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 return true;
             }
             if (starts_with(op, "air.saturate.") && a0()) {
-                out.ssa = nir_f2bf(&b_, nir_fsat(&b_, nir_bf2f(&b_, a0())));
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, nir_fsat(&b_, nir_bf2f(&b_, a0())));
                 return true;
             }
             if ((starts_with(op, "air.fmin.") || starts_with(op, "llvm.minnum.")) && a0() && a1()) {
-                out.ssa = nir_f2bf(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
                 return true;
             }
             if ((starts_with(op, "air.fmax.") || starts_with(op, "llvm.maxnum.")) && a0() && a1()) {
-                out.ssa = nir_f2bf(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())));
                 return true;
             }
             if (starts_with(op, "air.fmin3.") && a0() && a1() && a2()) {
                 nir_def *r = nir_fmin(&b_, nir_fmin(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, r);
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, r);
                 return true;
             }
             if (starts_with(op, "air.fmax3.") && a0() && a1() && a2()) {
                 nir_def *r = nir_fmax(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, r);
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, r);
                 return true;
             }
             if (starts_with(op, "air.clamp.") && a0() && a1() && a2()) {
                 nir_def *v = nir_fmin(&b_, nir_fmax(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1())), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, v);
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, v);
                 return true;
             }
             if (starts_with(op, "air.mix.") && a0() && a1() && a2()) {
                 nir_def *v = nir_flrp(&b_, nir_bf2f(&b_, a0()), nir_bf2f(&b_, a1()), nir_bf2f(&b_, a2()));
-                out.ssa = nir_f2bf(&b_, v);
+                out.ssa = air_to_nir_f32_to_bfloat_rte(&b_, v);
                 return true;
             }
             if (starts_with(op, "air.isnan.") && a0()) {
@@ -1435,6 +1794,59 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         // 3. Subgroup shuffles & broadcasts
+        if ((starts_with(op, "air.simd_shuffle_and_fill_up.") ||
+             starts_with(op, "air.simd_shuffle_and_fill_down.")) &&
+            a0() && a1() && a2()) {
+            meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
+            nir_def *data = a0();
+            nir_def *fill = a1();
+            if (data->num_components != fill->num_components ||
+                data->bit_size != fill->bit_size) {
+                return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                            name + " data/fill type mismatch");
+            }
+            const bool is_down = starts_with(op, "air.simd_shuffle_and_fill_down.");
+            nir_def *delta = as_u32(args[2].ssa);
+            nir_def *width = (args.size() >= 4 && args[3].ssa)
+                                 ? as_u32(args[3].ssa)
+                                 : nir_load_subgroup_size(&b_);
+            nir_def *lane = nir_load_subgroup_invocation(&b_);
+            nir_def *sub_local = nir_umod(&b_, lane, width);
+            nir_def *sub_base = nir_isub(&b_, lane, sub_local);
+            nir_def *delta_mod = nir_umod(&b_, delta, width);
+            nir_def *target_local = nullptr;
+            nir_def *src_is_data = nullptr;
+            if (is_down) {
+                // The wrapped tail lanes in each width chunk come from fill.
+                src_is_data = nir_uge(&b_, sub_local, delta);
+                target_local = nir_umod(&b_, nir_iadd(&b_, sub_local, delta_mod), width);
+            } else {
+                // The wrapped head lanes in each width chunk come from fill.
+                nir_def *delta_in_range = nir_ult(&b_, delta, width);
+                nir_def *data_room = nir_isub(&b_, width, delta);
+                src_is_data = nir_iand(&b_, delta_in_range,
+                                       nir_ult(&b_, sub_local, data_room));
+                nir_def *back = nir_isub(&b_, width, delta_mod);
+                target_local = nir_umod(&b_, nir_iadd(&b_, sub_local, back), width);
+            }
+            nir_def *target_lane = nir_iadd(&b_, sub_base, target_local);
+            auto lower_component = [&](nir_def *d, nir_def *f) -> nir_def * {
+                nir_def *src = nir_bcsel(&b_, src_is_data, d, f);
+                return _nir_build_shuffle(&b_, src, target_lane);
+            };
+            if (data->num_components == 1) {
+                out.ssa = lower_component(data, fill);
+            } else {
+                nir_def *lanes[16];
+                const unsigned nc = std::min<unsigned>(data->num_components, 16u);
+                for (unsigned ci = 0; ci < nc; ++ci)
+                    lanes[ci] = lower_component(nir_channel(&b_, data, ci),
+                                                nir_channel(&b_, fill, ci));
+                out.ssa = nir_vec(&b_, lanes, nc);
+            }
+            return true;
+        }
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
@@ -1615,6 +2027,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
         }
+
+        bool icb_handled = false;
+        const bool icb_ok = lower_icb_compute_intrinsic(name, op, inst, args, out, icb_handled);
+        if (icb_handled) return icb_ok;
 
         bool wmma_or_tensor_handled = false;
         const bool wmma_or_tensor_ok = lower_wmma_or_tensor_intrinsic(name, op, inst, args, out, wmma_or_tensor_handled);

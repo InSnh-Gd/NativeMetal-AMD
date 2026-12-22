@@ -999,6 +999,68 @@ gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
    return true;
 }
 
+namespace gm::gfx_detail {
+
+bool
+fs_has_unlowerable_msaa_sample_interp(nir_shader *fs_nir, const GmGfxCompileOptions &opts)
+{
+   if (opts.raster_sample_count <= 1u)
+      return false;
+   bool unsupported = false;
+   nir_foreach_function_impl (impl, fs_nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_barycentric_at_sample)
+               continue;
+            bool current_sample = false;
+            if (opts.sample_shading && intr->src[0].ssa && nir_def_is_intrinsic(intr->src[0].ssa)) {
+               nir_intrinsic_instr *si = nir_def_as_intrinsic(intr->src[0].ssa);
+               current_sample = (si->intrinsic == nir_intrinsic_load_sample_id);
+            }
+            if (!current_sample)
+               unsupported = true;
+         }
+      }
+   }
+   return unsupported;
+}
+
+} // namespace gm::gfx_detail
+
+bool
+lower_gfx_stage_ray_queries(nir_shader *nir,
+                            const struct radeon_info *rad_info,
+                            bool enable_rt_lowering,
+                            const gm_gfx12_rt_lower_options &rt_opts,
+                            gm_gfx12_rt_lower_result &out_rt,
+                            const char *stage_tag,
+                            std::string &out_err)
+{
+   if (!enable_rt_lowering) {
+      if (nir->info.ray_queries > 0u) {
+         out_err = std::string(stage_tag) + ": ray_queries require enable_rt_lowering = true";
+         return false;
+      }
+      return true;
+   }
+   if (!gm_mesa_lower_ray_queries_gfx12(nir, rad_info, rt_opts, &out_rt)) {
+      out_err = out_rt.error.empty()
+                    ? (std::string(stage_tag) + ": gm_mesa_lower_ray_queries_gfx12 failed")
+                    : out_rt.error;
+      return false;
+   }
+   if (out_rt.lowered_ray_queries) {
+      nir_validate_shader(nir, stage_tag);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_split_struct_vars,
+               static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp));
+   }
+   return true;
+}
+
 GmGfxCompiledPipeline
 gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
                                nir_shader *fs_nir,
@@ -1023,11 +1085,29 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
    gm_mesa_cleanup_air_nir(vs_nir);
    nir_validate_shader(vs_nir, "gm_mesa_compile_graphics_gfx12: vs entry");
 
+   gm_gfx12_rt_lower_result vs_rt;
+   if (!lower_gfx_stage_ray_queries(vs_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                    vs_rt, "gm_mesa_compile_graphics_gfx12: vs post-rq-lower",
+                                    pipe.error)) {
+      return pipe;
+   }
+
    bool fs_uses_barycentric = false;
+   gm_gfx12_rt_lower_result fs_rt;
    if (fs_nir) {
       gm_mesa_cleanup_air_nir(fs_nir);
       nir_validate_shader(fs_nir, "gm_mesa_compile_graphics_gfx12: fs entry");
       lower_fs_metal_pre_link_intrinsics(fs_nir, fs_uses_barycentric);
+      if (fs_has_unlowerable_msaa_sample_interp(fs_nir, opts)) {
+         pipe.error =
+             "UNSUPPORTED(pull_model: MSAA arbitrary sample interpolation requires sample positions ABI)";
+         return pipe;
+      }
+      if (!lower_gfx_stage_ray_queries(fs_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                       fs_rt, "gm_mesa_compile_graphics_gfx12: fs post-rq-lower",
+                                       pipe.error)) {
+         return pipe;
+      }
       NIR_PASS(_, fs_nir, nir_lower_io_to_scalar,
                static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out),
                nullptr, nullptr);
@@ -1144,6 +1224,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       pipe.vs.num_user_sgprs = vs_args.num_user_sgprs;
       pipe.vs.uses_stage_table = vs_args.uses_stage_table;
       pipe.vs.uses_tier2_heap = vs_args.uses_tier2_heap;
+      pipe.vs.rt = std::move(vs_rt);
    }
 
    /* ============================= FS (GFX12 PS) ============================= */
@@ -1263,6 +1344,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       pipe.fs.num_user_sgprs = fs_args.num_user_sgprs;
       pipe.fs.uses_stage_table = fs_args.uses_stage_table;
       pipe.fs.uses_tier2_heap = fs_args.uses_tier2_heap;
+      pipe.fs.rt = std::move(fs_rt);
 
       if (opts.fs_has_epilog) {
          GmPsEpilogOptions ep_opts;

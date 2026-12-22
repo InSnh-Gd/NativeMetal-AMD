@@ -262,6 +262,8 @@ enum class AirArgKind : uint8_t {
     AccelerationStructure,
     IntersectionFunctionTable,
     IndirectCommandBuffer,
+    CommandBuffer,
+    ComputePipelineState,
     Tensor,
     BarycentricCoord,
     AmplificationId,
@@ -318,6 +320,9 @@ struct AirArgMeta {
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
     bool centroid_interp = false;
+    // `air.interpolation_function`: this fragment input is an opaque `interpolant` handle
+    // (`ptr addrspace(1)`), read only through `air.interpolate_*` pull-model intrinsics.
+    bool interpolation_function = false;
     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
     std::string type_name;
     std::string arg_name;

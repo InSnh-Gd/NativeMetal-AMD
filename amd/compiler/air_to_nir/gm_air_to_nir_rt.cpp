@@ -22,6 +22,85 @@ constexpr uint32_t kRtFnEntryOffsetArgBufVa = 8u;
 constexpr uint32_t kRtFnEntryOffsetSlotFlags = 48u;
 constexpr uint32_t kRtFnSlotFlagValid = 1u << 0;
 
+enum class IftTargetKind : uint8_t { Unknown = 0, BoundingBox = 1, Triangle = 2 };
+
+struct IftTargetSig {
+    IftTargetKind kind = IftTargetKind::Unknown;
+    std::vector<std::string> arg_tags;
+};
+
+IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) {
+    IftTargetSig sig;
+    auto get_md = [&](uint32_t id) -> const AirMetadata * {
+        return (id > 0u && id < tm.metadata.size()) ? &tm.metadata[id] : nullptr;
+    };
+    auto md_str = [&](uint32_t id, std::string &out) -> bool {
+        const AirMetadata *m = get_md(id);
+        if (!m || m->kind != MdKind::String) return false;
+        out = m->str;
+        return true;
+    };
+    if (auto nit = tm.named_metadata.find("air.intersection");
+        nit != tm.named_metadata.end()) {
+        for (uint32_t mid : nit->second) {
+            const AirMetadata *en = get_md(mid);
+            if (!en || en->kind != MdKind::Node || en->operands.empty()) continue;
+            const AirMetadata *fn_md = get_md(en->operands[0]);
+            if (!fn_md || fn_md->kind != MdKind::Value || fn_md->val_id != tf.value_id) continue;
+            if (en->operands.size() >= 3u) {
+                const AirMetadata *args_md = get_md(en->operands[2]);
+                if (args_md && args_md->kind == MdKind::Node) {
+                    sig.arg_tags.assign(tf.arg_value_ids.size(), std::string{});
+                    for (uint32_t aid : args_md->operands) {
+                        const AirMetadata *an = get_md(aid);
+                        if (!an || an->kind != MdKind::Node || an->operands.empty()) continue;
+                        const AirMetadata *idx_md = get_md(an->operands[0]);
+                        uint32_t aidx = 0u;
+                        if (idx_md && idx_md->kind == MdKind::Value) {
+                            const AirConstant *c = tm.lookup_constant(nullptr, idx_md->val_id);
+                            if (c && c->kind == ValueKind::ConstInt) {
+                                aidx = static_cast<uint32_t>(c->int_val);
+                            } else if (c && c->kind == ValueKind::ConstNull) {
+                                aidx = 0u;
+                            }
+                        }
+                        if (aidx >= sig.arg_tags.size()) continue;
+                        for (size_t oi = 1; oi < an->operands.size(); ++oi) {
+                            std::string s;
+                            if (!md_str(an->operands[oi], s)) continue;
+                            if (s == "air.origin" || s == "air.direction" ||
+                                s == "air.min_distance" || s == "air.max_distance" ||
+                                s == "air.barycentric_coord" || s == "air.primitive_id" ||
+                                s == "air.geometry_id" || s == "air.instance_id" ||
+                                s == "air.user_instance_id" || s == "air.front_facing") {
+                                sig.arg_tags[aidx] = s;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t oi = 3; oi < en->operands.size(); ++oi) {
+                const AirMetadata *ext = get_md(en->operands[oi]);
+                if (!ext || ext->kind != MdKind::Node || ext->operands.empty()) continue;
+                std::string tag;
+                if (!md_str(ext->operands[0], tag) || tag != "air.intersection_tags") continue;
+                for (size_t ti = 1; ti < ext->operands.size(); ++ti) {
+                    std::string ts;
+                    if (!md_str(ext->operands[ti], ts)) continue;
+                    if (ts == "bounding_box" || ts == "curve") {
+                        sig.kind = IftTargetKind::BoundingBox;
+                    } else if (ts == "triangle" && sig.kind == IftTargetKind::Unknown) {
+                        sig.kind = IftTargetKind::Triangle;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return sig;
+}
+
 bool ends_with(const std::string &s, const char *suffix) {
     const size_t slen = std::strlen(suffix);
     return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
@@ -68,6 +147,32 @@ nir_def *AirToNirLowerer::load_stage_table_slot_va(uint32_t slot) {
         &b_, 2, 32, tbl,
         nir_imm_int(&b_, static_cast<int>(kGmStageTableBufVaBase + slot * 8u)), idx);
     return nir_pack_64_2x32(&b_, va_pair);
+}
+
+nir_def *AirToNirLowerer::load_vft_remap_target_id(uint32_t loc, nir_def *slot_idx) {
+    nir_def *vft_va = load_stage_table_slot_va(loc);
+    nir_variable *tid_var =
+        nir_local_variable_create(b_.impl, glsl_uint_type(), "vft_remap_tid");
+    nir_store_var(&b_, tid_var, nir_imm_int(&b_, static_cast<int>(kGmNativeVftEmptySlot)), 1);
+    const auto acc = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+    nir_def *va_ok = nir_ine_imm(&b_, vft_va, 0);
+    nir_if *if_va = nir_push_if(&b_, va_ok);
+    {
+        nir_def *cnt = nir_load_global(&b_, 1, 32, vft_va, .access = acc, .align_mul = 4u);
+        nir_def *in_b = nir_ult(&b_, slot_idx, cnt);
+        nir_if *if_b = nir_push_if(&b_, in_b);
+        {
+            nir_def *off = nir_iadd_imm(
+                &b_, nir_u2u64(&b_, nir_imul_imm(&b_, slot_idx, 4u)),
+                static_cast<int64_t>(kGmNativeVftRemapHeaderBytes));
+            nir_def *tid = nir_load_global(
+                &b_, 1, 32, nir_iadd(&b_, vft_va, off), .access = acc, .align_mul = 4u);
+            nir_store_var(&b_, tid_var, tid, 1);
+        }
+        nir_pop_if(&b_, if_b);
+    }
+    nir_pop_if(&b_, if_va);
+    return nir_load_var(&b_, tid_var);
 }
 
 bool AirToNirLowerer::bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
@@ -181,9 +286,21 @@ bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
             targets.push_back(Target{tm, tf, &table[ti].func_constants, false});
         }
 
+        const bool use_remap =
+            is_ift ? opts_.rt_ift_use_remap_table : opts_.rt_vft_use_remap_table;
+        if (use_remap) {
+            if (loc >= kGmStageTableSlot) {
+                return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                            std::string(is_ift ? "IFT" : "VFT") +
+                                " location_index exceeds Stage Table direct buffer slots (0..30)");
+            }
+            idx_def = load_vft_remap_target_id(loc, idx_def);
+        }
+
         uint64_t const_idx = 0;
-        if (targets.size() == 1u ||
-            (eval_const_u64(idx_def, const_idx) && const_idx < targets.size())) {
+        if (!use_remap &&
+            (targets.size() == 1u ||
+             (eval_const_u64(idx_def, const_idx) && const_idx < targets.size()))) {
             const size_t pick = (targets.size() == 1u) ? 0u : static_cast<size_t>(const_idx);
             if (targets[pick].is_empty) {
                 out_ret = make_zero_val(inst.type_id);
@@ -599,13 +716,209 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             nir_store_var(&b_, rq_ref.rq_motion_time_var, args[7].ssa, 1);
         }
 
+        const AirVal *ift_arg = nullptr;
+        for (size_t ai = 7; ai < args.size(); ++ai) {
+            if (args[ai].is_ptr && args[ai].ptr.kind == PtrKind::IntersectionFuncTable) {
+                ift_arg = &args[ai];
+                break;
+            }
+        }
+        const bool use_ift_remap = (ift_arg != nullptr && opts_.rt_ift_use_remap_table);
+        uint32_t ift_loc = 0u;
+        const std::vector<GmAirLinkedFunctionTarget> *ift_tbl = nullptr;
+        if (use_ift_remap) {
+            ift_loc = ift_arg->ptr.vft_location;
+            if (ift_loc >= kGmStageTableSlot) {
+                return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                            "IFT location_index exceeds Stage Table direct buffer slots (0..30)");
+            }
+            meta_.rt_uses_ift = true;
+            if (auto it_tbl = opts_.intersection_function_tables.find(ift_loc);
+                it_tbl != opts_.intersection_function_tables.end()) {
+                if (it_tbl->second.size() > opts_.rt_ift_inline_max) {
+                    return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                                "IFT remap table exceeds rt_ift_inline_max at location " +
+                                    std::to_string(ift_loc));
+                }
+                ift_tbl = &it_tbl->second;
+            }
+        }
+
+        auto build_ift_call_args = [&](const IftTargetSig &sig,
+                                       const AirFunction &tf,
+                                       std::vector<AirVal> &out_args) -> bool {
+            out_args.clear();
+            out_args.reserve(tf.arg_value_ids.size());
+            if (sig.arg_tags.size() != tf.arg_value_ids.size()) {
+                return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                            "IFT intersection function missing !air.intersection arg metadata: " +
+                                tf.name);
+            }
+            for (size_t ai = 0; ai < sig.arg_tags.size(); ++ai) {
+                const std::string &tag = sig.arg_tags[ai];
+                AirVal av{};
+                av.type_id = (ai < tf.arg_type_ids.size()) ? tf.arg_type_ids[ai] : 0u;
+                if (tag == "air.origin") {
+                    av.ssa = nir_rq_load(&b_, 3, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_object_ray_origin);
+                } else if (tag == "air.direction") {
+                    av.ssa = nir_rq_load(&b_, 3, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_object_ray_direction);
+                } else if (tag == "air.min_distance") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_tmin);
+                } else if (tag == "air.max_distance") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                         .ray_query_value = nir_ray_query_value_intersection_t);
+                } else if (tag == "air.barycentric_coord") {
+                    av.ssa = nir_rq_load(&b_, 2, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+                } else if (tag == "air.primitive_id") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+                } else if (tag == "air.geometry_id") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+                } else if (tag == "air.instance_id") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_instance_id);
+                } else if (tag == "air.user_instance_id") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_instance_custom_index);
+                } else if (tag == "air.front_facing") {
+                    av.ssa = nir_rq_load(&b_, 1, 1, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_intersection_front_face);
+                } else {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "UNSUPPORTED(IFT intersection arg '" + tag + "' in " + tf.name + ")");
+                }
+                out_args.push_back(std::move(av));
+            }
+            return true;
+        };
+
         nir_push_loop(&b_);
         {
             nir_def *cont = nir_rq_proceed(&b_, 1, &rq->def);
             nir_push_if(&b_, nir_inot(&b_, cont));
             nir_jump(&b_, nir_jump_break);
             nir_pop_if(&b_, nullptr);
-            if (is_bbox || is_curve) {
+            if (use_ift_remap) {
+                nir_def *sbt_slot = nir_rq_load(
+                    &b_, 1, 32, &rq->def, .committed = false,
+                    .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+                nir_def *tid = load_vft_remap_target_id(ift_loc, sbt_slot);
+                nir_def *cand_type = nir_rq_load(
+                    &b_, 1, 32, &rq->def, .committed = false,
+                    .ray_query_value = nir_ray_query_value_intersection_type);
+                /* radv_nir_lower_ray_queries.c: committed=false returns 0=triangle, 1=AABB. */
+                nir_def *is_cand_tri = nir_ieq_imm(&b_, cand_type, 0);
+
+                std::vector<std::pair<size_t, IftTargetSig>> tri_targets;
+                std::vector<std::pair<size_t, IftTargetSig>> bbox_targets;
+                if (ift_tbl) {
+                    for (size_t ti = 0; ti < ift_tbl->size(); ++ti) {
+                        if ((*ift_tbl)[ti].is_empty_slot) continue;
+                        const AirModule *tm = (*ift_tbl)[ti].module.get();
+                        const AirFunction *tf =
+                            tm ? tm->find_function_by_name((*ift_tbl)[ti].entry_name) : nullptr;
+                        if (!tm || !tf || tf->is_declaration) {
+                            return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                        "IFT remap target missing definition: " +
+                                            (*ift_tbl)[ti].entry_name);
+                        }
+                        IftTargetSig sig = inspect_ift_target_sig(*tm, *tf);
+                        if (sig.kind == IftTargetKind::BoundingBox) {
+                            bbox_targets.emplace_back(ti, std::move(sig));
+                        } else if (sig.kind == IftTargetKind::Triangle) {
+                            tri_targets.emplace_back(ti, std::move(sig));
+                        } else {
+                            return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                        "IFT remap target missing !air.intersection tag: " +
+                                            (*ift_tbl)[ti].entry_name);
+                        }
+                    }
+                }
+
+                nir_if *if_tri = nir_push_if(&b_, is_cand_tri);
+                {
+                    /* Triangle: empty (0xFFFFFFFF) or opaque override (0xFFFFFFFE) confirms. */
+                    nir_def *is_empty =
+                        nir_ieq_imm(&b_, tid, static_cast<int>(kGmNativeVftEmptySlot));
+                    nir_def *is_opaque =
+                        nir_ieq_imm(&b_, tid, static_cast<int>(kGmNativeIftOpaqueTriSlot));
+                    nir_def *confirm_default = nir_ior(&b_, is_empty, is_opaque);
+                    std::vector<nir_if *> opened;
+                    opened.push_back(nir_push_if(&b_, confirm_default));
+                    nir_rq_confirm_intersection(&b_, &rq->def);
+                    nir_push_else(&b_, opened.back());
+                    for (const auto &[ti, sig] : tri_targets) {
+                        const auto &ent = (*ift_tbl)[ti];
+                        const AirModule *tm = ent.module.get();
+                        const AirFunction *tf = tm->find_function_by_name(ent.entry_name);
+                        opened.push_back(nir_push_if(&b_, nir_ieq_imm(&b_, tid, static_cast<int>(ti))));
+                        std::vector<AirVal> t_args;
+                        if (!build_ift_call_args(sig, *tf, t_args)) return false;
+                        AirVal t_ret;
+                        if (!inline_call_target(*tm, *tf, t_args, UINT32_MAX, t_ret,
+                                                &ent.func_constants)) {
+                            return false;
+                        }
+                        nir_def *acc = t_ret.ssa ? t_ret.ssa
+                                                 : (t_ret.is_agg && !t_ret.agg.empty() ? t_ret.agg[0].ssa : nullptr);
+                        if (acc) {
+                            if (acc->bit_size != 1u) acc = nir_ine_imm(&b_, acc, 0);
+                            nir_if *if_acc = nir_push_if(&b_, acc);
+                            nir_rq_confirm_intersection(&b_, &rq->def);
+                            nir_pop_if(&b_, if_acc);
+                        }
+                        nir_push_else(&b_, opened.back());
+                    }
+                    for (auto it = opened.rbegin(); it != opened.rend(); ++it) {
+                        nir_pop_if(&b_, *it);
+                    }
+                }
+                nir_push_else(&b_, if_tri);
+                {
+                    /* AABB: only bound bounding_box targets call generate_intersection;
+                     * empty (0xFFFFFFFF) and opaque-tri (0xFFFFFFFE) safely miss. */
+                    std::vector<nir_if *> opened;
+                    for (const auto &[ti, sig] : bbox_targets) {
+                        const auto &ent = (*ift_tbl)[ti];
+                        const AirModule *tm = ent.module.get();
+                        const AirFunction *tf = tm->find_function_by_name(ent.entry_name);
+                        opened.push_back(nir_push_if(&b_, nir_ieq_imm(&b_, tid, static_cast<int>(ti))));
+                        std::vector<AirVal> b_args;
+                        if (!build_ift_call_args(sig, *tf, b_args)) return false;
+                        AirVal b_ret;
+                        if (!inline_call_target(*tm, *tf, b_args, UINT32_MAX, b_ret,
+                                                &ent.func_constants)) {
+                            return false;
+                        }
+                        nir_def *acc = nullptr;
+                        nir_def *hit_t = nullptr;
+                        if (b_ret.is_agg && b_ret.agg.size() >= 2u) {
+                            acc = b_ret.agg[0].ssa;
+                            hit_t = b_ret.agg[1].ssa;
+                        } else if (b_ret.ssa) {
+                            acc = b_ret.ssa;
+                            hit_t = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
+                                                .ray_query_value = nir_ray_query_value_intersection_t);
+                        }
+                        if (acc && hit_t) {
+                            if (acc->bit_size != 1u) acc = nir_ine_imm(&b_, acc, 0);
+                            nir_if *if_acc = nir_push_if(&b_, acc);
+                            nir_rq_generate_intersection(&b_, &rq->def, hit_t);
+                            nir_pop_if(&b_, if_acc);
+                        }
+                        nir_push_else(&b_, opened.back());
+                    }
+                    for (auto it = opened.rbegin(); it != opened.rend(); ++it) {
+                        nir_pop_if(&b_, *it);
+                    }
+                }
+                nir_pop_if(&b_, if_tri);
+            } else if (is_bbox || is_curve) {
                 nir_def *cand_t = nir_rq_load(&b_, 1, 32, &rq->def,
                                               .committed = false,
                                               .ray_query_value = nir_ray_query_value_intersection_t);

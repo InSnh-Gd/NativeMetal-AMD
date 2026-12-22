@@ -251,6 +251,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::IntersectionFunctionTable;
         } else if (key == "air.indirect_command_buffer") {
             arg.kind = AirArgKind::IndirectCommandBuffer;
+        } else if (key == "air.command_buffer") {
+            arg.kind = AirArgKind::CommandBuffer;
+        } else if (key == "air.compute_pipeline_state") {
+            arg.kind = AirArgKind::ComputePipelineState;
         } else if (key == "air.tensor") {
             arg.kind = AirArgKind::Tensor;
         } else if (key == "air.barycentric_coord") {
@@ -346,6 +350,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.has_location_index = true;
                 ++i;
             }
+        } else if (key == "air.interpolation_function") {
+            arg.interpolation_function = true;
         } else if (key == "air.front_facing") {
             arg.kind = AirArgKind::FrontFacing;
         } else if (key == "air.sample_id") {

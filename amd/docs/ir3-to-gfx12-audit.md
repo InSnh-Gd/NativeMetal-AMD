@@ -26,7 +26,7 @@ Systematic regex and manual source audit of all 7 upstream frontend files (`air_
 | 12 | Coordinate space, clip-Z `[0,1]`, Y-flip, winding, `PointCoord` | 10 | **High (Graphics Conformance)** | Frontend emits raw Metal semantics (Y-up, Z∈[0,1]); viewport Y-flip (`PA_CL_VPORT_YSCALE < 0`), `DX_CLIP_SPACE_DEF=1`, front-face winding flip, provoking vertex, and `PointCoord` origin are handled in GFX12 `ac_nir` + PM4 rasterizer state. |
 | 13 | `ir3` instruction workarounds (shared atomic `base=0`, FP16 `DSX`/`DSY` widen, atomic NAND reject) | 6 | **Low (Safe)** | Shared atomic `base=0` fold is clean/valid on GFX12; FP16 `ddx`/`ddy` widen is safe (configurable via option; GFX12 sets `scalarize_ddx=true`); atomic NAND remains fail-closed rejected. |
 | 14 | `ir3_spill.c` `B×D` matrix OOM guard & Adreno CABI reflection structs | 22 | **Medium (Cleanup)** | Replace `ir3_spill_matrix_limit_for_stage` with backend-neutral block-def DoS budget; strip all Adreno CABI structs (`vs_out_reg`, `vs_vpc_dst`, `vpc_interp_mode`, `max_half_reg`, `ir3_bytes`, `A740` linkage). |
-| 15 | Unimplemented Metal 3/4 opcodes & stages (fail-closed audit) | 9 areas | **Required (Fail-Closed)** | Explicitly return `GM_AIR_ERR_UNSUPPORTED_*` + structured `UNSUPPORTED(<reason>)` for unsupported Metal 3/4 features (tensor/matmul2d, mesh/object, tessellation, RT, ICB, barycentrics/pull-model/vertex-amplification, `simd_shuffle_and_fill_*`, and general BF16 outside WMMA). |
+| 15 | Remaining unsupported Metal 3/4 opcodes and stages (fail-closed audit) | 8 areas | **Required (Fail-Closed)** | Keep structured `GM_AIR_ERR_UNSUPPORTED_*` for tensor/matmul2d, mesh/object, tessellation, RT, vertex amplification, MSAA>1 arbitrary sample interpolation without the sample-positions ABI, and extended i64 atomic forms rejected by Apple's MSL compiler. Compute ICB's tested subset, barycentric/pull-model rendering, general bfloat arithmetic/casts with explicit RNE, and `air.simd_shuffle_and_fill_{up,down}` now pass on RX 9060 XT; bary/pull capability selectors remain unadvertised until API/capability conformance is complete. |
 
 ---
 
@@ -49,7 +49,7 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
 | `float_mul_add{16,32,64}` | `has_fmad \| fuse` (`!has_ffma`) | **`has_ffma`** (`ac_nir.c:45-55`) | `air_to_nir.cpp:7652,8775` keep `nir_fp_no_reassoc \| nir_fp_no_transform` without `nir_fp_no_contract`; GFX12 fuses to full-rate `v_fma_f32` / `v_pk_fma_f16`. |
 | `has_bfe` / `has_bfm` / `has_bitfield_select` | `false` (`air_to_nir.cpp:8214`) | **`true`** (`ac_nir.c:87-89`) | Shift-based extraction at `L8214` is valid NIR; `nir_opt_algebraic` folds to `ubfe`/`ibfe` on GFX12. |
 | `lower_layer_fs_input_to_sysval` | `false` | **`true`** (`ac_nir.c:138`) | `air_to_nir.cpp:3462-3472` emits `load_input(VARYING_SLOT_LAYER)`; GFX12 NIR lowering converts it cleanly or frontend can emit sysval directly. |
-| `lower_bfloat16_conversions` / `has_bfdot2_bfadd` | `false` | **`true`** (`ac_nir.c:85,101`) | Enables GFX12 BF16 WMMA cooperative-matrix lowering; general non-WMMA BF16 ALU remains fail-closed until verified. |
+| `lower_bfloat16_conversions` / `has_bfdot2_bfadd` | `false` | **`true`** (`ac_nir.c:85,101`) | Mesa's generic Vulkan conversion option may truncate, so AIR-originated Metal bfloat casts/arithmetic use `air_to_nir_f32_to_bfloat_rte` for round-to-nearest-even and NaN quieting; live MSL 3.2 exact-midpoint and bfloat arithmetic tests pass. GFX12 BF16 WMMA continues through the cooperative-matrix path. |
 | `support_16bit_alu` / `vectorize_vec2_16bit` | Adreno half-reg file | **`true`** (`ac_nir.c:124-125`) | Native `half` 16-bit NIR SSA preserved (`allow_fp16 = true`) maps directly to GFX12 packed 16-bit VALU (`v_pk_*_f16`). |
 | `io_options` | Adreno 32-bit VFD/VPC | `nir_io_16bit_input_output_support \| prefer_scalar_fs_inputs \| use_frag_result_dual_src_blend` (`ac_nir.c:129-137`) | Enables native 16-bit varying/RT packing; current 32-bit widening remains valid and safe. |
 | `discard_is_demote` | `false` | **`true`** (`ac_nir.c:126`) | `nir_demote` / `nir_discard` both map cleanly to GFX12 `s_wqm` / demote semantics. |
@@ -137,17 +137,19 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
 - **Exact locations**: `air_to_nir.hpp:126, 159-187`; `air_to_nir_cabi.h:2-430, 595`.
 - **GFX12 Disposition**: Replace `ir3_spill_matrix_limit_for_stage` with backend-neutral `max_block_def_product` DoS ceiling. Replace Adreno reflection structs with clean `GmAir*` reflection types containing zero Adreno/A6XX/VPC/IR3 register fields.
 
-### Category 15: Unimplemented Metal 3/4 Features (Fail-Closed `UNSUPPORTED(reason)`)
-- **GFX12 Disposition**: Explicitly detect and fail closed with `GM_AIR_ERR_UNSUPPORTED_*` and structured `UNSUPPORTED(<feature>)` diagnostics for:
-  1. General `bfloat16` scalar/vector arithmetic outside cooperative-matrix WMMA
-  2. `air.tensor*` / `mpp::tensor_ops::matmul2d`
-  3. `!air.mesh` / `!air.object` entry points & mesh intrinsics
-  4. Tessellation (`air.patch*` / `air.position_in_patch`)
-  5. Hardware Ray Tracing (`air.acceleration_structure`, `air.intersect_*`, `air.intersection_function_table`)
-  6. Indirect Command Buffers (`air.indirect_command_buffer`, `air.render_command`, `air.compute_command`)
-  7. Barycentrics (`air.barycentric_coord`), pull-model interpolation, vertex amplification (`air.amplification_id`)
-  8. `air.simd_shuffle_and_fill_*`
-  9. FP8 WMMA (`UNTESTED / RELEASE-BLOCKING`)
+### Category 15: Remaining Unsupported Metal 3/4 Features (Fail-Closed `UNSUPPORTED(reason)`)
+- Keep deterministic `GM_AIR_ERR_UNSUPPORTED_*` diagnostics for:
+  1. `air.tensor*` / `mpp::tensor_ops::matmul2d`
+  2. `!air.mesh` / `!air.object` entry points and mesh intrinsics
+  3. Tessellation (`air.patch*` / `air.position_in_patch`)
+  4. Hardware Ray Tracing (`air.acceleration_structure`, `air.intersect_*`, `air.intersection_function_table`)
+  5. Vertex amplification (`air.amplification_id`)
+  6. MSAA>1 arbitrary-sample pull interpolation where sample positions are not available through the gfx_bridge/RADV ABI
+  7. Extended i64 atomic declarations rejected by Apple's MSL compiler
+  8. FP8 WMMA (`UNTESTED / RELEASE-BLOCKING`)
+- Physical RX 9060 XT runs on 2026-12-22 passed the tested Compute ICB CPU/GPU encoding subset, barycentric and pull-model center/centroid/offset rendering, and MSL3 float atomics, u64 min/max, bfloat conversions/arithmetic, texture atomics, and SIMD shuffle/fill. Barycentric/pull capability selectors remain unadvertised until selector/capability conformance is wired. Apple MSL's extended-i64 atomic source note is a compiler limitation; those operations did not run.
+- The bfloat test found an actual RNE mismatch: Mesa's generic Vulkan `f2bf` conversion may truncate, producing `0x3ee6` instead of the Metal RNE result `0x3ee4` for the exact test midpoint after multiply/add. AIR-originated bfloat casts now use `air_to_nir_f32_to_bfloat_rte`; the full live MSL test and Debug/Release AIR-to-ACO checks pass.
+- `air.simd_shuffle_and_fill_{up,down}` lowers per component to one `nir_intrinsic_shuffle` after selecting `data`/`fill` per source lane within each width chunk, and sets `uses_subgroups` plus `requires_simdgroup_32`. Explicit-width and default-width cases pass the live `test-metal3-msl3-atomics.m` oracle.
 
 ---
 

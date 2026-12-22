@@ -115,6 +115,9 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 void
 lower_fs_metal_pre_link_intrinsics(nir_shader *fs_nir, bool &out_uses_barycentric_coord);
 
+bool
+fs_has_unlowerable_msaa_sample_interp(nir_shader *fs_nir, const GmGfxCompileOptions &opts);
+
 void
 lower_fs_provoking_vtx_arg(nir_shader *fs_nir, const gm_gfx12_fs_args &fs_args);
 

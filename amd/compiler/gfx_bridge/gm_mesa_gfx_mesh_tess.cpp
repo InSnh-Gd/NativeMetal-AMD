@@ -50,10 +50,17 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
       color_mask_32 |= (static_cast<uint32_t>(gfx_opts.color_write_masks[i] & 0xFu) << (i * 4u));
    }
 
+   if (fs_has_unlowerable_msaa_sample_interp(fs_nir, gfx_opts)) {
+      out_err =
+          "UNSUPPORTED(pull_model: MSAA arbitrary sample interpolation requires sample positions ABI)";
+      return false;
+   }
+
    ac_nir_lower_ps_early_options early_opts = {};
    early_opts.msaa_disabled = (gfx_opts.raster_sample_count <= 1u);
    early_opts.vrs_disabled = true;
    early_opts.custom_sample_locations_disabled = true;
+   early_opts.sample_shading = gfx_opts.sample_shading;
    early_opts.alpha_func = COMPARE_FUNC_ALWAYS;
    early_opts.color_mask = color_mask_32;
    NIR_PASS(_, fs_nir, ac_nir_lower_ps_early, &early_opts);

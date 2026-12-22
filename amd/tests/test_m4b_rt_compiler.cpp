@@ -13,6 +13,7 @@
 #include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
+#include "gm_mesa_gfx_bridge.h"
 #include "aco_nir_call_attribs.h"
 
 #include <cstdio>
@@ -73,6 +74,36 @@ bool has_insn(const std::string &disasm, const char *mnemonic) {
     return disasm.find(mnemonic) != std::string::npos;
 }
 
+uint32_t count_nir_ifs_in_list(const struct exec_list *cf_list) {
+    uint32_t n = 0u;
+    foreach_list_typed (nir_cf_node, node, node, cf_list) {
+        if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            ++n;
+            n += count_nir_ifs_in_list(&nif->then_list);
+            n += count_nir_ifs_in_list(&nif->else_list);
+        } else if (node->type == nir_cf_node_loop) {
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            n += count_nir_ifs_in_list(&loop->body);
+        }
+    }
+    return n;
+}
+
+uint32_t count_global_loads(nir_shader *nir) {
+    uint32_t n = 0u;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                auto *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_load_global) ++n;
+            }
+        }
+    }
+    return n;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -96,6 +127,13 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_mlas = find_entry(*mod, "rt_mlas_multi_level_query");
     const AirEntryPointMeta *ep_ift = find_entry(*mod, "rt_ift_dispatch");
     const AirEntryPointMeta *ep_vft = find_entry(*mod, "rt_vft_dispatch");
+    const AirEntryPointMeta *ep_vft_const0 = find_entry(*mod, "rt_vft_dispatch_const0");
+    const AirEntryPointMeta *ep_vft_bad_slot = find_entry(*mod, "rt_vft_bad_slot");
+    const AirEntryPointMeta *ep_vft_frag = find_entry(*mod, "rt_vft_frag");
+    const AirEntryPointMeta *ep_shadow_vs = find_entry(*mod, "shadow_vs");
+    const AirEntryPointMeta *ep_shadow_fs = find_entry(*mod, "shadow_fs");
+    const AirEntryPointMeta *ep_ift_remap = find_entry(*mod, "rt_ift_intersector_remap");
+    const AirEntryPointMeta *ep_ift_remap_bad = find_entry(*mod, "rt_ift_remap_bad_slot");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -297,6 +335,261 @@ int main(int argc, char **argv) {
                       has_insn(res.disasm, "s_swappc_b64"),
                   (std::string(fam_tag) + ": large VFT emits ACO s_swappc_b64").c_str(), res.error);
             ralloc_free(nout.nir);
+        }
+
+        /* 6c. Runtime VFT Remap BO (Compute 2-target, 1-target const0 non-fold, Fragment) */
+        {
+            check(ep_vft_const0 != nullptr && ep_vft_frag != nullptr && ep_vft_bad_slot != nullptr,
+                  (std::string(fam_tag) + ": VFT remap fixture entries present").c_str());
+            GmAirLinkedFunctionTarget t0, t1;
+            t0.module = mod;
+            t0.entry_name = "vft_shade_a";
+            t1.module = mod;
+            t1.entry_name = "vft_shade_b";
+
+            /* 6c-i. Compute 2-target with remap BO */
+            {
+                GmAirLoweringOptions lopts;
+                lopts.visible_function_tables[0u] = {t0, t1};
+                lopts.rt_vft_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft, lopts);
+                const uint32_t n_ifs = nout.nir ? count_nir_ifs_in_list(&nir_shader_get_entrypoint(nout.nir)->body) : 0u;
+                const uint32_t n_gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          !nout.meta.rt_uses_indirect_vft && nout.meta.uses_stage_table &&
+                          n_ifs >= 4u && n_gloads >= 2u,
+                      (std::string(fam_tag) + ": VFT remap compute 2-target NIR (stage_table, 4+ ifs, 2+ global loads)").c_str(),
+                      "ifs=" + std::to_string(n_ifs) + " gloads=" + std::to_string(n_gloads) +
+                          " st=" + std::to_string(nout.meta.uses_stage_table) + " err=" + nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.indirect_call_count == 0u &&
+                              !has_insn(res.disasm, "s_swappc_b64"),
+                          (std::string(fam_tag) + ": VFT remap compute compiles cleanly without s_swappc_b64").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+
+            /* 6c-ii. Compute 1-target const slot 0 must NOT constant-fold */
+            {
+                GmAirLoweringOptions lopts;
+                lopts.visible_function_tables[0u] = {t0};
+                lopts.rt_vft_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft_const0, lopts);
+                const uint32_t n_ifs = nout.nir ? count_nir_ifs_in_list(&nir_shader_get_entrypoint(nout.nir)->body) : 0u;
+                const uint32_t n_gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.uses_stage_table && n_ifs >= 3u && n_gloads >= 2u,
+                      (std::string(fam_tag) + ": VFT remap 1-target const0 not folded").c_str(),
+                      "ifs=" + std::to_string(n_ifs) + " gloads=" + std::to_string(n_gloads) +
+                          " st=" + std::to_string(nout.meta.uses_stage_table) + " err=" + nout.error_detail);
+                if (nout.nir) ralloc_free(nout.nir);
+            }
+
+            /* 6c-iii. Fragment 2-target with remap BO */
+            if (ep_vft_frag) {
+                GmAirLoweringOptions lopts;
+                lopts.visible_function_tables[0u] = {t0, t1};
+                lopts.rt_vft_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft_frag, lopts);
+                const uint32_t n_ifs = nout.nir ? count_nir_ifs_in_list(&nir_shader_get_entrypoint(nout.nir)->body) : 0u;
+                const uint32_t n_gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.uses_stage_table && !nout.meta.rt_uses_indirect_vft &&
+                          n_ifs >= 4u && n_gloads >= 2u,
+                      (std::string(fam_tag) + ": VFT remap fragment 2-target NIR").c_str(),
+                      "ifs=" + std::to_string(n_ifs) + " gloads=" + std::to_string(n_gloads) +
+                          " st=" + std::to_string(nout.meta.uses_stage_table) + " err=" + nout.error_detail);
+                if (nout.nir) ralloc_free(nout.nir);
+            }
+
+            /* 6c-iv. Fail-closed: location_index >= kGmStageTableSlot (31) rejected */
+            if (ep_vft_bad_slot) {
+                GmAirLoweringOptions lopts;
+                lopts.visible_function_tables[31u] = {t0};
+                lopts.rt_vft_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_vft_bad_slot, lopts);
+                check(nout.status == GM_AIR_ERR_BUDGET_EXCEEDED && !nout.nir,
+                      (std::string(fam_tag) + ": VFT remap rejects location_index >= 31").c_str(),
+                      nout.error_detail);
+            }
+        }
+
+        /* 6d. Render-stage Fragment ray_query (shadow_vs + shadow_fs via gm_mesa_compile_graphics_gfx12) */
+        {
+            check(ep_shadow_vs != nullptr && ep_shadow_fs != nullptr,
+                  (std::string(fam_tag) + ": shadow_vs/shadow_fs fixture entries present").c_str());
+            if (ep_shadow_vs && ep_shadow_fs) {
+                GmAirLoweringOptions lopts;
+                GmAirNirOutput vs_out = lower_air_to_nir(copts, *mod, *ep_shadow_vs, lopts);
+                GmAirNirOutput fs_out = lower_air_to_nir(copts, *mod, *ep_shadow_fs, lopts);
+                check(vs_out.status == GM_AIR_OK && vs_out.nir && fs_out.status == GM_AIR_OK && fs_out.nir,
+                      (std::string(fam_tag) + ": lower shadow_vs/shadow_fs AIR->NIR").c_str(),
+                      vs_out.error_detail + " " + fs_out.error_detail);
+                if (vs_out.nir && fs_out.nir) {
+                    GmGfxCompileOptions gopts;
+                    gopts.family = fam;
+                    gopts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+                    GmGfxCompiledPipeline gpipe =
+                        gm_mesa_compile_graphics_gfx12(vs_out.nir, fs_out.nir, &rad_info, gopts);
+                    check(gpipe.ok && gpipe.fs.rt.lowered_ray_queries &&
+                              gpipe.fs.rt.used_scratch_stack && !gpipe.fs.rt.used_hw_lds_stack &&
+                              gpipe.fs.uses_stage_table &&
+                              has_insn(gpipe.fs.disasm, "image_bvh8_intersect_ray") &&
+                              !has_insn(gpipe.fs.disasm, "ds_bvh_stack") &&
+                              gpipe.fs.config.scratch_bytes_per_wave > 0u,
+                          (std::string(fam_tag) + ": shadow_fs RT lowers via scratch stack to GFX12 ACO").c_str(),
+                          gpipe.error + " scratch=" + std::to_string(gpipe.fs.config.scratch_bytes_per_wave) +
+                              " rq=" + std::to_string(gpipe.fs.rt.lowered_ray_queries) +
+                              " sw=" + std::to_string(gpipe.fs.rt.used_scratch_stack));
+                    ralloc_free(vs_out.nir);
+                    ralloc_free(fs_out.nir);
+                }
+
+                /* Fail-closed: explicit HW_LDS stack requested on Fragment stage must be rejected */
+                GmAirNirOutput vs_bad = lower_air_to_nir(copts, *mod, *ep_shadow_vs, lopts);
+                GmAirNirOutput fs_bad = lower_air_to_nir(copts, *mod, *ep_shadow_fs, lopts);
+                if (vs_bad.nir && fs_bad.nir) {
+                    GmGfxCompileOptions gopts;
+                    gopts.family = fam;
+                    gopts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+                    gopts.rt_opts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+                    GmGfxCompiledPipeline gpipe =
+                        gm_mesa_compile_graphics_gfx12(vs_bad.nir, fs_bad.nir, &rad_info, gopts);
+                    check(!gpipe.ok,
+                          (std::string(fam_tag) + ": fail-closed reject HW_LDS RT stack on fragment stage").c_str(),
+                          gpipe.error);
+                    ralloc_free(vs_bad.nir);
+                    ralloc_free(fs_bad.nir);
+                }
+            }
+        }
+
+        /* 6e. RT03 Slice C: IFT remap BO inside intersector::intersect */
+        {
+            check(ep_ift_remap != nullptr && ep_ift_remap_bad != nullptr,
+                  (std::string(fam_tag) + ": ift_remap fixture entries present").c_str());
+            if (ep_ift_remap) {
+                GmAirLinkedFunctionTarget ts, ta;
+                ts.module = mod;
+                ts.entry_name = "ift_aabb_sphere";
+                ta.module = mod;
+                ta.entry_name = "ift_tri_anyhit";
+
+                GmAirLoweringOptions lopts;
+                lopts.intersection_function_tables[1u] = {ts, ta};
+                lopts.rt_ift_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift_remap, lopts);
+
+                bool saw_sbt_idx = false;
+                bool saw_cand_type = false;
+                bool saw_gen_isec = false;
+                bool saw_conf_isec = false;
+                bool saw_opaque_sentinel = false;
+                bool saw_empty_sentinel = false;
+                if (nout.nir) {
+                    nir_foreach_function_impl (impl, nout.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (instr, blk) {
+                                if (instr->type == nir_instr_type_intrinsic) {
+                                    auto *intr = nir_instr_as_intrinsic(instr);
+                                    if (intr->intrinsic == nir_intrinsic_rq_load) {
+                                        if (nir_intrinsic_ray_query_value(intr) ==
+                                                nir_ray_query_value_intersection_instance_sbt_index &&
+                                            !nir_intrinsic_committed(intr)) {
+                                            saw_sbt_idx = true;
+                                        }
+                                        if (nir_intrinsic_ray_query_value(intr) ==
+                                                nir_ray_query_value_intersection_type &&
+                                            !nir_intrinsic_committed(intr)) {
+                                            saw_cand_type = true;
+                                        }
+                                    } else if (intr->intrinsic == nir_intrinsic_rq_generate_intersection) {
+                                        saw_gen_isec = true;
+                                    } else if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection) {
+                                        saw_conf_isec = true;
+                                    }
+                                } else if (instr->type == nir_instr_type_load_const) {
+                                    auto *lc = nir_instr_as_load_const(instr);
+                                    if (lc->def.bit_size == 32 && lc->def.num_components == 1) {
+                                        if (lc->value[0].u32 == kGmNativeIftOpaqueTriSlot)
+                                            saw_opaque_sentinel = true;
+                                        if (lc->value[0].u32 == kGmNativeVftEmptySlot)
+                                            saw_empty_sentinel = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                const uint32_t n_gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          !nout.meta.rt_uses_indirect_ift && nout.meta.rt_uses_ift &&
+                          nout.meta.uses_stage_table && n_gloads >= 2u &&
+                          saw_sbt_idx && saw_cand_type && saw_gen_isec && saw_conf_isec &&
+                          saw_opaque_sentinel && saw_empty_sentinel,
+                      (std::string(fam_tag) + ": IFT remap intersector NIR (sbt_idx, cand_type, gen/conf, sentinels)").c_str(),
+                      "sbt=" + std::to_string(saw_sbt_idx) + " ctype=" + std::to_string(saw_cand_type) +
+                          " gen=" + std::to_string(saw_gen_isec) + " conf=" + std::to_string(saw_conf_isec) +
+                          " opq=" + std::to_string(saw_opaque_sentinel) + " emp=" + std::to_string(saw_empty_sentinel) +
+                          " gloads=" + std::to_string(n_gloads) + " err=" + nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.indirect_call_count == 0u &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                              !has_insn(res.disasm, "s_swappc_b64"),
+                          (std::string(fam_tag) + ": IFT remap intersector compiles cleanly without s_swappc_b64").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+
+                /* 6e-ii. Empty/unbound IFT remap (0-slot) still compiles and handles AABB miss / tri confirm */
+                {
+                    GmAirLoweringOptions eopts;
+                    eopts.rt_ift_use_remap_table = true;
+                    GmAirNirOutput enout = lower_air_to_nir(copts, *mod, *ep_ift_remap, eopts);
+                    bool e_gen = false, e_conf = false, e_sbt = false;
+                    if (enout.nir) {
+                        nir_foreach_function_impl (impl, enout.nir) {
+                            nir_foreach_block (blk, impl) {
+                                nir_foreach_instr (instr, blk) {
+                                    if (instr->type != nir_instr_type_intrinsic) continue;
+                                    auto *intr = nir_instr_as_intrinsic(instr);
+                                    if (intr->intrinsic == nir_intrinsic_rq_generate_intersection) e_gen = true;
+                                    if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection) e_conf = true;
+                                    if (intr->intrinsic == nir_intrinsic_rq_load &&
+                                        nir_intrinsic_ray_query_value(intr) ==
+                                            nir_ray_query_value_intersection_instance_sbt_index)
+                                        e_sbt = true;
+                                }
+                            }
+                        }
+                    }
+                    check(enout.status == GM_AIR_OK && enout.nir != nullptr &&
+                              !e_gen && e_conf && e_sbt,
+                          (std::string(fam_tag) + ": IFT remap 0-slot empty table confirms tri and skips AABB generate").c_str(),
+                          "gen=" + std::to_string(e_gen) + " conf=" + std::to_string(e_conf) +
+                              " sbt=" + std::to_string(e_sbt) + " err=" + enout.error_detail);
+                    if (enout.nir) ralloc_free(enout.nir);
+                }
+            }
+            if (ep_ift_remap_bad) {
+                GmAirLinkedFunctionTarget ts;
+                ts.module = mod;
+                ts.entry_name = "ift_aabb_sphere";
+                GmAirLoweringOptions lopts;
+                lopts.intersection_function_tables[31u] = {ts};
+                lopts.rt_ift_use_remap_table = true;
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift_remap_bad, lopts);
+                check(nout.status == GM_AIR_ERR_BUDGET_EXCEEDED && !nout.nir,
+                      (std::string(fam_tag) + ": IFT remap rejects location_index >= 31").c_str(),
+                      nout.error_detail);
+            }
         }
     }
 

@@ -181,7 +181,8 @@ bool
 gm_mesa_lower_partial_threadgroups(nir_shader *nir,
                                    const struct ac_shader_args *args,
                                    struct ac_arg stage_table_va_arg,
-                                   bool *out_uses_grid_tiles)
+                                   bool *out_uses_grid_tiles,
+                                   bool force_partition_observing)
 {
    if (!nir || !args || !stage_table_va_arg.used || nir->info.stage != MESA_SHADER_COMPUTE)
       return false;
@@ -190,9 +191,20 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
    if (!impl)
       return false;
 
-   const bool oblivious = gm_mesa_is_partition_oblivious(nir);
+   bool has_non_entry_impl = false;
+   nir_foreach_function_impl (fn_impl, nir) {
+      if (fn_impl != impl) {
+         has_non_entry_impl = true;
+         break;
+      }
+   }
+
+   const bool oblivious = !force_partition_observing && gm_mesa_is_partition_oblivious(nir);
    if (out_uses_grid_tiles)
       *out_uses_grid_tiles = oblivious;
+
+   if (oblivious && has_non_entry_impl)
+      return false; /* callee rewrites are not tail-guarded here; reject fail-closed */
 
    auto load_grid_dims = [&](nir_builder &b) -> nir_def * {
       nir_def *stage_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, args, stage_table_va_arg));
@@ -297,52 +309,103 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
    std::vector<nir_instr *> void_stores;
    std::vector<nir_instr *> value_ops;
    std::vector<nir_intrinsic_instr *> subgroup_ops;
+   bool unsupported_dynamic_subgroup = false;
+   bool non_entry_guard_required = false;
 
-   nir_foreach_block (block, impl) {
-      nir_foreach_instr (instr, block) {
-         if (instr == grid_load_instr)
-            continue;
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         switch (intr->intrinsic) {
-         case nir_intrinsic_store_ssbo:
-         case nir_intrinsic_store_global:
-         case nir_intrinsic_bindless_image_store:
-         case nir_intrinsic_image_store:
-            void_stores.push_back(instr);
-            break;
-         case nir_intrinsic_ssbo_atomic:
-         case nir_intrinsic_ssbo_atomic_swap:
-         case nir_intrinsic_global_atomic:
-         case nir_intrinsic_global_atomic_swap:
-         case nir_intrinsic_bindless_image_atomic:
-         case nir_intrinsic_bindless_image_atomic_swap:
-         case nir_intrinsic_image_atomic:
-         case nir_intrinsic_image_atomic_swap:
-         case nir_intrinsic_load_ssbo:
-         case nir_intrinsic_bindless_image_load:
-         case nir_intrinsic_image_load:
-            value_ops.push_back(instr);
-            break;
-         case nir_intrinsic_load_global:
-            if (!(nir_intrinsic_access(intr) & ACCESS_SMEM_AMD))
-               value_ops.push_back(instr);
-            break;
-         case nir_intrinsic_ballot:
-         case nir_intrinsic_ballot_relaxed:
-         case nir_intrinsic_vote_any:
-         case nir_intrinsic_vote_all:
-         case nir_intrinsic_reduce:
-         case nir_intrinsic_inclusive_scan:
-         case nir_intrinsic_exclusive_scan:
-            subgroup_ops.push_back(intr);
-            break;
-         default:
-            break;
+   nir_foreach_function_impl (fn_impl, nir) {
+      const bool is_entry = (fn_impl == impl);
+      nir_foreach_block (block, fn_impl) {
+         nir_foreach_instr (instr, block) {
+            if (is_entry && instr == grid_load_instr)
+               continue;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_store_shared:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_image_store:
+               if (is_entry) void_stores.push_back(instr);
+               else non_entry_guard_required = true;
+               break;
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_shared_atomic:
+            case nir_intrinsic_shared_atomic_swap:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_shared:
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_image_load:
+               if (is_entry) value_ops.push_back(instr);
+               else non_entry_guard_required = true;
+               break;
+            case nir_intrinsic_load_global:
+               if (!(nir_intrinsic_access(intr) & ACCESS_SMEM_AMD)) {
+                  if (is_entry) value_ops.push_back(instr);
+                  else non_entry_guard_required = true;
+               }
+               break;
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_ballot_relaxed:
+            case nir_intrinsic_vote_any:
+            case nir_intrinsic_vote_all:
+            case nir_intrinsic_reduce:
+            case nir_intrinsic_inclusive_scan:
+            case nir_intrinsic_exclusive_scan:
+               if (is_entry) subgroup_ops.push_back(intr);
+               else non_entry_guard_required = true;
+               break;
+            /* Cross-lane subgroup reads/masks/source-lane selectors are not
+             * masked by the tail guard: inactive lanes in a partial final wave
+             * would be observable. Reject deterministically for every observing
+             * partial-threadgroup compile (dynamic ICB and non-dynamic alike). */
+            case nir_intrinsic_load_subgroup_size:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_num_subgroups:
+            case nir_intrinsic_load_subgroup_eq_mask:
+            case nir_intrinsic_load_subgroup_ge_mask:
+            case nir_intrinsic_load_subgroup_gt_mask:
+            case nir_intrinsic_load_subgroup_le_mask:
+            case nir_intrinsic_load_subgroup_lt_mask:
+            case nir_intrinsic_elect:
+            case nir_intrinsic_first_invocation:
+            case nir_intrinsic_last_invocation:
+            case nir_intrinsic_read_first_invocation:
+            case nir_intrinsic_read_invocation:
+            case nir_intrinsic_vote_feq:
+            case nir_intrinsic_vote_ieq:
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+            case nir_intrinsic_shuffle_down:
+            case nir_intrinsic_rotate:
+            case nir_intrinsic_quad_broadcast:
+            case nir_intrinsic_quad_swap_horizontal:
+            case nir_intrinsic_quad_swap_vertical:
+            case nir_intrinsic_quad_swap_diagonal:
+            case nir_intrinsic_quad_vote_all:
+            case nir_intrinsic_quad_vote_any:
+               unsupported_dynamic_subgroup = true;
+               break;
+            default:
+               break;
+            }
          }
       }
    }
+
+   if (unsupported_dynamic_subgroup || non_entry_guard_required)
+      return false;
 
    for (nir_intrinsic_instr *intr : subgroup_ops) {
       b.cursor = nir_before_instr(&intr->instr);
@@ -392,5 +455,49 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
    }
 
    nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
+bool
+gm_mesa_lower_dynamic_workgroup_size(nir_shader *nir,
+                                     const struct ac_shader_args *args,
+                                     struct ac_arg stage_table_va_arg)
+{
+   if (!nir || !args || !stage_table_va_arg.used || nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   bool changed = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_workgroup_size)
+               continue;
+            const unsigned bs = intr->def.bit_size;
+            if (bs != 32u && bs != 64u)
+               return false;
+            b.cursor = nir_before_instr(instr);
+            nir_def *stage_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, args, stage_table_va_arg));
+            nir_def *addr = nir_iadd_imm(&b, stage_va,
+                                         static_cast<int>(kGmStageTableLocalSizeOffset));
+            const auto acc = static_cast<enum gl_access_qualifier>(
+                ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+            nir_def *wgs = nir_load_global(&b, 3, 32, addr, .access = acc, .align_mul = 4);
+            if (bs == 64u)
+               wgs = nir_u2u64(&b, wgs);
+            nir_def_rewrite_uses(&intr->def, wgs);
+            nir_instr_remove(instr);
+            changed = true;
+         }
+      }
+   }
+   if (changed) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      if (impl)
+         nir_progress(true, impl, nir_metadata_none);
+   }
    return true;
 }

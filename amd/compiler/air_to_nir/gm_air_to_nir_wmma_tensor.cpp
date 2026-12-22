@@ -453,7 +453,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 const unsigned eb = cmat_elem_bytes(elem);
                 nir_def *fill = args[0].ssa;
                 if (elem == GLSL_TYPE_FLOAT16 && fill->bit_size == 32) fill = nir_f2f16(&b_, fill);
-                else if (elem == GLSL_TYPE_BFLOAT16 && fill->bit_size == 32) fill = nir_f2bf(&b_, fill);
+                else if (elem == GLSL_TYPE_BFLOAT16 && fill->bit_size == 32) fill = air_to_nir_f32_to_bfloat_rte(&b_, fill);
                 else if (elem == GLSL_TYPE_FLOAT && fill->bit_size == 16)
                     fill = is_bfloat_type(args[0].type_id) ? nir_bf2f(&b_, fill) : nir_f2f32(&b_, fill);
                 else if ((elem == GLSL_TYPE_INT8 || elem == GLSL_TYPE_UINT8) && fill->bit_size != 8)

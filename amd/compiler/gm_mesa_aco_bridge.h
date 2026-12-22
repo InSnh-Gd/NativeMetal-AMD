@@ -97,6 +97,8 @@ static constexpr uint32_t kGmGfx12MaxUserSgprs = 16u;
 static constexpr uint32_t kGmStageTableGridSizeOffset = 400u;
 static constexpr uint32_t kGmStageTableTier2HeapCountOffset = 412u;
 static constexpr uint32_t kGmStageTableNumWorkgroupsOffset = 416u;
+static constexpr uint32_t kGmStageTableLocalSizeOffset = 432u;
+static constexpr uint32_t kGmStageTableTotalBytes = 448u;
 
 /*
  * GFX12 compute User-Data SGPR ABI (16 user SGPRs s[0..15]):
@@ -169,6 +171,7 @@ struct gm_aco_compute_compile_options {
    bool gfx12_cs_divergent_wave32 = false;
    bool gfx12_cs_private_stack_opt = true;
    bool partial_threadgroups = false;
+   bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
    bool enable_inline_buffer_sgprs = true;
    bool enable_wmma_coalesce = true; /* Kill-switch: GARNET_NO_SIMD_WMMA=1 sets false */
    bool enable_lds_read_b128 = true; /* Kill-switch: allow 16B-aligned ds_read_b128 on GFX12 */
@@ -256,7 +259,14 @@ bool gm_mesa_is_partition_oblivious(const nir_shader *nir);
 bool gm_mesa_lower_partial_threadgroups(nir_shader *nir,
                                         const struct ac_shader_args *args,
                                         struct ac_arg stage_table_va_arg,
-                                        bool *out_uses_grid_tiles);
+                                        bool *out_uses_grid_tiles,
+                                        bool force_partition_observing = false);
+
+/* Lower nir_intrinsic_load_workgroup_size to the runtime [tx,ty,tz] published by
+ * the ICB expander at kGmStageTableLocalSizeOffset in the Stage Binding Table. */
+bool gm_mesa_lower_dynamic_workgroup_size(nir_shader *nir,
+                                          const struct ac_shader_args *args,
+                                          struct ac_arg stage_table_va_arg);
 
 /*
  * Inspect a compute NIR shader and populate the GFX12 16-SGPR compute argument ABI

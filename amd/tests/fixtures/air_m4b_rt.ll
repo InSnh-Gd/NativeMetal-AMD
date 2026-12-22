@@ -39,6 +39,7 @@ declare <3 x float> @air.intersect_get_object_ray_origin(ptr) local_unnamed_addr
 declare <3 x float> @air.intersect_get_object_ray_direction(ptr) local_unnamed_addr
 declare float @air.intersect_get_curve_parameter(ptr) local_unnamed_addr
 declare <4 x float> @air.intersector_intersect_motion_curve(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, float) local_unnamed_addr
+declare <4 x float> @air.intersector_intersect(ptr addrspace(1), i32, i32, <3 x float>, float, <3 x float>, float, ptr addrspace(1)) local_unnamed_addr
 
 ; Acceleration structure & IFT/VFT intrinsics
 declare i1 @air.acceleration_structure_is_null(ptr addrspace(1)) local_unnamed_addr
@@ -239,9 +240,153 @@ entry:
   ret void
 }
 
+; 7. Single-target constant-slot VFT (must NOT constant-fold when remap table is enabled)
+define void @rt_vft_dispatch_const0(ptr addrspace(1) %vft, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %fn_ptr = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %vft, i32 0)
+  %x = uitofp i32 %tid to float
+  %y = call float %fn_ptr(float %x)
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %y, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+; 8. Out-of-range VFT location_index (31 >= kGmStageTableSlot) for fail-closed check
+define void @rt_vft_bad_slot(ptr addrspace(1) %vft, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %fn_ptr = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %vft, i32 %tid)
+  %x = uitofp i32 %tid to float
+  %y = call float %fn_ptr(float %x)
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %y, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+; 9. Fragment shader VFT dispatch with remap table
+define <4 x float> @rt_vft_frag(ptr addrspace(1) %vft, ptr addrspace(1) readonly %slot_buf) local_unnamed_addr {
+entry:
+  %slot = load i32, ptr addrspace(1) %slot_buf, align 4
+  %fn_ptr = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %vft, i32 %slot)
+  %y = call float %fn_ptr(float 4.0)
+  %r0 = insertelement <4 x float> undef, float %y, i32 0
+  %r1 = insertelement <4 x float> %r0, float 0.0, i32 1
+  %r2 = insertelement <4 x float> %r1, float 0.0, i32 2
+  %r3 = insertelement <4 x float> %r2, float 1.0, i32 3
+  ret <4 x float> %r3
+}
+
+; 10. Render-stage shadow ray query (mirrors test-metal3-raytracing.m shadow_vs / shadow_fs)
+define <4 x float> @shadow_vs(i32 %vid) local_unnamed_addr {
+entry:
+  %c1 = icmp eq i32 %vid, 1
+  %c2 = icmp eq i32 %vid, 2
+  %px1 = select i1 %c1, float 3.0, float -1.0
+  %px = select i1 %c2, float -1.0, float %px1
+  %py = select i1 %c2, float 3.0, float -1.0
+  %p0 = insertelement <4 x float> undef, float %px, i32 0
+  %p1 = insertelement <4 x float> %p0, float %py, i32 1
+  %p2 = insertelement <4 x float> %p1, float 0.0, i32 2
+  %p3 = insertelement <4 x float> %p2, float 1.0, i32 3
+  ret <4 x float> %p3
+}
+
+define <4 x float> @shadow_fs(<4 x float> %pos, ptr addrspace(1) %accel) local_unnamed_addr {
+entry:
+  %px = extractelement <4 x float> %pos, i32 0
+  %left = fcmp olt float %px, 16.0
+  %ox = select i1 %left, float 0.25, float 3.0
+  %orig = insertelement <3 x float> <float 0.0, float 0.25, float 0.0>, float %ox, i32 0
+  %rq = call ptr @air.ray_query_create()
+  call void @air.ray_initialize(ptr %rq, ptr addrspace(1) %accel, i32 4, i32 255, <3 x float> %orig, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float -1.0>, float 100.0)
+  br label %loop.hdr
+
+loop.hdr:
+  %cont = call i1 @air.ray_proceed(ptr %rq)
+  br i1 %cont, label %loop.body, label %loop.exit
+
+loop.body:
+  call void @air.ray_confirm_intersection(ptr %rq)
+  br label %loop.hdr
+
+loop.exit:
+  %htype = call i32 @air.intersect_get_type(ptr %rq)
+  %occ = icmp ne i32 %htype, 0
+  %res = select i1 %occ, <4 x float> <float 0.25, float 0.25, float 0.75, float 1.0>, <4 x float> <float 0.875, float 0.875, float 0.125, float 1.0>
+  ret <4 x float> %res
+}
+
+; 11. RT03 Slice C: IFT remap BO (AABB custom sphere + triangle any-hit + 0xFFFFFFFE opaque + 0xFFFFFFFF empty/OOB)
+define { i1, float } @ift_aabb_sphere(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %ox = extractelement <3 x float> %origin, i32 0
+  %oy = extractelement <3 x float> %origin, i32 1
+  %oz = extractelement <3 x float> %origin, i32 2
+  %dx = extractelement <3 x float> %dir, i32 0
+  %dy = extractelement <3 x float> %dir, i32 1
+  %dz = extractelement <3 x float> %dir, i32 2
+  %a0 = fmul float %dx, %dx
+  %a1 = fmul float %dy, %dy
+  %a2 = fmul float %dz, %dz
+  %a01 = fadd float %a0, %a1
+  %a = fadd float %a01, %a2
+  %b0 = fmul float %ox, %dx
+  %b1 = fmul float %oy, %dy
+  %b2 = fmul float %oz, %dz
+  %b01 = fadd float %b0, %b1
+  %b_half = fadd float %b01, %b2
+  %c0 = fmul float %ox, %ox
+  %c1 = fmul float %oy, %oy
+  %c2 = fmul float %oz, %oz
+  %c01 = fadd float %c0, %c1
+  %c_dot = fadd float %c01, %c2
+  %c = fsub float %c_dot, 0.25
+  %ac = fmul float %a, %c
+  %b2_half = fmul float %b_half, %b_half
+  %disc = fsub float %b2_half, %ac
+  %ok_d = fcmp oge float %disc, 0.0
+  %neg_b = fsub float 0.0, %b_half
+  %t = fdiv float %neg_b, %a
+  %ge_min = fcmp oge float %t, %tmin
+  %le_max = fcmp ole float %t, %tmax
+  %in_rng = and i1 %ge_min, %le_max
+  %accept = and i1 %ok_d, %in_rng
+  %t_out = select i1 %accept, float %t, float 0.0
+  %s0 = insertvalue { i1, float } undef, i1 %accept, 0
+  %s1 = insertvalue { i1, float } %s0, float %t_out, 1
+  ret { i1, float } %s1
+}
+
+define i1 @ift_tri_anyhit(<2 x float> %bary) local_unnamed_addr {
+entry:
+  %bx = extractelement <2 x float> %bary, i32 0
+  %acc = fcmp oge float %bx, 0.25
+  ret i1 %acc
+}
+
+define void @rt_ift_intersector_remap(ptr addrspace(1) %accel, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %hit4 = call <4 x float> @air.intersector_intersect(ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float 0.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float -1.0>, float 100.0, ptr addrspace(1) %ift)
+  %d = extractelement <4 x float> %hit4, i32 1
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %d, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_ift_remap_bad_slot(ptr addrspace(1) %accel, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %hit4 = call <4 x float> @air.intersector_intersect(ptr addrspace(1) %accel, i32 0, i32 255, <3 x float> <float 0.0, float 0.0, float 0.0>, float 0.0009765625, <3 x float> <float 0.0, float 0.0, float -1.0>, float 100.0, ptr addrspace(1) %ift)
+  %d = extractelement <4 x float> %hit4, i32 1
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %d, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130}
+!air.vertex = !{!100}
+!air.fragment = !{!90, !110}
+!air.intersection = !{!140, !150}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -279,3 +424,52 @@ entry:
 !62 = !{i32 0, !"air.visible_function_table", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"visible_function_table<float(float)>"}
 !63 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}
 !64 = !{i32 2, !"air.thread_index_in_threadgroup"}
+
+; 7. rt_vft_dispatch_const0
+!70 = !{ptr @rt_vft_dispatch_const0, !11, !61, !16}
+
+; 8. rt_vft_bad_slot (location_index 31 >= kGmStageTableSlot)
+!80 = !{ptr @rt_vft_bad_slot, !11, !81, !16}
+!81 = !{!82, !63, !64}
+!82 = !{i32 0, !"air.visible_function_table", !"air.location_index", i32 31, i32 1, !"air.arg_type_name", !"visible_function_table<float(float)>"}
+
+; 9. rt_vft_frag
+!90 = !{ptr @rt_vft_frag, !91, !93}
+!91 = !{!92}
+!92 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!93 = !{!62, !94}
+!94 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*"}
+
+; 10. shadow_vs / shadow_fs
+!100 = !{ptr @shadow_vs, !101, !103}
+!101 = !{!102}
+!102 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!103 = !{!104}
+!104 = !{i32 0, !"air.vertex_id"}
+
+!110 = !{ptr @shadow_fs, !91, !111}
+!111 = !{!112, !113}
+!112 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4"}
+!113 = !{i32 1, !"air.acceleration_structure", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"instance_acceleration_structure"}
+
+; 11. RT03 Slice C: IFT remap intersector + intersection functions
+!120 = !{ptr @rt_ift_intersector_remap, !11, !51, !16}
+
+!130 = !{ptr @rt_ift_remap_bad_slot, !11, !131, !16}
+!131 = !{!52, !132, !54, !55}
+!132 = !{i32 1, !"air.intersection_function_table", !"air.location_index", i32 31, i32 1, !"air.arg_type_name", !"intersection_function_table<triangle_data, instancing>"}
+
+!140 = !{ptr @ift_aabb_sphere, !141, !142, !143}
+!141 = !{}
+!142 = !{!144, !145, !146, !147}
+!143 = !{!"air.intersection_tags", !"bounding_box", !"instancing"}
+!144 = !{i32 0, !"air.origin", !"air.arg_type_name", !"float3"}
+!145 = !{i32 1, !"air.direction", !"air.arg_type_name", !"float3"}
+!146 = !{i32 2, !"air.min_distance", !"air.arg_type_name", !"float"}
+!147 = !{i32 3, !"air.max_distance", !"air.arg_type_name", !"float"}
+
+!150 = !{ptr @ift_tri_anyhit, !151, !152, !153}
+!151 = !{}
+!152 = !{!154}
+!153 = !{!"air.intersection_tags", !"triangle", !"triangle_data", !"instancing"}
+!154 = !{i32 0, !"air.barycentric_coord", !"air.arg_type_name", !"float2"}

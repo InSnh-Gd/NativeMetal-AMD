@@ -77,13 +77,21 @@ make_res_idx(nir_builder &b, uint32_t desc_set, nir_def *slot)
 
 /* Build partition-oblivious 3D buffer vec_add using vulkan_resource_index slots 0, 1, 2. */
 nir_shader *
-build_vec_add_ssbo_nir(const nir_shader_compiler_options *nir_opts, unsigned num_src_bufs = 2)
+build_vec_add_ssbo_nir(const nir_shader_compiler_options *nir_opts, unsigned num_src_bufs = 2,
+                         bool variable_wg = false, bool include_ssbo_size = false)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
                                                   "gm_test_vec_add_ssbo");
-   b.shader->info.workgroup_size[0] = 64;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   if (variable_wg) {
+      b.shader->info.workgroup_size[0] = 0;
+      b.shader->info.workgroup_size[1] = 0;
+      b.shader->info.workgroup_size[2] = 0;
+      b.shader->info.workgroup_size_variable = true;
+   } else {
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+   }
 
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *idx = nir_iadd(&b, nir_channel(&b, gid, 0),
@@ -100,6 +108,14 @@ build_vec_add_ssbo_nir(const nir_shader_compiler_options *nir_opts, unsigned num
       nir_def *v = _nir_build_load_ssbo(&b, 1, 32, h, byte_off, lidx);
       acc = (s == 0) ? v : nir_fadd(&b, acc, v);
    }
+   if (include_ssbo_size) {
+      nir_intrinsic_instr *sz =
+          nir_intrinsic_instr_create(b.shader, nir_intrinsic_get_ssbo_size);
+      nir_def_init(&sz->instr, &sz->def, 1, 32);
+      sz->src[0] = nir_src_for_ssa(make_res_idx(b, 0u, nir_imm_int(&b, 0)));
+      nir_builder_instr_insert(&b, &sz->instr);
+      acc = nir_fadd(&b, acc, nir_u2f32(&b, &sz->def));
+   }
    nir_def *dst_h = make_res_idx(b, 0u, nir_imm_int(&b, static_cast<int>(num_src_bufs)));
    struct _nir_store_ssbo_indices sidx = {};
    sidx.write_mask = 1;
@@ -108,16 +124,90 @@ build_vec_add_ssbo_nir(const nir_shader_compiler_options *nir_opts, unsigned num
    return b.shader;
 }
 
+/* Minimal variable-workgroup compute kernel with one cross-lane subgroup op
+ * (0=read_invocation, 1=shuffle_xor, 2=rotate, 3=quad_broadcast). */
+nir_shader *
+build_subgroup_op_nir(const nir_shader_compiler_options *nir_opts, unsigned kind)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                  "gm_test_subgroup_op");
+   b.shader->info.workgroup_size[0] = 0;
+   b.shader->info.workgroup_size[1] = 0;
+   b.shader->info.workgroup_size[2] = 0;
+   b.shader->info.workgroup_size_variable = true;
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *val = nir_u2f32(&b, gid);
+   if (kind == 0u) {
+      val = nir_read_invocation(&b, val, nir_imm_int(&b, 0));
+   } else if (kind == 1u) {
+      val = nir_shuffle_xor(&b, val, nir_imm_int(&b, 1));
+   } else if (kind == 2u) {
+      val = nir_rotate(&b, val, nir_imm_int(&b, 1), 0);
+   } else {
+      val = nir_quad_broadcast(&b, val, nir_imm_int(&b, 0));
+   }
+   nir_def *dst_h = make_res_idx(b, 0u, nir_imm_int(&b, 0));
+   struct _nir_store_ssbo_indices sidx = {};
+   sidx.write_mask = 1;
+   sidx.align_mul = 4;
+   _nir_build_store_ssbo(&b, val, dst_h, nir_ishl_imm(&b, gid, 2), sidx);
+   return b.shader;
+}
+
+/* Minimal variable-workgroup compute kernel with an observing subgroup query:
+ * 0=vote_feq, 1=vote_ieq, 2..6=load_subgroup_{eq,ge,gt,le,lt}_mask. */
+nir_shader *
+build_subgroup_query_nir(const nir_shader_compiler_options *nir_opts, unsigned kind)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                  "gm_test_subgroup_query");
+   b.shader->info.workgroup_size[0] = 0;
+   b.shader->info.workgroup_size[1] = 0;
+   b.shader->info.workgroup_size[2] = 0;
+   b.shader->info.workgroup_size_variable = true;
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *outv = nullptr;
+   if (kind == 0u) {
+      outv = nir_vote_feq(&b, 32u, nir_u2f32(&b, gid));
+   } else if (kind == 1u) {
+      outv = nir_vote_ieq(&b, 32u, gid);
+   } else if (kind == 2u) {
+      outv = nir_load_subgroup_eq_mask(&b, 1u, 32u);
+   } else if (kind == 3u) {
+      outv = nir_load_subgroup_ge_mask(&b, 1u, 32u);
+   } else if (kind == 4u) {
+      outv = nir_load_subgroup_gt_mask(&b, 1u, 32u);
+   } else if (kind == 5u) {
+      outv = nir_load_subgroup_le_mask(&b, 1u, 32u);
+   } else {
+      outv = nir_load_subgroup_lt_mask(&b, 1u, 32u);
+   }
+   nir_def *dst_h = make_res_idx(b, 0u, nir_imm_int(&b, 0));
+   struct _nir_store_ssbo_indices sidx = {};
+   sidx.write_mask = 1;
+   sidx.align_mul = 4;
+   _nir_build_store_ssbo(&b, outv, dst_h, nir_ishl_imm(&b, gid, 2), sidx);
+   return b.shader;
+}
+
 /* Build partition-observing compute kernel with shared memory, threadgroup_barrier,
  * global atomic, and simd_ballot (must NOT rewrite workgroup size or guard barrier). */
 nir_shader *
-build_barrier_ballot_nir(const nir_shader_compiler_options *nir_opts)
+build_barrier_ballot_nir(const nir_shader_compiler_options *nir_opts, bool variable_wg = false,
+                         bool include_ubo = false, bool include_shuffle = false)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
                                                   "gm_test_barrier_ballot");
-   b.shader->info.workgroup_size[0] = 64;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   if (variable_wg) {
+      b.shader->info.workgroup_size[0] = 0;
+      b.shader->info.workgroup_size[1] = 0;
+      b.shader->info.workgroup_size[2] = 0;
+      b.shader->info.workgroup_size_variable = true;
+   } else {
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+   }
    b.shader->info.shared_size = 256;
 
    nir_def *gid_x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -133,6 +223,18 @@ build_barrier_ballot_nir(const nir_shader_compiler_options *nir_opts)
    lidx.access = ACCESS_NON_WRITEABLE;
    lidx.align_mul = 4;
    nir_def *val = _nir_build_load_ssbo(&b, 1, 32, src_h, byte_off, lidx);
+   if (include_ubo) {
+      nir_def *ubo_h = make_res_idx(b, 0u, nir_imm_int(&b, 3));
+      struct _nir_load_ubo_indices uidx = {};
+      uidx.access = ACCESS_NON_WRITEABLE;
+      uidx.align_mul = 4;
+      uidx.range = 256;
+      nir_def *uv = _nir_build_load_ubo(&b, 1, 32, ubo_h, nir_imm_int(&b, 0), uidx);
+      val = nir_fadd(&b, val, uv);
+   }
+   if (include_shuffle) {
+      val = nir_shuffle_xor(&b, val, nir_imm_int(&b, 1));
+   }
 
    nir_store_shared(&b, val, sh_off, .base = 0, .write_mask = 1, .align_mul = 4);
 
@@ -435,6 +537,211 @@ test_partial_threadgroups(const struct radeon_info &rad_info,
                   res.config.lds_size, res.config.scratch_bytes_per_wave, res.code.size());
    }
 
+   /* 1B2. ICB dynamic workgroup size: runtime WG + forced partition-observing tail guard. */
+   {
+      nir_shader *nir = build_vec_add_ssbo_nir(&nir_opts, 2, true);
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.dynamic_workgroup_size = true;
+      copts.enable_inline_buffer_sgprs = true;
+      copts.record_asm = true;
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+      ralloc_free(nir);
+      if (!res.ok || !res.has_partial_tg_guard || res.uses_grid_tiles ||
+          res.lowered_workgroup_size[0] != 0u || res.wave_size != 64u ||
+          !res.uses_stage_table || res.config.scratch_bytes_per_wave != 0u ||
+          res.disasm.find("s_cbranch") == std::string::npos) {
+         std::fprintf(stderr,
+                      "FAIL: %s dynamic_wg oblivious: ok=%d guard=%d tiles=%d wg=%u wave=%u "
+                      "stage=%d err=%s\n%s\n",
+                      family_name, res.ok, res.has_partial_tg_guard, res.uses_grid_tiles,
+                      res.lowered_workgroup_size[0], res.wave_size, res.uses_stage_table,
+                      res.error.c_str(), res.disasm.c_str());
+         return 1;
+      }
+      std::printf("PASS [%s dynamic_wg oblivious]: wg=variable wave=%u vgpr=%u sgpr=%u "
+                  "code_dw=%zu inline_mask=0x%x\n",
+                  family_name, res.wave_size, res.config.num_vgprs, res.config.num_sgprs,
+                  res.code.size(), res.inline_buffer_mask);
+   }
+   {
+      nir_shader *nir = build_barrier_ballot_nir(&nir_opts, true, true, false);
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.requires_simdgroup_32 = true;
+      copts.dynamic_workgroup_size = true;
+      copts.enable_inline_buffer_sgprs = true;
+      copts.record_asm = true;
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+      ralloc_free(nir);
+      const bool has_barrier = has_any_substr(res.disasm, {"s_barrier", "s_barrier_wait"});
+      /* Four active-guarded regions: (UBO+SSBO load), shared store, shared load,
+       * and (SSBO store+atomic); ACO may merge consecutive cases of the same guard. */
+      const size_t branches = count_substr(res.disasm, "s_cbranch");
+      if (!res.ok || !res.has_partial_tg_guard || res.uses_grid_tiles ||
+          res.lowered_workgroup_size[0] != 0u || res.wave_size != 32u ||
+          !res.uses_stage_table || res.config.lds_size < 256u || !has_barrier ||
+          branches < 4u) {
+         std::fprintf(stderr,
+                      "FAIL: %s dynamic_wg observing: ok=%d guard=%d tiles=%d wg=%u wave=%u "
+                      "stage=%d lds=%u barrier=%d branches=%zu err=%s\n%s\n",
+                      family_name, res.ok, res.has_partial_tg_guard, res.uses_grid_tiles,
+                      res.lowered_workgroup_size[0], res.wave_size, res.uses_stage_table,
+                      res.config.lds_size, has_barrier, branches, res.error.c_str(),
+                      res.disasm.c_str());
+         return 1;
+      }
+      std::printf("PASS [%s dynamic_wg observing+barrier]: wg=variable wave=%u vgpr=%u "
+                  "sgpr=%u lds=%u branches=%zu code_dw=%zu\n",
+                  family_name, res.wave_size, res.config.num_vgprs, res.config.num_sgprs,
+                  res.config.lds_size, branches, res.code.size());
+   }
+   /* 1B3. Structural tail-guard check: UBO/shared loads+stores/atomic/ssbo must all
+    * live under non-entry (active-guarded) blocks in the lowered NIR. */
+   {
+      nir_shader *nir = build_barrier_ballot_nir(&nir_opts, true, true, false);
+      gm_gfx12_compute_args gargs = {};
+      if (!gm_mesa_build_gfx12_compute_args(nir, &rad_info, true, &gargs)) {
+         std::fprintf(stderr, "FAIL: %s build compute args for guard NIR check\n", family_name);
+         ralloc_free(nir);
+         return 1;
+      }
+      bool grid_tiles = false;
+      if (!gm_mesa_lower_partial_threadgroups(nir, &gargs.ac, gargs.stage_table_va,
+                                              &grid_tiles, true)) {
+         std::fprintf(stderr, "FAIL: %s lower partial_threadgroups for guard NIR check\n",
+                      family_name);
+         ralloc_free(nir);
+         return 1;
+      }
+      nir_validate_shader(nir, "test_partial_threadgroups: guard_nir");
+      unsigned entry_hits = 0u, guarded_ubo = 0u, guarded_shared_ld = 0u;
+      unsigned guarded_shared_st = 0u, guarded_ssbo_ld = 0u, guarded_ssbo_st = 0u;
+      unsigned guarded_atomic = 0u;
+      nir_foreach_function_impl (impl, nir) {
+         nir_block *entry = nir_start_block(impl);
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic) continue;
+               const bool is_entry = (block == entry);
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_ubo:
+                  if (is_entry) ++entry_hits; else ++guarded_ubo;
+                  break;
+               case nir_intrinsic_load_shared:
+                  if (is_entry) ++entry_hits; else ++guarded_shared_ld;
+                  break;
+               case nir_intrinsic_store_shared:
+                  if (is_entry) ++entry_hits; else ++guarded_shared_st;
+                  break;
+               case nir_intrinsic_load_ssbo:
+                  if (is_entry) ++entry_hits; else ++guarded_ssbo_ld;
+                  break;
+               case nir_intrinsic_store_ssbo:
+                  if (is_entry) ++entry_hits; else ++guarded_ssbo_st;
+                  break;
+               case nir_intrinsic_ssbo_atomic:
+               case nir_intrinsic_ssbo_atomic_swap:
+                  if (is_entry) ++entry_hits; else ++guarded_atomic;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      ralloc_free(nir);
+      if (grid_tiles || entry_hits != 0u || guarded_ubo == 0u || guarded_shared_ld == 0u ||
+          guarded_shared_st == 0u || guarded_ssbo_ld == 0u || guarded_ssbo_st == 0u ||
+          guarded_atomic == 0u) {
+         std::fprintf(stderr,
+                      "FAIL: %s tail guard structural: tiles=%d entry=%u ubo=%u sh_ld=%u "
+                      "sh_st=%u ssbo_ld=%u ssbo_st=%u atomic=%u\n",
+                      family_name, grid_tiles, entry_hits, guarded_ubo, guarded_shared_ld,
+                      guarded_shared_st, guarded_ssbo_ld, guarded_ssbo_st, guarded_atomic);
+         return 1;
+      }
+      std::printf("PASS [%s tail guard structural]: ubo=%u shared=%u/%u ssbo=%u/%u atomic=%u\n",
+                  family_name, guarded_ubo, guarded_shared_ld, guarded_shared_st,
+                  guarded_ssbo_ld, guarded_ssbo_st, guarded_atomic);
+   }
+   /* 1B4. Cross-lane subgroup ops must fail closed under dynamic and non-dynamic
+    * observing tail guards (read/shuffle/rotate/quad + vote_feq/ieq + masks). */
+   for (unsigned pass = 0u; pass < 2u; ++pass) {
+      for (unsigned sg_kind = 0u; sg_kind < 4u; ++sg_kind) {
+         nir_shader *nir = build_subgroup_op_nir(&nir_opts, sg_kind);
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         if (pass == 0u)
+            copts.dynamic_workgroup_size = true;
+         else
+            copts.partial_threadgroups = true;
+         copts.enable_inline_buffer_sgprs = true;
+         copts.record_asm = true;
+         GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+         ralloc_free(nir);
+         if (res.ok || res.error.empty()) {
+            std::fprintf(stderr,
+                         "FAIL: %s %s subgroup kind=%u must fail closed: ok=%d err=%s\n",
+                         family_name, pass == 0u ? "dynamic_wg" : "partial_tg",
+                         sg_kind, res.ok, res.error.c_str());
+            return 1;
+         }
+      }
+      for (unsigned qkind = 0u; qkind < 7u; ++qkind) {
+         nir_shader *nir = build_subgroup_query_nir(&nir_opts, qkind);
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         if (pass == 0u)
+            copts.dynamic_workgroup_size = true;
+         else
+            copts.partial_threadgroups = true;
+         copts.enable_inline_buffer_sgprs = true;
+         copts.record_asm = true;
+         GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+         ralloc_free(nir);
+         if (res.ok || res.error.empty()) {
+            std::fprintf(stderr,
+                         "FAIL: %s %s subgroup query kind=%u must fail closed: ok=%d err=%s\n",
+                         family_name, pass == 0u ? "dynamic_wg" : "partial_tg",
+                         qkind, res.ok, res.error.c_str());
+            return 1;
+         }
+      }
+   }
+   std::printf("PASS [%s observing subgroup fail-closed]: dynamic+partial read/shuffle/"
+               "rotate/quad/vote_feq/vote_ieq/masks rejected\n", family_name);
+   /* 1B5. Buffer-size query (+512) is outside the 448-byte ICB stage-table ABI. */
+   {
+      nir_shader *nir = build_vec_add_ssbo_nir(&nir_opts, 2, true, true);
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.dynamic_workgroup_size = true;
+      copts.enable_inline_buffer_sgprs = true;
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+      ralloc_free(nir);
+      if (res.ok || res.error.empty() ||
+          res.error.find("unsupported descriptor") == std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s ICB get_ssbo_size (+512) must fail closed: ok=%d err=%s\n",
+                      family_name, res.ok, res.error.c_str());
+         return 1;
+      }
+      nir_shader *ok_nir = build_vec_add_ssbo_nir(&nir_opts, 2, false, true);
+      gm_aco_compute_compile_options ok_copts;
+      ok_copts.family = rad_info.family;
+      ok_copts.enable_inline_buffer_sgprs = true;
+      GmAcoComputeResult ok_res =
+          gm_mesa_compile_compute_nir_gfx12(ok_nir, &rad_info, ok_copts);
+      ralloc_free(ok_nir);
+      if (!ok_res.ok) {
+         std::fprintf(stderr, "FAIL: %s non-ICB get_ssbo_size should still compile: %s\n",
+                      family_name, ok_res.error.c_str());
+         return 1;
+      }
+      std::printf("PASS [%s ICB stage-table descriptor fail-closed]: get_ssbo_size rejected "
+                  "for dynamic_wg only\n", family_name);
+   }
+
    /* 1C. AIR bitcode -> NIR -> ACO with partial_threadgroups=true on real fixture if provided. */
    if (!bc_path.empty()) {
       std::vector<uint8_t> bc;
@@ -499,6 +806,58 @@ test_partial_threadgroups(const struct radeon_info &rad_info,
                   "user_sgprs=%u vgpr=%u code_dw=%zu\n",
                   family_name, res.inline_buffer_mask, res.num_user_sgprs, res.config.num_vgprs,
                   res.code.size());
+
+      /* 1D. AIR dynamic workgroup-size path (ICB compute mirror kernel). */
+      {
+         gm::air::GmAirCompileOptions dyn_lopts;
+         dyn_lopts.bindless = true;
+         dyn_lopts.dynamic_workgroup_size = true;
+         dyn_lopts.tier2_argbuf = true;
+         gm::air::GmAirNirOutput dl =
+             gm::air::lower_air_to_nir(air_copts, mod, *ep, dyn_lopts);
+         if (dl.status != gm::air::GM_AIR_OK || !dl.nir ||
+             dl.meta.local_size[0] != 0u || dl.meta.local_size[1] != 0u ||
+             dl.meta.local_size[2] != 0u || !dl.nir->info.workgroup_size_variable ||
+             dl.nir->info.workgroup_size[0] != 0u ||
+             !dl.meta.has_partial_tg_guard || dl.meta.uses_grid_tiles ||
+             !dl.meta.uses_stage_table) {
+            std::fprintf(stderr,
+                         "FAIL: AIR dynamic_wg lowering: status=%d wgvar=%d ls=[%u,%u,%u] "
+                         "guard=%d tiles=%d stage=%d err=%s\n",
+                         static_cast<int>(dl.status),
+                         dl.nir ? dl.nir->info.workgroup_size_variable : 0,
+                         dl.meta.local_size[0], dl.meta.local_size[1], dl.meta.local_size[2],
+                         dl.meta.has_partial_tg_guard, dl.meta.uses_grid_tiles,
+                         dl.meta.uses_stage_table, dl.error_detail.c_str());
+            if (dl.nir)
+               ralloc_free(dl.nir);
+            return 1;
+         }
+         gm_aco_compute_compile_options dyn_aco;
+         dyn_aco.family = rad_info.family;
+         dyn_aco.dynamic_workgroup_size = true;
+         dyn_aco.enable_inline_buffer_sgprs = true;
+         dyn_aco.record_asm = true;
+         GmAcoComputeResult dres =
+             gm_mesa_compile_compute_nir_gfx12(dl.nir, &rad_info, dyn_aco);
+         ralloc_free(dl.nir);
+         if (!dres.ok || !dres.has_partial_tg_guard || dres.uses_grid_tiles ||
+             dres.lowered_workgroup_size[0] != 0u || dres.wave_size != 64u ||
+             !dres.uses_stage_table ||
+             dres.disasm.find("s_cbranch") == std::string::npos) {
+            std::fprintf(stderr,
+                         "FAIL: AIR dynamic_wg ACO: ok=%d guard=%d tiles=%d wg=%u wave=%u "
+                         "stage=%d err=%s\n",
+                         dres.ok, dres.has_partial_tg_guard, dres.uses_grid_tiles,
+                         dres.lowered_workgroup_size[0], dres.wave_size,
+                         dres.uses_stage_table, dres.error.c_str());
+            return 1;
+         }
+         std::printf("PASS [%s AIR vec_add dynamic_wg]: wg=variable wave=%u inline_mask=0x%x "
+                     "user_sgprs=%u vgpr=%u code_dw=%zu\n",
+                     family_name, dres.wave_size, dres.inline_buffer_mask,
+                     dres.num_user_sgprs, dres.config.num_vgprs, dres.code.size());
+      }
    }
    return 0;
 }
@@ -772,6 +1131,190 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
          return 1;
       }
    }
+   /* ICB compute expander: auto stage-table fill must write runtime local size at +432. */
+   {
+      gm_meta_compile_options iopts;
+      iopts.record_asm = true;
+      iopts.record_ir = true;
+      GmAcoComputeResult icb = gm_meta_compile_icb_expand_compute(family, iopts);
+      if (!icb.ok || icb.wave_size != 64u || icb.num_user_sgprs != 8u ||
+          icb.inline_buffer_mask != 0x3u || icb.code.empty() ||
+          icb.ir.find("offset:432") == std::string::npos) {
+         std::fprintf(stderr,
+                      "FAIL: %s meta icb_expand: ok=%d wave=%u usgpr=%u mask=0x%x "
+                      "code_dw=%zu ir=%zu err=%s\n",
+                      family_name, icb.ok, icb.wave_size, icb.num_user_sgprs,
+                      icb.inline_buffer_mask, icb.code.size(), icb.ir.size(),
+                      icb.error.c_str());
+         return 1;
+      }
+      std::printf("PASS [%s meta icb_expand]: wave=%u usgpr=%u mask=0x%x "
+                  "code_dw=%zu stage_local_size_store=432\n",
+                  family_name, icb.wave_size, icb.num_user_sgprs,
+                  icb.inline_buffer_mask, icb.code.size());
+   }
+   {
+      struct radeon_info rad = {};
+      nir_shader_compiler_options nir_opts = {};
+      if (!gm_mesa_init_gfx12_target(family, &rad, &nir_opts)) {
+         std::fprintf(stderr, "FAIL: %s init target for ICB NIR check\n", family_name);
+         return 1;
+      }
+      nir_shader *icb_nir = gm_meta_build_icb_expand_compute_nir(&nir_opts);
+      if (!icb_nir) {
+         std::fprintf(stderr, "FAIL: %s gm_meta_build_icb_expand_compute_nir null\n",
+                      family_name);
+         return 1;
+      }
+      nir_validate_shader(icb_nir, "test_meta_shaders: icb_expand");
+      /* Wrapping regression (tx=65536, ty=65536, tz=1 would yield 32-bit product 0):
+       * the expander must bound each axis to <=1024 (nir_ule_imm -> nir_uge(1024, axis))
+       * before relying on the <=1024 product test. Expect exactly four 1024 compares. */
+      unsigned axis_1024_checks = 0u;
+      nir_foreach_function_impl (impl, icb_nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op != nir_op_uge && alu->op != nir_op_ult)
+                  continue;
+               for (unsigned s = 0u; s < 2u; ++s) {
+                  nir_src src = alu->src[s].src;
+                  if (nir_src_is_const(src) && nir_src_num_components(src) == 1u &&
+                      nir_src_as_uint(src) == 1024u)
+                     ++axis_1024_checks;
+               }
+            }
+         }
+      }
+      ralloc_free(icb_nir);
+      if (axis_1024_checks < 4u) {
+         std::fprintf(stderr,
+                      "FAIL: %s meta icb tail-guard axis/product 1024 checks=%u (<4)\n",
+                      family_name, axis_1024_checks);
+         return 1;
+      }
+      std::printf("PASS [%s meta icb tgguard overflow-safe]: 1024_checks=%u\n",
+                  family_name, axis_1024_checks);
+   }
+   return 0;
+}
+
+static int
+test_air_icb_compute_commands(const struct radeon_info &rad_info,
+                              const nir_shader_compiler_options &nir_opts,
+                              const char *family_name,
+                              const std::string &bc_path,
+                              const std::string &bad_bc_path)
+{
+   if (bc_path.empty()) return 0;
+   std::vector<uint8_t> bc;
+   if (!read_file_bytes(bc_path, bc)) {
+      std::fprintf(stderr, "FAIL: cannot read ICB fixture %s\n", bc_path.c_str());
+      return 1;
+   }
+   gm::air::AirModule mod;
+   std::string err;
+   if (!gm::air::parse_air_bitcode(bc.data(), bc.size(), mod, err) ||
+       !gm::air::parse_air_metadata(mod, err)) {
+      std::fprintf(stderr, "FAIL: ICB fixture parse: %s\n", err.c_str());
+      return 1;
+   }
+   const gm::air::AirEntryPointMeta *ep = nullptr;
+   for (const auto &e : mod.entries) {
+      if (e.func_name == "icb_compute_commands_kernel") { ep = &e; break; }
+   }
+   if (!ep) { std::fprintf(stderr, "FAIL: missing ICB fixture kernel\n"); return 1; }
+   gm::air::GmAirCompilerOptions air_copts;
+   air_copts.nir_options = &nir_opts;
+   gm::air::GmAirCompileOptions air_lopts;
+   air_lopts.bindless = true;
+   gm::air::GmAirNirOutput lowered =
+       gm::air::lower_air_to_nir(air_copts, mod, *ep, air_lopts);
+   if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
+      std::fprintf(stderr, "FAIL: %s ICB AIR lower: status=%d err=%s\n",
+                   family_name, static_cast<int>(lowered.status),
+                   lowered.error_detail.c_str());
+      return 1;
+   }
+   nir_validate_shader(lowered.nir, "test_air_icb_commands: nir");
+   unsigned stores = 0u, loads = 0u;
+   bool has12 = false, has31 = false, has65536 = false;
+   nir_foreach_function_impl (impl, lowered.nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_global) ++stores;
+               if (intr->intrinsic == nir_intrinsic_load_global) ++loads;
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+               for (unsigned s = 0u; s < 2u && s < nsrc; ++s) {
+                  nir_src src = alu->src[s].src;
+                  if (!nir_src_is_const(src) || nir_src_num_components(src) != 1u) continue;
+                  const uint64_t v = nir_src_as_uint(src);
+                  if (v == 12u) has12 = true;
+                  if (v == 31u) has31 = true;
+                  if (v == 65536u) has65536 = true;
+               }
+            }
+         }
+      }
+   }
+   if (stores < 8u || loads < 4u || !has12 || !has31 || !has65536) {
+      std::fprintf(stderr,
+                   "FAIL: %s ICB NIR guards stores=%u loads=%u c12=%d c31=%d c65536=%d\n",
+                   family_name, stores, loads, (int)has12, (int)has31, (int)has65536);
+      ralloc_free(lowered.nir);
+      return 1;
+   }
+   gm_aco_compute_compile_options acopts;
+   acopts.family = rad_info.family;
+   acopts.enable_inline_buffer_sgprs = true;
+   acopts.record_asm = true;
+   GmAcoComputeResult res =
+       gm_mesa_compile_compute_nir_gfx12(lowered.nir, &rad_info, acopts);
+   ralloc_free(lowered.nir);
+   if (!res.ok || res.code.empty()) {
+      std::fprintf(stderr, "FAIL: %s ICB command ACO compile: %s\n",
+                   family_name, res.error.c_str());
+      return 1;
+   }
+   if (!bad_bc_path.empty()) {
+      std::vector<uint8_t> bbc;
+      if (!read_file_bytes(bad_bc_path, bbc)) {
+         std::fprintf(stderr, "FAIL: cannot read ICB bad fixture %s\n",
+                      bad_bc_path.c_str());
+         return 1;
+      }
+      gm::air::AirModule bmod;
+      if (!gm::air::parse_air_bitcode(bbc.data(), bbc.size(), bmod, err) ||
+          !gm::air::parse_air_metadata(bmod, err)) {
+         std::fprintf(stderr, "FAIL: ICB bad fixture parse: %s\n", err.c_str());
+         return 1;
+      }
+      const char *bad_names[] = {"icb_missing_reset_operands",
+                                 "icb_missing_kbuf_operands",
+                                 "icb_bad_stage_operands"};
+      for (const char *bn : bad_names) {
+         const gm::air::AirEntryPointMeta *bep = nullptr;
+         for (const auto &e : bmod.entries) {
+            if (e.func_name == bn) { bep = &e; break; }
+         }
+         if (!bep) { std::fprintf(stderr, "FAIL: missing bad entry %s\n", bn); return 1; }
+         auto bl = gm::air::lower_air_to_nir(air_copts, bmod, *bep, air_lopts);
+         if (bl.nir) ralloc_free(bl.nir);
+         if (bl.status == gm::air::GM_AIR_OK || bl.error_detail.empty()) {
+            std::fprintf(stderr, "FAIL: %s %s must fail closed\n", family_name, bn);
+            return 1;
+         }
+      }
+   }
+   std::printf("PASS [%s AIR ICB compute commands]: stores=%u loads=%u bounds=12/31/65536 "
+               "code_dw=%zu fail_closed=3\n",
+               family_name, stores, loads, res.code.size());
    return 0;
 }
 
@@ -781,9 +1324,15 @@ int
 main(int argc, char **argv)
 {
    std::string bc_path;
+   std::string icb_bc_path;
+   std::string icb_bad_bc_path;
    for (int i = 1; i + 1 < argc; ++i) {
       if (std::strcmp(argv[i], "--bc") == 0)
          bc_path = argv[++i];
+      else if (std::strcmp(argv[i], "--icb-bc") == 0)
+         icb_bc_path = argv[++i];
+      else if (std::strcmp(argv[i], "--icb-bad-bc") == 0)
+         icb_bad_bc_path = argv[++i];
    }
 
    const struct {
@@ -802,6 +1351,9 @@ main(int argc, char **argv)
          return 1;
       }
       if (test_partial_threadgroups(rad_info, nir_opts, t.name, bc_path) != 0)
+         return 1;
+      if (test_air_icb_compute_commands(rad_info, nir_opts, t.name, icb_bc_path,
+                                        icb_bad_bc_path) != 0)
          return 1;
       if (test_inline_sgpr_and_kcache(rad_info, nir_opts, t.name) != 0)
          return 1;

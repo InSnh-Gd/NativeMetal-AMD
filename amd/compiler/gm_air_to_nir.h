@@ -128,7 +128,8 @@ inline constexpr uint32_t kGmStageTableImageblockBase = 384u;
 inline constexpr uint32_t kGmStageTableGridSizeBase = 400u;
 inline constexpr uint32_t kGmStageTableTier2HeapCountBase = 412u;
 inline constexpr uint32_t kGmStageTableNumWorkgroupsBase = 416u;
-inline constexpr uint32_t kGmStageTableTotalBytes = 432u;
+inline constexpr uint32_t kGmStageTableLocalSizeBase = 432u; /* runtime [tx,ty,tz] for ICB dynamic-WG */
+inline constexpr uint32_t kGmStageTableTotalBytes = 448u;
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;
@@ -155,6 +156,10 @@ inline constexpr uint32_t kGmNativeRtIftMaxInlineThreshold = 8u;
 inline constexpr uint32_t kGmNativeRtFnTableEntryBytes = 64u;
 inline constexpr uint32_t kGmNativeRtFnMaxTableSlots = 65536u;
 inline constexpr uint32_t kGmNativeRtMaxMlasDepth = 3u;
+inline constexpr uint32_t kGmNativeVftRemapMagic = 0x54465647u; /* "GVFT" LE */
+inline constexpr uint32_t kGmNativeVftEmptySlot = 0xFFFFFFFFu;
+inline constexpr uint32_t kGmNativeIftOpaqueTriSlot = 0xFFFFFFFEu; /* Opaque triangle override sentinel */
+inline constexpr uint32_t kGmNativeVftRemapHeaderBytes = 8u;
 
 struct GmAirBinding {
     uint32_t kind = GM_AIR_BIND_BUFFER_DEVICE;
@@ -271,6 +276,7 @@ struct GmAirLoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
+    bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     // Metal 512-primitive -> GFX12 256-primitive mesh split contract:
@@ -292,6 +298,8 @@ struct GmAirLoweringOptions {
     uint32_t rt_ift_inline_max = kGmNativeRtIftInlineMax;
     bool rt_force_indirect_ift = false;
     bool rt_force_indirect_vft = false;
+    bool rt_vft_use_remap_table = false;
+    bool rt_ift_use_remap_table = false;
     std::unordered_map<std::string, GmAirStitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0;

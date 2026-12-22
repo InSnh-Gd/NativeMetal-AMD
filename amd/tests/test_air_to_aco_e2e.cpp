@@ -9,6 +9,7 @@
 
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
+#include "air_to_nir/gm_air_to_nir_internal.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
 
@@ -22,6 +23,89 @@
 #include <vector>
 
 namespace {
+
+int test_bfloat_rte_conversion() {
+    struct Case { uint32_t bits; uint16_t want; };
+    static constexpr Case cases[] = {
+        {0xBF0DC000u, 0xBF0Eu}, // -0.5537109375 rounds away from zero to even
+        {0x3EE48000u, 0x3EE4u}, // exact midpoint rounds to even lower mantissa
+        {0x3EE68000u, 0x3EE6u}, // exact midpoint rounds to even lower mantissa
+        {0x7FC00000u, 0x7FC0u}, // quiet NaN stays a quiet NaN
+        {0x7F800001u, 0x7FC0u}, // signaling NaN is quieted
+        {0xFF800001u, 0xFFC0u}, // negative signaling NaN is quieted
+        {0x7FFFFFFFu, 0x7FFFu}, // max-payload +NaN must not carry out of exponent
+        {0xFFFFFFFFu, 0xFFFFu}, // max-payload -NaN must not wrap around zero
+    };
+    for (const Case &c : cases) {
+        const uint16_t got = gm::air::detail::air_f32_bits_to_bfloat_rte(c.bits);
+        if (got != c.want) {
+            std::fprintf(stderr, "FAIL: bfloat RTE 0x%08x got=0x%04x want=0x%04x\n",
+                         c.bits, got, c.want);
+            return 1;
+        }
+    }
+    glsl_type_singleton_init_or_ref();
+    nir_shader_compiler_options opts = {};
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts, "bf16_rte");
+    nir_def *tie = gm::air::detail::air_to_nir_f32_to_bfloat_rte(&b, nir_imm_float(&b, 0.4462890625f));
+    const bool tie_ok = tie && nir_src_is_const(nir_src_for_ssa(tie)) &&
+                        nir_src_as_uint(nir_src_for_ssa(tie)) == 0x3EE4u;
+    static constexpr Case nir_nan_cases[] = {
+        {0x7F800001u, 0x7FC0u},
+        {0x7FFFFFFFu, 0x7FFFu},
+        {0xFFFFFFFFu, 0xFFFFu},
+    };
+    bool nir_nan_ok = true;
+    for (const Case &c : nir_nan_cases) {
+        nir_def *d = gm::air::detail::air_to_nir_f32_to_bfloat_rte(&b, nir_imm_int(&b, static_cast<int>(c.bits)));
+        const bool ok = d && nir_src_is_const(nir_src_for_ssa(d)) &&
+                        nir_src_as_uint(nir_src_for_ssa(d)) == c.want;
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: NIR bfloat NaN 0x%08x did not yield 0x%04x\n",
+                         c.bits, c.want);
+            nir_nan_ok = false;
+        }
+    }
+    // Verify dynamic (non-constant) NaN arm shifts raw bits before the rounding add.
+    nir_def *dyn_src = nir_load_subgroup_invocation(&b);
+    nir_def *dyn = gm::air::detail::air_to_nir_f32_to_bfloat_rte(&b, dyn_src);
+    bool dyn_ok = false;
+    if (dyn && nir_def_is_alu(dyn)) {
+        const nir_alu_instr *sel = nir_def_as_alu(dyn);
+        if (sel->op == nir_op_bcsel && sel->src[1].src.ssa && nir_def_is_alu(sel->src[1].src.ssa)) {
+            const nir_alu_instr *or_i = nir_def_as_alu(sel->src[1].src.ssa);
+            const bool or_has_qnan =
+                or_i->op == nir_op_ior && or_i->src[1].src.ssa &&
+                nir_src_is_const(or_i->src[1].src) &&
+                nir_src_as_uint(or_i->src[1].src) == 0x0040u;
+            if (or_has_qnan && or_i->src[0].src.ssa && nir_def_is_alu(or_i->src[0].src.ssa)) {
+                const nir_alu_instr *cv = nir_def_as_alu(or_i->src[0].src.ssa);
+                if (cv->op == nir_op_u2u16 && cv->src[0].src.ssa && nir_def_is_alu(cv->src[0].src.ssa)) {
+                    const nir_alu_instr *sh = nir_def_as_alu(cv->src[0].src.ssa);
+                    nir_def *sh_in = sh->src[0].src.ssa;
+                    while (sh_in && nir_def_is_alu(sh_in) && nir_def_as_alu(sh_in)->op == nir_op_mov)
+                        sh_in = nir_def_as_alu(sh_in)->src[0].src.ssa;
+                    dyn_ok = (sh->op == nir_op_ushr && sh_in == dyn_src &&
+                              nir_src_is_const(sh->src[1].src) &&
+                              nir_src_as_uint(sh->src[1].src) == 16u);
+                }
+            }
+        }
+    }
+    ralloc_free(b.shader);
+    glsl_type_singleton_decref();
+    if (!tie_ok) {
+        std::fprintf(stderr, "FAIL: NIR bfloat exact tie did not round to 0x3ee4\n");
+        return 1;
+    }
+    if (!nir_nan_ok) return 1;
+    if (!dyn_ok) {
+        std::fprintf(stderr, "FAIL: dynamic NIR bfloat NaN arm does not shift raw bits before rounding\n");
+        return 1;
+    }
+    std::puts("BF16_RTE_ROUNDING_PASS");
+    return 0;
+}
 
 // Minimal SHA-256 for constructing valid MTLB archives with real HASH tags.
 struct Sha256 {
@@ -330,6 +414,10 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
         {"vec_add_kernel", 64u, false, false, false, "v_add_f32"},
         {"loop_accum_kernel", 64u, false, true, true, "s_cbranch"},
         {"simd_ballot_kernel", 32u, true, false, false, "s_endpgm"},
+        {"simd_fill_default_width_kernel", 32u, true, false, false, "bpermute"},
+        {"simd_fill_u32_kernel", 32u, true, false, false, "bpermute"},
+        {"simd_fill_v4f16_kernel", 32u, true, false, false, "bpermute"},
+        {"bf16_convert_kernel", 64u, false, false, false, "s_endpgm"},
         {"texture_feedback", 64u, false, false, false, "tfe"},
     };
 
@@ -386,6 +474,53 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
                          kc.expect_simd32 ? 1 : 0);
             ralloc_free(nir);
             return 1;
+        }
+
+        if (std::strcmp(kc.name, "simd_fill_default_width_kernel") == 0 ||
+            std::strcmp(kc.name, "simd_fill_u32_kernel") == 0 ||
+            std::strcmp(kc.name, "simd_fill_v4f16_kernel") == 0) {
+            unsigned shuffles = 0;
+            nir_foreach_function_impl (impl, nir) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic) continue;
+                        const auto *intrin = nir_instr_as_intrinsic(instr);
+                        if (intrin->intrinsic == nir_intrinsic_shuffle) ++shuffles;
+                    }
+                }
+            }
+            const unsigned expected =
+                std::strcmp(kc.name, "simd_fill_default_width_kernel") == 0 ? 2u
+                : (std::strcmp(kc.name, "simd_fill_u32_kernel") == 0 ? 6u : 8u);
+            if (shuffles != expected) {
+                std::fprintf(stderr, "FAIL: %s/%s expected %u lowered simd fill shuffles, got %u\n",
+                             family_name, kc.name, expected, shuffles);
+                ralloc_free(nir);
+                return 1;
+            }
+        }
+
+        if (std::strcmp(kc.name, "bf16_convert_kernel") == 0) {
+            unsigned bf2f = 0, f2bf = 0, nan_selects = 0, rounds = 0;
+            nir_foreach_function_impl (impl, nir) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_alu) continue;
+                        const auto *alu = nir_instr_as_alu(instr);
+                        if (alu->op == nir_op_bf2f) ++bf2f;
+                        else if (alu->op == nir_op_f2bf) ++f2bf;
+                        else if (alu->op == nir_op_bcsel) ++nan_selects;
+                        else if (alu->op == nir_op_iadd) ++rounds;
+                    }
+                }
+            }
+            if (bf2f != 4u || f2bf != 0u || nan_selects < 5u || rounds < 5u) {
+                std::fprintf(stderr,
+                             "FAIL: %s/bf16_convert_kernel expected 4 bf2f and 5 RNE bit-round paths, got bf2f=%u f2bf=%u nan_select=%u add=%u\n",
+                             family_name, bf2f, f2bf, nan_selects, rounds);
+                ralloc_free(nir);
+                return 1;
+            }
         }
 
         if (std::strcmp(kc.name, "texture_feedback") == 0) {
@@ -490,6 +625,15 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
             compiled.disasm.find(kc.expected_isa_substr) == std::string::npos) {
             std::fprintf(stderr, "FAIL: %s/%s disasm missing '%s':\n%s\n",
                          family_name, kc.name, kc.expected_isa_substr, compiled.disasm.c_str());
+            return 1;
+        }
+        if ((std::strcmp(kc.name, "simd_fill_default_width_kernel") == 0 ||
+             std::strcmp(kc.name, "simd_fill_u32_kernel") == 0 ||
+             std::strcmp(kc.name, "simd_fill_v4f16_kernel") == 0) &&
+            compiled.disasm.find("v_mul_hi_u32") != std::string::npos) {
+            std::fprintf(stderr,
+                         "FAIL: %s/%s retained software integer division for subgroup width:\n%s\n",
+                         family_name, kc.name, compiled.disasm.c_str());
             return 1;
         }
 
@@ -794,6 +938,7 @@ static int run_wmma_proof_for_family(enum radeon_family family, const char *fami
 } // namespace
 
 int main(int argc, char **argv) {
+    if (test_bfloat_rte_conversion() != 0) return 1;
     std::string bc_path = "fixtures/air_e2e_kernels.bc";
     std::string section1_bc_path;
     for (int i = 1; i < argc; ++i) {
@@ -835,7 +980,9 @@ int main(int argc, char **argv) {
     }
 
     const std::vector<uint8_t> mtlb_bytes = build_mtlb_archive(
-        {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel", "texture_feedback"}, raw_bc);
+        {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel", "texture_feedback",
+         "simd_fill_default_width_kernel", "simd_fill_u32_kernel", "simd_fill_v4f16_kernel",
+         "bf16_convert_kernel"}, raw_bc);
 
     glsl_type_singleton_init_or_ref();
 
