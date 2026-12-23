@@ -245,7 +245,9 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
             arg.kind = AirArgKind::VisibleFunctionTable;
-        } else if (key == "air.acceleration_structure") {
+        } else if (key == "air.acceleration_structure" ||
+                   key == "air.instance_acceleration_structure" ||
+                   key == "air.primitive_acceleration_structure") {
             arg.kind = AirArgKind::AccelerationStructure;
         } else if (key == "air.intersection_function_table") {
             arg.kind = AirArgKind::IntersectionFunctionTable;
@@ -660,13 +662,38 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                             if (stage == AirStage::Mesh)
                                 ep.mesh_has_object_stage = true;
                         }
-                        if (arg.kind == AirArgKind::Mesh && !arg.type_name.empty()) {
-                            if (arg.type_name.find("point") != std::string::npos)
-                                ep.mesh_topology = AirMeshTopology::Point;
-                            else if (arg.type_name.find("line") != std::string::npos)
-                                ep.mesh_topology = AirMeshTopology::Line;
-                            else if (arg.type_name.find("triangle") != std::string::npos)
-                                ep.mesh_topology = AirMeshTopology::Triangle;
+                        if (arg.kind == AirArgKind::Mesh) {
+                            for (size_t moi = 0; moi < im->operands.size(); ++moi) {
+                                const AirMetadata *mti = get_md(mod, im->operands[moi]);
+                                if (!mti || mti->kind != MdKind::Node || mti->operands.empty()) continue;
+                                std::string mtag;
+                                if (!md_is_string(mod, mti->operands[0], mtag) ||
+                                    mtag != "air.mesh_type_info")
+                                    continue;
+                                uint64_t mv = 0;
+                                if (mti->operands.size() > 3 && md_is_uint(mod, mti->operands[3], mv) && mv > 0)
+                                    ep.mesh_max_vertices = static_cast<uint32_t>(mv);
+                                if (mti->operands.size() > 4 && md_is_uint(mod, mti->operands[4], mv) && mv > 0)
+                                    ep.mesh_max_primitives = static_cast<uint32_t>(mv);
+                                std::string mtopo;
+                                if (mti->operands.size() > 5 && md_is_string(mod, mti->operands[5], mtopo)) {
+                                    if (mtopo.find("point") != std::string::npos)
+                                        ep.mesh_topology = AirMeshTopology::Point;
+                                    else if (mtopo.find("line") != std::string::npos)
+                                        ep.mesh_topology = AirMeshTopology::Line;
+                                    else if (mtopo.find("triangle") != std::string::npos)
+                                        ep.mesh_topology = AirMeshTopology::Triangle;
+                                }
+                                break;
+                            }
+                            if (!arg.type_name.empty()) {
+                                if (arg.type_name.find("point") != std::string::npos)
+                                    ep.mesh_topology = AirMeshTopology::Point;
+                                else if (arg.type_name.find("line") != std::string::npos)
+                                    ep.mesh_topology = AirMeshTopology::Line;
+                                else if (arg.type_name.find("triangle") != std::string::npos)
+                                    ep.mesh_topology = AirMeshTopology::Triangle;
+                            }
                         }
                         ep.inputs.push_back(std::move(arg));
                     }
@@ -825,6 +852,8 @@ bool is_rt_intrinsic_name(const std::string &name) {
     return name.rfind("air.ray_", 0) == 0 ||
            name.rfind("air.intersector_", 0) == 0 ||
            name.rfind("air.intersect_", 0) == 0 ||
+           name.rfind("air.intersect.", 0) == 0 ||
+           name == "air.get_null_intersection_function_table" ||
            name.rfind("air.acceleration_structure_", 0) == 0 ||
            name.rfind("air.intersection_function_table_", 0) == 0 ||
            name.rfind("air.visible_function_table_", 0) == 0 ||

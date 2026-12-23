@@ -587,10 +587,12 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
     handled = false;
     const bool is_rt_op =
         starts_with(op, "air.ray_") || starts_with(op, "air.intersector_") ||
-        starts_with(op, "air.intersect_") || starts_with(op, "air.acceleration_structure_") ||
+        starts_with(op, "air.intersect_") || starts_with(op, "air.intersect.") ||
+        starts_with(op, "air.acceleration_structure_") ||
         starts_with(op, "air.intersection_function_table_") ||
         starts_with(op, "air.visible_function_table_") ||
-        op == "air.get_function_pointer_intersection_function_table";
+        op == "air.get_function_pointer_intersection_function_table" ||
+        op == "air.get_null_intersection_function_table";
     if (!is_rt_op) return true;
 
     handled = true;
@@ -642,6 +644,14 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         ref.byte_offset = nir_imm_int(&b_, 0);
         return ref;
     };
+
+    if (op == "air.get_null_intersection_function_table") {
+        out.is_ptr = true;
+        out.ptr.kind = PtrKind::GlobalAddr;
+        out.ptr.global_va = nir_imm_int64(&b_, 0);
+        out.ptr.byte_offset = nir_imm_int(&b_, 0);
+        return true;
+    }
 
     // 1. Acceleration structure metadata/address queries
     if (starts_with(op, "air.acceleration_structure_")) {
@@ -766,6 +776,124 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             meta_.rt_uses_motion = true;
             nir_store_var(&b_, args[0].ptr.rq_motion_time_var, args[8].ssa, 1);
         }
+        return true;
+    }
+
+    // 5a. Apple real AIR one-shot intersector: @air.intersect.<tags>(origin, dir, tmin, tmax, as, mask, ift, ...)
+    if (starts_with(op, "air.intersect.")) {
+        if (args.size() < 6) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " expects >= 6 arguments");
+        }
+        const bool is_bbox = contains(op, "bounding_box") || contains(op, "aabb");
+        const bool is_curve = contains(op, "curve");
+        const bool is_motion = contains(op, "motion");
+        const bool has_instancing = contains(op, "instancing");
+        const bool has_tri_data = contains(op, "triangle_data");
+        if (is_bbox) meta_.rt_uses_bounding_box = true;
+        else if (is_curve) meta_.rt_uses_curve = true;
+        else meta_.rt_uses_triangle = true;
+        if (is_motion) meta_.rt_uses_motion = true;
+
+        nir_def *origin = args[0].ssa;
+        nir_def *dir = args[1].ssa;
+        nir_def *tmin = args[2].ssa;
+        nir_def *tmax = args[3].ssa;
+        nir_def *as_va = resolve_accel_va(args[4]);
+        nir_def *mask_raw = args[5].ssa;
+        if (!origin || !dir || !tmin || !tmax || !as_va || !mask_raw) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid operands");
+        }
+        if (origin->num_components < 3u || dir->num_components < 3u) {
+            return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " origin/direction must be vec3");
+        }
+        if (origin->num_components > 3u) origin = nir_trim_vector(&b_, origin, 3);
+        if (dir->num_components > 3u) dir = nir_trim_vector(&b_, dir, 3);
+
+        nir_def *cull_mask = nir_iand_imm(&b_, as_u32(mask_raw), 0xFF);
+        nir_def *ray_flags = nir_imm_int(&b_, 0);
+
+        PointerRef rq_ref = make_new_rq("air_intersect");
+        nir_deref_instr *rq = nir_build_deref_var(&b_, rq_ref.rq_var);
+        nir_rq_initialize(&b_, &rq->def, as_va, ray_flags, cull_mask, origin, tmin, dir, tmax);
+
+        nir_push_loop(&b_);
+        {
+            nir_def *proceed = nir_rq_proceed(&b_, 1, &rq->def);
+            nir_if *if_done = nir_push_if(&b_, nir_inot(&b_, proceed));
+            nir_jump(&b_, nir_jump_break);
+            nir_pop_if(&b_, if_done);
+
+            if (is_bbox || is_curve) {
+                nir_def *cand_t = nir_rq_load(&b_, 1, 32, &rq->def,
+                                              .committed = false,
+                                              .ray_query_value = nir_ray_query_value_intersection_t);
+                nir_rq_generate_intersection(&b_, &rq->def, cand_t);
+            } else {
+                nir_rq_confirm_intersection(&b_, &rq->def);
+            }
+        }
+        nir_pop_loop(&b_, nullptr);
+
+        nir_def *htype = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_type);
+        nir_def *hit_t = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_t);
+        nir_def *prim_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                       .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+        nir_def *geom_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                       .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+        nir_def *inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                       .ray_query_value = nir_ray_query_value_intersection_instance_id);
+        nir_def *user_inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                            .ray_query_value = nir_ray_query_value_intersection_instance_custom_index);
+        nir_def *bary = nir_rq_load(&b_, 2, 32, &rq->def, .committed = true,
+                                    .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+        nir_def *front_face = nir_rq_load(&b_, 1, 1, &rq->def, .committed = true,
+                                          .ray_query_value = nir_ray_query_value_intersection_front_face);
+
+        if (inst.type_id < cur_mod_->types.size() &&
+            cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
+            const AirType &st = cur_mod_->types[inst.type_id];
+            out.is_agg = true;
+            out.type_id = inst.type_id;
+            out.agg.resize(st.fields.size());
+            // Apple AIR intersection_result struct layout:
+            //   { i32 type, float distance, i32 primitive_id, i32 geometry_id,
+            //     [ptr primitive_data], [i32 instance_id, i32 user_instance_id],
+            //     [<2 x float> barycentrics, i1 front_facing] }
+            size_t fi = 0;
+            auto set_ssa = [&](size_t idx, nir_def *v) {
+                if (idx >= st.fields.size()) return;
+                out.agg[idx].type_id = st.fields[idx];
+                out.agg[idx].ssa = v;
+            };
+            if (fi < st.fields.size()) set_ssa(fi++, htype);
+            if (fi < st.fields.size()) set_ssa(fi++, hit_t);
+            if (fi < st.fields.size()) set_ssa(fi++, prim_id);
+            if (fi < st.fields.size()) set_ssa(fi++, geom_id);
+            if (fi < st.fields.size() && st.fields[fi] < cur_mod_->types.size() &&
+                cur_mod_->types[st.fields[fi]].kind == TypeKind::Pointer) {
+                out.agg[fi].type_id = st.fields[fi];
+                out.agg[fi].is_ptr = true;
+                out.agg[fi].ptr.kind = PtrKind::GlobalAddr;
+                out.agg[fi].ptr.global_va = nir_imm_int64(&b_, 0);
+                out.agg[fi].ptr.byte_offset = nir_imm_int(&b_, 0);
+                ++fi;
+            }
+            if (has_instancing) {
+                if (fi < st.fields.size()) set_ssa(fi++, inst_id);
+                if (fi < st.fields.size()) set_ssa(fi++, user_inst_id);
+            }
+            if (has_tri_data) {
+                if (fi < st.fields.size()) set_ssa(fi++, bary);
+                if (fi < st.fields.size()) set_ssa(fi++, front_face);
+            }
+            for (; fi < st.fields.size(); ++fi) {
+                out.agg[fi] = make_zero_val(st.fields[fi]);
+            }
+            return true;
+        }
+        out.ssa = hit_t;
         return true;
     }
 

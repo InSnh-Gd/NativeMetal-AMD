@@ -338,7 +338,7 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
     handled = false;
 
     // 1. Object shader: launch mesh workgroup grid
-    if (name == "air.set_threadgroups_per_grid" ||
+    if (starts_with(name, "air.set_threadgroups_per_grid") ||
         starts_with(name, "air.mesh_grid_properties.set_threadgroups_per_grid") ||
         starts_with(name, "air.object.set_threadgroups_per_grid")) {
         if (b_.shader->info.stage != MESA_SHADER_TASK) {
@@ -376,6 +376,7 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
 
     // 2. Mesh shader: set vertex & primitive count (with 512 -> 256 pass slicing)
     if (name == "air.set_mesh_primitive_count" ||
+        starts_with(name, "air.set_primitive_count_mesh") ||
         starts_with(name, "air.mesh.set_primitive_count") ||
         starts_with(name, "air.mesh.set_counts")) {
         if (b_.shader->info.stage != MESA_SHADER_MESH) {
@@ -410,24 +411,43 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
     }
 
     // 3. Mesh shader: set per-vertex output (position or varying attribute)
-    if (starts_with(name, "air.mesh.set_vertex") || starts_with(name, "air.set_mesh_vertex")) {
+    if (starts_with(name, "air.mesh.set_vertex") || starts_with(name, "air.set_mesh_vertex") ||
+        starts_with(name, "air.set_position_mesh") || starts_with(name, "air.set_vertex_data_mesh")) {
         if (b_.shader->info.stage != MESA_SHADER_MESH) {
             return fail(GM_AIR_ERR_UNSUPPORTED_STAGE, name + " requires !air.mesh stage");
         }
         size_t base_arg = (!args.empty() && args[0].is_ptr) ? 1u : 0u;
-        if (base_arg + 1 >= args.size() || !args[base_arg].ssa || !args[base_arg + 1].ssa) {
-            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
-        }
-        nir_def *vidx = nir_u2u32(&b_, args[base_arg].ssa);
-        nir_def *val = args[base_arg + 1].ssa;
+        nir_def *vidx = nullptr;
+        nir_def *val = nullptr;
         uint32_t slot = VARYING_SLOT_POS;
-        if (contains(name, ".attr") || contains(name, ".varying") ||
-            (base_arg + 2 < args.size() && args[base_arg + 2].ssa)) {
+        if (starts_with(name, "air.set_vertex_data_mesh")) {
+            // Apple AIR: (mesh_ptr, attr_id, vertex_index, value)
+            if (base_arg + 2 >= args.size() || !args[base_arg].ssa ||
+                !args[base_arg + 1].ssa || !args[base_arg + 2].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
+            }
             uint64_t attr_i = 0;
-            if (base_arg + 2 < args.size() && eval_const_u64(args[base_arg + 2].ssa, attr_i)) {
+            if (eval_const_u64(args[base_arg].ssa, attr_i)) {
                 slot = VARYING_SLOT_VAR0 + static_cast<uint32_t>(attr_i);
             } else {
                 slot = VARYING_SLOT_VAR0;
+            }
+            vidx = nir_u2u32(&b_, args[base_arg + 1].ssa);
+            val = args[base_arg + 2].ssa;
+        } else {
+            if (base_arg + 1 >= args.size() || !args[base_arg].ssa || !args[base_arg + 1].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
+            }
+            vidx = nir_u2u32(&b_, args[base_arg].ssa);
+            val = args[base_arg + 1].ssa;
+            if (contains(name, ".attr") || contains(name, ".varying") ||
+                (base_arg + 2 < args.size() && args[base_arg + 2].ssa)) {
+                uint64_t attr_i = 0;
+                if (base_arg + 2 < args.size() && eval_const_u64(args[base_arg + 2].ssa, attr_i)) {
+                    slot = VARYING_SLOT_VAR0 + static_cast<uint32_t>(attr_i);
+                } else {
+                    slot = VARYING_SLOT_VAR0;
+                }
             }
         }
         if (val->bit_size == 16u) val = nir_f2f32(&b_, val);
@@ -447,6 +467,66 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
     }
 
     // 4. Mesh shader: set primitive triangle/line/point vertex indices (with 512 -> 256 slice guard)
+    if (starts_with(name, "air.set_index_mesh")) {
+        // Apple AIR: (mesh_ptr, flat_index, vertex_index_scalar)
+        if (b_.shader->info.stage != MESA_SHADER_MESH) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_STAGE, name + " requires !air.mesh stage");
+        }
+        size_t base_arg = (!args.empty() && args[0].is_ptr) ? 1u : 0u;
+        if (base_arg + 1 >= args.size() || !args[base_arg].ssa || !args[base_arg + 1].ssa) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
+        }
+        const uint32_t vpp = std::max<uint32_t>(1u, mesh_verts_per_prim_);
+        nir_def *vidx_u32 = nir_u2u32(&b_, args[base_arg + 1].ssa);
+        auto emit_prim_comp = [&](nir_def *local_pidx, uint32_t comp) {
+            struct _nir_store_per_primitive_output_indices pi{};
+            pi.base = static_cast<int>(VARYING_SLOT_PRIMITIVE_INDICES);
+            pi.write_mask = 1u;
+            pi.component = comp;
+            pi.src_type = nir_type_uint32;
+            pi.io_semantics.location = VARYING_SLOT_PRIMITIVE_INDICES;
+            pi.io_semantics.num_slots = 1;
+            _nir_build_store_per_primitive_output(&b_, vidx_u32, local_pidx, nir_imm_int(&b_, 0), pi);
+        };
+        auto emit_guarded = [&](nir_def *pidx_raw, auto &&emit_fn) {
+            if (meta_.mesh_requires_prim_split) {
+                nir_def *base_c = nir_imm_int(&b_, static_cast<int>(mesh_prim_pass_base_));
+                nir_def *end_c = nir_imm_int(&b_, static_cast<int>(mesh_prim_pass_base_ + mesh_prim_pass_cap_));
+                nir_def *in_slice = nir_iand(&b_, nir_uge(&b_, pidx_raw, base_c), nir_ult(&b_, pidx_raw, end_c));
+                nir_if *nif = nir_push_if(&b_, in_slice);
+                emit_fn(nir_isub(&b_, pidx_raw, base_c));
+                nir_pop_if(&b_, nif);
+            } else {
+                emit_fn(pidx_raw);
+            }
+        };
+        uint64_t flat_c = 0;
+        if (eval_const_u64(args[base_arg].ssa, flat_c)) {
+            nir_def *pidx_raw = nir_imm_int(&b_, static_cast<int>(flat_c / vpp));
+            const uint32_t comp = static_cast<uint32_t>(flat_c % vpp);
+            emit_guarded(pidx_raw, [&](nir_def *lp) { emit_prim_comp(lp, comp); });
+        } else {
+            nir_def *flat_u32 = nir_u2u32(&b_, args[base_arg].ssa);
+            nir_def *pidx_raw = (vpp == 1u) ? flat_u32 : nir_udiv_imm(&b_, flat_u32, vpp);
+            nir_def *comp_def = (vpp == 1u) ? nir_imm_int(&b_, 0) : nir_umod_imm(&b_, flat_u32, vpp);
+            emit_guarded(pidx_raw, [&](nir_def *lp) {
+                if (vpp == 1u) {
+                    emit_prim_comp(lp, 0u);
+                } else {
+                    for (uint32_t c = 0; c < vpp; ++c) {
+                        nir_if *cif = nir_push_if(&b_, nir_ieq_imm(&b_, comp_def, static_cast<int>(c)));
+                        emit_prim_comp(lp, c);
+                        nir_pop_if(&b_, cif);
+                    }
+                }
+            });
+        }
+        b_.shader->info.outputs_written |= VARYING_BIT_PRIMITIVE_INDICES;
+        b_.shader->info.per_primitive_outputs |= VARYING_BIT_PRIMITIVE_INDICES;
+        handled = true;
+        return true;
+    }
+
     if (starts_with(name, "air.mesh.set_index") || starts_with(name, "air.set_mesh_index")) {
         if (b_.shader->info.stage != MESA_SHADER_MESH) {
             return fail(GM_AIR_ERR_UNSUPPORTED_STAGE, name + " requires !air.mesh stage");
@@ -487,25 +567,41 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
     }
 
     // 5. Mesh shader: set per-primitive output attribute (with 512 -> 256 slice guard)
-    if (starts_with(name, "air.mesh.set_primitive") || starts_with(name, "air.set_mesh_primitive")) {
+    if (starts_with(name, "air.mesh.set_primitive") || starts_with(name, "air.set_mesh_primitive") ||
+        starts_with(name, "air.set_primitive_data_mesh")) {
         if (b_.shader->info.stage != MESA_SHADER_MESH) {
             return fail(GM_AIR_ERR_UNSUPPORTED_STAGE, name + " requires !air.mesh stage");
         }
         size_t base_arg = (!args.empty() && args[0].is_ptr) ? 1u : 0u;
-        if (base_arg + 1 >= args.size() || !args[base_arg].ssa || !args[base_arg + 1].ssa) {
-            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
-        }
-        nir_def *pidx_raw = nir_u2u32(&b_, args[base_arg].ssa);
-        nir_def *val = args[base_arg + 1].ssa;
+        nir_def *pidx_raw = nullptr;
+        nir_def *val = nullptr;
         uint32_t slot = VARYING_SLOT_VAR0;
-        if (contains(name, ".prim_id") || contains(name, ".primitive_id")) {
-            slot = VARYING_SLOT_PRIMITIVE_ID;
-        } else if (contains(name, ".layer")) {
-            slot = VARYING_SLOT_LAYER;
-        } else if (base_arg + 2 < args.size()) {
+        if (starts_with(name, "air.set_primitive_data_mesh")) {
+            if (base_arg + 2 >= args.size() || !args[base_arg].ssa ||
+                !args[base_arg + 1].ssa || !args[base_arg + 2].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
+            }
             uint64_t attr_i = 0;
-            if (eval_const_u64(args[base_arg + 2].ssa, attr_i)) {
+            if (eval_const_u64(args[base_arg].ssa, attr_i)) {
                 slot = VARYING_SLOT_VAR0 + static_cast<uint32_t>(attr_i);
+            }
+            pidx_raw = nir_u2u32(&b_, args[base_arg + 1].ssa);
+            val = args[base_arg + 2].ssa;
+        } else {
+            if (base_arg + 1 >= args.size() || !args[base_arg].ssa || !args[base_arg + 1].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
+            }
+            pidx_raw = nir_u2u32(&b_, args[base_arg].ssa);
+            val = args[base_arg + 1].ssa;
+            if (contains(name, ".prim_id") || contains(name, ".primitive_id")) {
+                slot = VARYING_SLOT_PRIMITIVE_ID;
+            } else if (contains(name, ".layer")) {
+                slot = VARYING_SLOT_LAYER;
+            } else if (base_arg + 2 < args.size()) {
+                uint64_t attr_i = 0;
+                if (eval_const_u64(args[base_arg + 2].ssa, attr_i)) {
+                    slot = VARYING_SLOT_VAR0 + static_cast<uint32_t>(attr_i);
+                }
             }
         }
         if (val->bit_size == 16u) val = nir_f2f32(&b_, val);

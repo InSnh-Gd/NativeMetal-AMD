@@ -434,6 +434,7 @@ struct GmMeshCompileOptions {
        0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
    };
    uint32_t raster_sample_count = 1;
+   bool sample_shading = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool ms_wave32 = false;
@@ -468,6 +469,7 @@ struct GmTessCompileOptions {
        0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
    };
    uint32_t raster_sample_count = 1;
+   bool sample_shading = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */

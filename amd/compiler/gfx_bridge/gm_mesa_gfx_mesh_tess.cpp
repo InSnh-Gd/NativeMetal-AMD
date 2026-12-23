@@ -292,6 +292,7 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    gfx_opts.color_formats = opts.color_formats;
    std::memcpy(gfx_opts.color_write_masks, opts.color_write_masks, sizeof(opts.color_write_masks));
    gfx_opts.raster_sample_count = opts.raster_sample_count;
+   gfx_opts.sample_shading = opts.sample_shading;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;
@@ -503,6 +504,7 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    gfx_opts.color_formats = opts.color_formats;
    std::memcpy(gfx_opts.color_write_masks, opts.color_write_masks, sizeof(opts.color_write_masks));
    gfx_opts.raster_sample_count = opts.raster_sample_count;
+   gfx_opts.sample_shading = opts.sample_shading;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;
@@ -767,7 +769,9 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    struct ac_arg patch_base = {};
    struct ac_arg factor_stride_bytes = {};
 
-   /* Merged GFX12 LS+HS system SGPRs s[0..5] (matches Mesa radv_shader_args.c). */
+   /* Merged GFX12 LS+HS system SGPRs s[0..7] (matches Mesa radv_shader_args.c):
+    * s[0:1] = SPI_SHADER_PGM_LO_HS/HI_HS (ring_offsets), s[2..7] = 6 HW system SGPRs. */
+   ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &ac.ring_offsets);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tess_offchip_offset);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.merged_wave_info);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tcs_factor_offset);
@@ -775,7 +779,7 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
 
-   /* User-Data SGPRs SPI_SHADER_USER_DATA_HS_0..10 (s[6..16]). */
+   /* User-Data SGPRs SPI_SHADER_USER_DATA_HS_0..10 (s[8..18]). */
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &ring_offsets);
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &tess_factor_va);
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &patch_index_va);

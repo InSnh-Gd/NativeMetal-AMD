@@ -1208,19 +1208,20 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     if (opts_.rt_vft_use_remap_table && t.mod && t.fn &&
                         cargs.size() < t.fn->arg_value_ids.size()) {
                         std::vector<AirVal> bound = cargs;
-                        bound.reserve(t.fn->arg_value_ids.size());
+                        bound.resize(t.fn->arg_value_ids.size());
+                        std::vector<bool> filled(t.fn->arg_value_ids.size(), false);
+                        for (size_t ci = 0; ci < cargs.size(); ++ci) filled[ci] = true;
                         size_t filled_extra = 0u;
                         for (const auto &ep : t.mod->entries) {
                             if (ep.func_val_id != t.fn->value_id && ep.func_name != t.fn->name)
                                 continue;
                             for (const auto &am : ep.inputs) {
                                 if (am.arg_index < cargs.size() ||
-                                    am.arg_index >= t.fn->arg_value_ids.size())
+                                    am.arg_index >= t.fn->arg_value_ids.size() ||
+                                    filled[am.arg_index])
                                     continue;
                                 if (am.kind == AirArgKind::Buffer &&
                                     am.location_index < kGmStageTableSlot) {
-                                    if (bound.size() <= am.arg_index)
-                                        bound.resize(am.arg_index + 1u);
                                     AirVal bav{};
                                     bav.type_id = (am.arg_index < t.fn->arg_type_ids.size())
                                                       ? t.fn->arg_type_ids[am.arg_index]
@@ -1232,13 +1233,43 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                                     bav.ptr.byte_offset = nir_imm_int(&b_, 0);
                                     bav.ptr.metal_index = am.location_index;
                                     bound[am.arg_index] = std::move(bav);
+                                    filled[am.arg_index] = true;
                                     ++filled_extra;
                                 }
                             }
                             break;
                         }
-                        if (bound.size() == t.fn->arg_value_ids.size() &&
-                            filled_extra == (t.fn->arg_value_ids.size() - cargs.size())) {
+                        // Apple MTLCompiler emits `[[visible]]` table-private buffer params as
+                        // `!"air.visible_input"` without `!"air.buffer"` / `!"air.location_index"`.
+                        // Bind any remaining extra device/constant pointer params sequentially to
+                        // GVFT v2 table-private buffer slots 0, 1, ...
+                        uint32_t next_implicit_slot = 0u;
+                        for (size_t ai = cargs.size(); ai < t.fn->arg_value_ids.size(); ++ai) {
+                            if (filled[ai]) continue;
+                            const uint32_t atid = (ai < t.fn->arg_type_ids.size())
+                                                      ? t.fn->arg_type_ids[ai]
+                                                      : 0u;
+                            if (atid < t.mod->types.size() &&
+                                t.mod->types[atid].kind == TypeKind::Pointer &&
+                                (t.mod->types[atid].addr_space == 1u ||
+                                 t.mod->types[atid].addr_space == 2u) &&
+                                next_implicit_slot < kGmStageTableSlot) {
+                                const uint32_t bslot = next_implicit_slot++;
+                                AirVal bav{};
+                                bav.type_id = atid;
+                                bav.is_ptr = true;
+                                bav.ptr.kind = PtrKind::GlobalAddr;
+                                bav.ptr.address_space = t.mod->types[atid].addr_space;
+                                bav.ptr.global_va = load_vft_table_private_buf_va(
+                                    fpv.ptr.vft_location, bslot);
+                                bav.ptr.byte_offset = nir_imm_int(&b_, 0);
+                                bav.ptr.metal_index = bslot;
+                                bound[ai] = std::move(bav);
+                                filled[ai] = true;
+                                ++filled_extra;
+                            }
+                        }
+                        if (filled_extra == (t.fn->arg_value_ids.size() - cargs.size())) {
                             return inline_call_target(*t.mod, *t.fn, bound, inst.type_id, ret_out, t.fcs);
                         }
                     }
