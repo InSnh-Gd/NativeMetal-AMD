@@ -177,6 +177,79 @@ test_air_kernels_for_family(enum radeon_family family,
    run_one("mtl4_tensor_matmul2d_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true);
    run_one("mtl4_tensor_matmul2d_fp8_kernel", "v_wmma_f32_16x16x16_fp8_fp8", true);
    run_one("mtl4_tensor_matmul2d_i8_kernel", "v_wmma_i32_16x16x16_iu8", true);
+   run_one("mtl4_tensor_matmul2d_f16_out16_kernel", "v_wmma_f16_16x16x16_f16", true);
+   run_one("mtl4_tensor_matmul2d_bf16_out16_kernel", "v_wmma_bf16_16x16x16_bf16", true);
+   run_one("mtl4_tensor_matmul2d_f16_nt_kernel", "v_wmma_f32_16x16x16_f16", true);
+   run_one("mtl4_tensor_matmul2d_f16_tn_kernel", "v_wmma_f32_16x16x16_f16", true);
+   run_one("mtl4_tensor_matmul2d_f16_tt_accum_kernel", "v_wmma_f32_16x16x16_f16", true);
+   run_one("mtl4_tensor_matmul2d_fp8_e5m2_kernel", "v_wmma_f32_16x16x16_bf8_bf8", true);
+   run_one("mtl4_tensor_matmul2d_u8_i8_i32_kernel", "v_wmma_i32_16x16x16_iu8", true);
+   for (const char *bad_mm : {"mtl4_tensor_matmul2d_bad_i4_kernel",
+                              "mtl4_tensor_matmul2d_bad_f32_kernel"}) {
+      const auto *be = find_entry(entries, bad_mm);
+      CHECK(be != nullptr, bad_mm);
+      auto br = compile_air_kernel(family, mod, *be, true);
+      CHECK(!br.ok && br.error.find("UNSUPPORTED(tensor_matmul2d") != std::string::npos,
+            "unsupported tensor_matmul2d dtype must fail closed");
+      ++g_pass;
+   }
+   {
+      const auto *ne = find_entry(entries, "mtl4_nested_mpp_side_effects_kernel");
+      CHECK(ne != nullptr, "mtl4_nested_mpp_side_effects_kernel");
+      struct radeon_info n_rad = {};
+      nir_shader_compiler_options n_nopts = {};
+      CHECK(gm_mesa_init_gfx12_target(family, &n_rad, &n_nopts), "init_gfx12_target nested MPP");
+      gm::air::GmAirCompilerOptions n_copts;
+      n_copts.nir_options = &n_nopts;
+      gm::air::GmAirLoweringOptions n_lopts;
+      auto n_low = gm::air::lower_air_to_nir(n_copts, mod, *ne, n_lopts);
+      CHECK(n_low.status == gm::air::GM_AIR_OK && n_low.nir != nullptr,
+            "nested MPP AIR -> NIR lowering must succeed");
+      gm_mesa_cleanup_air_nir(n_low.nir);
+      unsigned nir_barriers = 0u;
+      nir_foreach_function_impl (impl, n_low.nir) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+               if (ins->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_barrier) {
+                  ++nir_barriers;
+               }
+            }
+         }
+      }
+      CHECK(nir_barriers >= 2u, "nested MPP must preserve both explicit air.wg.barrier ops in NIR");
+      gm_aco_compute_compile_options n_aopts;
+      n_aopts.family = family;
+      n_aopts.requires_simdgroup_32 = n_low.meta.requires_simdgroup_32;
+      n_aopts.record_asm = true;
+      auto nr = gm_mesa_compile_compute_nir_gfx12(n_low.nir, &n_rad, n_aopts);
+      ralloc_free(n_low.nir);
+      if (!nr.ok) {
+         std::fprintf(stderr, "FAIL [%s mtl4_nested_mpp_side_effects_kernel]: %s\n",
+                      fam_name, nr.error.c_str());
+         ++g_fail;
+      } else {
+         CHECK(nr.wave_size == 32, "nested MPP must stay Wave32");
+         CHECK(nr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
+               "nested MPP must preserve WMMA op");
+         CHECK(nr.disasm.find("s_barrier") != std::string::npos ||
+               nr.disasm.find("s_wait_") != std::string::npos ||
+               nr.disasm.find("global_inv") != std::string::npos ||
+               nr.disasm.find("global_wb") != std::string::npos,
+               "nested MPP must preserve barrier/memory ordering in GFX12 ISA");
+         CHECK(nr.disasm.find("s_cbranch") != std::string::npos,
+               "nested MPP must preserve control-flow branch");
+         size_t gstores = 0, pos = 0;
+         while ((pos = nr.disasm.find("global_store_", pos)) != std::string::npos) {
+            ++gstores;
+            pos += 13;
+         }
+         CHECK(gstores >= 2u, "nested MPP must preserve pre/post device writes");
+         std::printf("  [PASS] [%s] mtl4_nested_mpp_side_effects_kernel (nir_bar=%u gstores=%zu code_dw=%zu)\n",
+                     fam_name, nir_barriers, gstores, nr.code.size());
+         ++g_pass;
+      }
+   }
    const auto *matrix = find_entry(entries, "mtl4_tensor_matmul2d_f16_kernel");
    CHECK(matrix && matrix->inputs.size() == 3, "matrix descriptor fixture");
    const uint32_t short_group[] = {16, 1, 1};
@@ -346,17 +419,19 @@ test_class_ab_builders(enum radeon_family family, const char *fam_name)
          }
       }
    }
-   /* Also verify TN and TT layouts */
-   for (int tb = 0; tb <= 1; ++tb) {
-      gm_mlx_wmma_nir_key key;
-      key.dtype = GM_WMMA_DTYPE_FP16;
-      key.trans_a = true;
-      key.trans_b = (tb != 0);
-      key.aligned_64x64x32 = false;
-      std::string lbl = std::string("mlx_gemm_f16_") + (tb ? "tt" : "tn") + "_general";
-      test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
-                                     gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
-                                     true, "v_wmma_f32_16x16x16_f16");
+   /* Also verify TN and TT layouts across all supported dtypes (AI-004) */
+   for (const auto &dc : kDTypes) {
+      for (int tb = 0; tb <= 1; ++tb) {
+         gm_mlx_wmma_nir_key key;
+         key.dtype = dc.dt;
+         key.trans_a = true;
+         key.trans_b = (tb != 0);
+         key.aligned_64x64x32 = false;
+         std::string lbl = std::string("mlx_gemm_") + dc.name + (tb ? "_tt" : "_tn") + "_general";
+         test_nir_serialize_and_compile(family, fam_name, lbl.c_str(),
+                                        gm_meta_build_mlx_gemm_wmma_nir(&nir_opts, key),
+                                        true, dc.isa);
+      }
    }
 
    test_nir_serialize_and_compile(family, fam_name, "mlfg_wmma_block_f16",
@@ -861,6 +936,43 @@ void test_mpp(const char *path, bool fixture)
    e.inputs[1].location_index = 0;
    CHECK(!match_mpp_matmul(mod, e, plan), "aliased bindings");
    e.inputs[1].location_index = 1;
+   /* AI-005: Verify non-zero transpose/accumulate/relaxed flags are rejected */
+   for (size_t fi = 2; fi < init.elems.size(); ++fi) {
+      const auto saved_f = init.elems[fi];
+      init.elems[fi] = init.elems[0];
+      CHECK(!match_mpp_matmul(mod, e, plan), "non-zero descriptor flag must fail closed");
+      init.elems[fi] = saved_f;
+   }
+   /* AI-005: Verify multi-block CFG is rejected */
+   {
+      auto &fn_obj = mod.functions[mod.values[e.func_val_id].index];
+      fn_obj.blocks.emplace_back();
+      CHECK(!match_mpp_matmul(mod, e, plan), "multi-block CFG must fail closed");
+      fn_obj.blocks.pop_back();
+   }
+   /* AI-005: Verify pre-call barrier is rejected */
+   {
+      auto &fn_obj = mod.functions[mod.values[e.func_val_id].index];
+      auto &insts_ref = fn_obj.blocks[0].insts;
+      gm::air::AirFunction bar_fn;
+      bar_fn.name = "air.wg.barrier";
+      bar_fn.is_declaration = true;
+      const uint32_t bar_idx = static_cast<uint32_t>(mod.functions.size());
+      mod.functions.push_back(bar_fn);
+      const uint32_t bar_vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirValueRef vr;
+      vr.kind = gm::air::ValueKind::Function;
+      vr.index = bar_idx;
+      mod.values.push_back(vr);
+      gm::air::AirInst bcall;
+      bcall.kind = gm::air::InstKind::Call;
+      bcall.callee_val_id = bar_vid;
+      insts_ref.insert(insts_ref.begin(), bcall);
+      CHECK(!match_mpp_matmul(mod, e, plan), "barrier before MPP must fail closed");
+      insts_ref.erase(insts_ref.begin());
+      mod.values.pop_back();
+      mod.functions.pop_back();
+   }
    auto &insts = mod.functions[mod.values[e.func_val_id].index].blocks[0].insts;
    auto &call = insts[insts.size() - 2];
    const auto saved = call.operands;
@@ -879,6 +991,9 @@ void test_mpp(const char *path, bool fixture)
       auto extra = inst;
       insts.insert(insts.end() - 1, extra);
       CHECK(!match_mpp_matmul(mod, e, plan), "extra store after matmul");
+      insts.erase(insts.end() - 2);
+      insts.insert(insts.begin(), extra);
+      CHECK(!match_mpp_matmul(mod, e, plan), "extra store before matmul");
       return;
    }
    CHECK(false, "missing wrapper stores");

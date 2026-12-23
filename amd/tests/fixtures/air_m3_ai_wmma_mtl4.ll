@@ -31,6 +31,16 @@ declare void @air.tensor_ops.matmul2d.f16_f16_f32(ptr addrspace(1), ptr addrspac
 declare void @air.tensor_ops.matmul2d.bf16_bf16_f32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
 declare void @air.tensor_ops.matmul2d.fp8_e4m3_f32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
 declare void @air.tensor_ops.matmul2d.i8_i8_i32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.f16_f16_f16(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.bf16_bf16_bf16(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.f16_f16_f32.nt(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.f16_f16_f32.tn(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.f16_f16_f32.tt.accum(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.fp8_e5m2_f32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.u8_i8_i32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.i4_i4_i32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.tensor_ops.matmul2d.f32_f32_f32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
+declare void @air.wg.barrier(i32, i32, i32) local_unnamed_addr
 
 ; Kernel 1: Full bfloat16 arithmetic, casts, bitcast, fcmp, and math intrinsics
 define void @bf16_math_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %out_bf, ptr addrspace(1) writeonly %out_f32, i32 %tid) local_unnamed_addr {
@@ -134,9 +144,81 @@ entry:
   ret void
 }
 
+define void @mtl4_tensor_matmul2d_f16_out16_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.f16_f16_f16(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_bf16_out16_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.bf16_bf16_bf16(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_f16_nt_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.f16_f16_f32.nt(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_f16_tn_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.f16_f16_f32.tn(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_f16_tt_accum_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.f16_f16_f32.tt.accum(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_fp8_e5m2_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.fp8_e5m2_f32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_u8_i8_i32_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.u8_i8_i32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_bad_i4_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.i4_i4_i32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+define void @mtl4_tensor_matmul2d_bad_f32_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  call void @air.tensor_ops.matmul2d.f32_f32_f32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  ret void
+}
+
+; Kernel 19 (AI-005): Nested matmul2d with pre/post device writes, barriers, and conditional branch
+define void @mtl4_nested_mpp_side_effects_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) %c, ptr addrspace(1) %marker, ptr addrspace(1) readonly %flag_buf) local_unnamed_addr {
+entry:
+  store float 1.0, ptr addrspace(1) %marker, align 4
+  call void @air.wg.barrier(i32 3, i32 4, i32 2)
+  %flag = load i32, ptr addrspace(1) %flag_buf, align 4
+  %cond = icmp ne i32 %flag, 0
+  br i1 %cond, label %do_mm, label %after_mm
+do_mm:
+  call void @air.tensor_ops.matmul2d.f16_f16_f32(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c)
+  call void @air.wg.barrier(i32 3, i32 4, i32 2)
+  br label %after_mm
+after_mm:
+  %m1 = getelementptr inbounds float, ptr addrspace(1) %marker, i64 1
+  store float 2.0, ptr addrspace(1) %m1, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130, !140, !150, !160, !170, !180, !190}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 4, i32 0, i32 0}
@@ -176,3 +258,16 @@ entry:
 !70 = !{ptr @mtl4_tensor_matmul2d_bf16_kernel, !2, !61, !4}
 !80 = !{ptr @mtl4_tensor_matmul2d_fp8_kernel, !2, !61, !4}
 !90 = !{ptr @mtl4_tensor_matmul2d_i8_kernel, !2, !61, !4}
+!100 = !{ptr @mtl4_tensor_matmul2d_f16_out16_kernel, !2, !61, !4}
+!110 = !{ptr @mtl4_tensor_matmul2d_bf16_out16_kernel, !2, !61, !4}
+!120 = !{ptr @mtl4_tensor_matmul2d_f16_nt_kernel, !2, !61, !4}
+!130 = !{ptr @mtl4_tensor_matmul2d_f16_tn_kernel, !2, !61, !4}
+!140 = !{ptr @mtl4_tensor_matmul2d_f16_tt_accum_kernel, !2, !61, !4}
+!150 = !{ptr @mtl4_tensor_matmul2d_fp8_e5m2_kernel, !2, !61, !4}
+!160 = !{ptr @mtl4_tensor_matmul2d_u8_i8_i32_kernel, !2, !61, !4}
+!170 = !{ptr @mtl4_tensor_matmul2d_bad_i4_kernel, !2, !61, !4}
+!180 = !{ptr @mtl4_tensor_matmul2d_bad_f32_kernel, !2, !61, !4}
+!190 = !{ptr @mtl4_nested_mpp_side_effects_kernel, !2, !191, !4}
+!191 = !{!62, !63, !64, !192, !193}
+!192 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"marker"}
+!193 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag_buf"}

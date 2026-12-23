@@ -1053,7 +1053,8 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     !require_tensor_descriptor(args[2].ptr, name))
                     return false;
                 /* Direct GFX12 Wave32 16x16x16 WMMA tile matmul2d over 3 rdna4_tensor_gpu_descriptors:
-                 * args[0]=A[M,K], args[1]=B[K,N], args[2]=C[M,N] (row-major 16x16 tile per subgroup). */
+                 * args[0]=A, args[1]=B, args[2]=C with strict dtype, layout (.nn/.nt/.tn/.tt), and
+                 * optional .accum parsing. Unknown/packed dtypes fail closed instead of falling back. */
                 meta_.uses_subgroups = true;
                 meta_.requires_simdgroup_32 = true;
                 b_.shader->info.min_subgroup_size = 32;
@@ -1061,29 +1062,94 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 b_.shader->info.api_subgroup_size = 32;
                 b_.shader->info.cs.has_cooperative_matrix = true;
 
-                enum glsl_base_type ab_elem = GLSL_TYPE_FLOAT16;
-                enum glsl_base_type cd_elem = GLSL_TYPE_FLOAT;
-                unsigned signed_mask = 0u;
-                if (contains(name, "bf16")) {
-                    ab_elem = GLSL_TYPE_BFLOAT16;
-                    cd_elem = contains(name, "bf16_bf16_bf16") ? GLSL_TYPE_BFLOAT16 : GLSL_TYPE_FLOAT;
-                } else if (contains(name, "fp8") || contains(name, "e4m3") || contains(name, "e5m2")) {
-                    ab_elem = contains(name, "e5m2") ? GLSL_TYPE_FLOAT_E5M2 : GLSL_TYPE_FLOAT_E4M3FN;
-                    cd_elem = GLSL_TYPE_FLOAT;
-                } else if (contains(name, "i8")) {
-                    ab_elem = GLSL_TYPE_INT8;
-                    cd_elem = GLSL_TYPE_INT;
-                    signed_mask = NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
-                } else if (contains(name, "u8")) {
-                    ab_elem = GLSL_TYPE_UINT8;
-                    cd_elem = GLSL_TYPE_UINT;
+                bool trans_a = false;
+                bool trans_b = false;
+                bool accum_c = false;
+                std::string spec = op;
+                for (const char *pfx : {"air.tensor_ops.matmul2d.", "mpp.tensor_ops.matmul2d."}) {
+                    if (starts_with(spec, pfx)) {
+                        spec.erase(0, std::strlen(pfx));
+                        break;
+                    }
+                }
+                if (spec.size() > 6 && spec.compare(spec.size() - 6, 6, ".accum") == 0) {
+                    accum_c = true;
+                    spec.resize(spec.size() - 6);
+                }
+                if (spec.size() > 3) {
+                    const std::string tail = spec.substr(spec.size() - 3);
+                    if (tail == ".nn") {
+                        trans_a = false; trans_b = false; spec.resize(spec.size() - 3);
+                    } else if (tail == ".nt") {
+                        trans_a = false; trans_b = true; spec.resize(spec.size() - 3);
+                    } else if (tail == ".tn") {
+                        trans_a = true; trans_b = false; spec.resize(spec.size() - 3);
+                    } else if (tail == ".tt") {
+                        trans_a = true; trans_b = true; spec.resize(spec.size() - 3);
+                    }
                 }
 
-                const unsigned ab_eb = (ab_elem == GLSL_TYPE_INT8 || ab_elem == GLSL_TYPE_UINT8 ||
-                                        ab_elem == GLSL_TYPE_FLOAT_E4M3FN || ab_elem == GLSL_TYPE_FLOAT_E5M2)
-                                           ? 1u
-                                           : 2u;
-                const unsigned cd_eb = (cd_elem == GLSL_TYPE_FLOAT16 || cd_elem == GLSL_TYPE_BFLOAT16) ? 2u : 4u;
+                enum glsl_base_type a_elem = GLSL_TYPE_FLOAT16;
+                enum glsl_base_type b_elem = GLSL_TYPE_FLOAT16;
+                enum glsl_base_type cd_elem = GLSL_TYPE_FLOAT;
+                unsigned signed_mask = 0u;
+                bool dtype_ok = true;
+                if (spec == "f16_f16_f32") {
+                    a_elem = b_elem = GLSL_TYPE_FLOAT16;
+                    cd_elem = GLSL_TYPE_FLOAT;
+                } else if (spec == "f16_f16_f16") {
+                    a_elem = b_elem = cd_elem = GLSL_TYPE_FLOAT16;
+                } else if (spec == "bf16_bf16_f32") {
+                    a_elem = b_elem = GLSL_TYPE_BFLOAT16;
+                    cd_elem = GLSL_TYPE_FLOAT;
+                } else if (spec == "bf16_bf16_bf16") {
+                    a_elem = b_elem = cd_elem = GLSL_TYPE_BFLOAT16;
+                } else if (spec == "fp8_e4m3_f32" || spec == "e4m3_e4m3_f32") {
+                    a_elem = b_elem = GLSL_TYPE_FLOAT_E4M3FN;
+                    cd_elem = GLSL_TYPE_FLOAT;
+                } else if (spec == "fp8_e5m2_f32" || spec == "e5m2_e5m2_f32") {
+                    a_elem = b_elem = GLSL_TYPE_FLOAT_E5M2;
+                    cd_elem = GLSL_TYPE_FLOAT;
+                } else if (spec == "i8_i8_i32") {
+                    a_elem = b_elem = GLSL_TYPE_INT8;
+                    cd_elem = GLSL_TYPE_INT;
+                    signed_mask = NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+                } else if (spec == "u8_u8_i32") {
+                    a_elem = b_elem = GLSL_TYPE_UINT8;
+                    cd_elem = GLSL_TYPE_INT;
+                    signed_mask = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+                } else if (spec == "u8_u8_u32") {
+                    a_elem = b_elem = GLSL_TYPE_UINT8;
+                    cd_elem = GLSL_TYPE_UINT;
+                } else if (spec == "i8_u8_i32") {
+                    a_elem = GLSL_TYPE_INT8;
+                    b_elem = GLSL_TYPE_UINT8;
+                    cd_elem = GLSL_TYPE_INT;
+                    signed_mask = NIR_CMAT_A_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+                } else if (spec == "u8_i8_i32") {
+                    a_elem = GLSL_TYPE_UINT8;
+                    b_elem = GLSL_TYPE_INT8;
+                    cd_elem = GLSL_TYPE_INT;
+                    signed_mask = NIR_CMAT_B_SIGNED | NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+                } else {
+                    dtype_ok = false;
+                }
+                if (!dtype_ok) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "UNSUPPORTED(tensor_matmul2d: unsupported dtype/mode '" + name + "')");
+                }
+
+                const auto elem_bytes_of = [](enum glsl_base_type et) -> unsigned {
+                    if (et == GLSL_TYPE_INT8 || et == GLSL_TYPE_UINT8 ||
+                        et == GLSL_TYPE_FLOAT_E4M3FN || et == GLSL_TYPE_FLOAT_E5M2)
+                        return 1u;
+                    if (et == GLSL_TYPE_FLOAT16 || et == GLSL_TYPE_BFLOAT16)
+                        return 2u;
+                    return 4u;
+                };
+                const unsigned a_eb = elem_bytes_of(a_elem);
+                const unsigned b_eb = elem_bytes_of(b_elem);
+                const unsigned cd_eb = elem_bytes_of(cd_elem);
                 const auto &shader = b_.shader->info;
                 const auto &size = shader.workgroup_size;
                 if (args.size() != 3 || shader.workgroup_size_variable ||
@@ -1099,8 +1165,8 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 for (unsigned index = 0; index < 3; ++index) {
                     const auto &ptr = args[index].ptr;
                     const auto *slot = find_tensor_slot(ptr.metal_index);
-                    const unsigned bytes = index == 2 ? cd_eb : ab_eb;
-                    const auto elem = index == 2 ? cd_elem : ab_elem;
+                    const auto elem = (index == 0) ? a_elem : ((index == 1) ? b_elem : cd_elem);
+                    const unsigned bytes = (index == 0) ? a_eb : ((index == 1) ? b_eb : cd_eb);
                     const unsigned type = elem == GLSL_TYPE_FLOAT16 ? GM_AIR_FC_HALF :
                                           elem == GLSL_TYPE_BFLOAT16 ? GM_AIR_FC_BFLOAT :
                                           elem == GLSL_TYPE_FLOAT ? GM_AIR_FC_FLOAT :
@@ -1134,10 +1200,14 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     require(nir_uge(&b_, matrix.pitch, nir_imul_imm(&b_, nir_u2u64(&b_, matrix.cols), bytes)));
                 }
                 const auto &[left, right, output] = matrices;
-                nir_def *k_ext = left.cols;
-                require(nir_ieq(&b_, k_ext, right.rows));
-                require(nir_ieq(&b_, left.rows, output.rows));
-                require(nir_ieq(&b_, right.cols, output.cols));
+                nir_def *left_m = trans_a ? left.cols : left.rows;
+                nir_def *left_k = trans_a ? left.rows : left.cols;
+                nir_def *right_k = trans_b ? right.cols : right.rows;
+                nir_def *right_n = trans_b ? right.rows : right.cols;
+                nir_def *k_ext = left_k;
+                require(nir_ieq(&b_, left_k, right_k));
+                require(nir_ieq(&b_, left_m, output.rows));
+                require(nir_ieq(&b_, right_n, output.cols));
                 nir_def *wg = nir_load_workgroup_id(&b_);
                 require(nir_ieq_imm(&b_, nir_channel(&b_, wg, 2), 0));
                 auto origin = [&](unsigned axis, nir_def *extent) {
@@ -1149,7 +1219,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 nir_def *tile_n = origin(0, output.cols);
                 nir_if *active = nir_push_if(&b_, valid);
                 meta_.uses_shared_mem = true;
-                const unsigned scratch = (shader.shared_size + 63u) & ~63u;
+                const unsigned scratch = (b_.shader->info.shared_size + 63u) & ~63u;
                 if (scratch > 65536u - 1024u)
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "matrix tile exceeds shared memory");
                 b_.shader->info.shared_size = scratch + 1024u;
@@ -1161,12 +1231,14 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     indices.memory_modes = nir_var_mem_shared;
                     _nir_build_barrier(&b_, indices);
                 };
-                auto transfer = [&](const Matrix &matrix, nir_def *row, nir_def *col,
-                                    nir_deref_instr *fragment, bool store) {
-                    const unsigned bytes = store ? cd_eb : ab_eb;
-                    const auto *scalar = glsl_scalar_type(store ? cd_elem : ab_elem);
-                    nir_def *height = nir_isub(&b_, matrix.rows, row);
-                    nir_def *width = nir_isub(&b_, matrix.cols, col);
+                auto transfer = [&](const Matrix &matrix, nir_def *log_row, nir_def *log_col,
+                                    nir_deref_instr *fragment, enum glsl_base_type elem,
+                                    unsigned bytes, bool store, bool transposed) {
+                    const auto *scalar = glsl_scalar_type(elem);
+                    nir_def *raw_row = transposed ? log_col : log_row;
+                    nir_def *raw_col = transposed ? log_row : log_col;
+                    nir_def *height = nir_isub(&b_, matrix.rows, raw_row);
+                    nir_def *width = nir_isub(&b_, matrix.cols, raw_col);
                     auto address = [&](nir_def *vertical, nir_def *horizontal) {
                         nir_def *offset = nir_imul(&b_, nir_u2u64(&b_, vertical), matrix.pitch);
                         offset = nir_iadd(&b_, offset, nir_imul_imm(&b_, nir_u2u64(&b_, horizontal), bytes));
@@ -1174,12 +1246,14 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     };
                     nir_def *full = nir_iand(&b_, nir_uge_imm(&b_, height, 16), nir_uge_imm(&b_, width, 16));
                     nir_if *direct = nir_push_if(&b_, full);
-                    auto *global = nir_build_deref_cast(&b_, address(row, col), nir_var_mem_global, scalar, bytes);
+                    auto *global = nir_build_deref_cast(&b_, address(raw_row, raw_col), nir_var_mem_global, scalar, bytes);
                     nir_def *stride = nir_udiv_imm(&b_, nir_u2u32(&b_, matrix.pitch), bytes);
                     if (store)
                         nir_cmat_store(&b_, &global->def, &fragment->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     else
-                        nir_cmat_load(&b_, &fragment->def, &global->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                        nir_cmat_load(&b_, &fragment->def, &global->def, stride,
+                                      .matrix_layout = transposed ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                                                                  : GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     nir_push_else(&b_, direct);
                     nir_def *base = nir_imm_int(&b_, scratch);
                     auto *shared = nir_build_deref_cast(&b_, base, nir_var_mem_shared, scalar, bytes);
@@ -1193,9 +1267,11 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     for (unsigned pair = 0; pair < 8; ++pair) {
                         nir_def *vertical = nir_iadd_imm(&b_, nir_ushr_imm(&b_, lane, 4), 2 * pair);
                         nir_def *offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, lane, bytes), scratch + pair * 32 * bytes);
-                        nir_def *inside = nir_iand(&b_, nir_ult(&b_, vertical, height), nir_ult(&b_, horizontal, width));
+                        nir_def *dy = transposed ? horizontal : vertical;
+                        nir_def *dx = transposed ? vertical : horizontal;
+                        nir_def *inside = nir_iand(&b_, nir_ult(&b_, dy, height), nir_ult(&b_, dx, width));
                         nir_if *element = nir_push_if(&b_, inside);
-                        nir_def *addr = address(nir_iadd(&b_, row, vertical), nir_iadd(&b_, col, horizontal));
+                        nir_def *addr = address(nir_iadd(&b_, raw_row, dy), nir_iadd(&b_, raw_col, dx));
                         if (store) {
                             nir_def *value = nir_load_shared(&b_, 1, bytes * 8, offset, .align_mul = bytes);
                             nir_store_global(&b_, value, addr, .write_mask = 1, .align_mul = bytes);
@@ -1217,10 +1293,10 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 };
 
                 struct glsl_cmat_description da_d{};
-                da_d.rows = 16; da_d.cols = 16; da_d.element_type = static_cast<uint16_t>(ab_elem);
+                da_d.rows = 16; da_d.cols = 16; da_d.element_type = static_cast<uint16_t>(a_elem);
                 da_d.scope = SCOPE_SUBGROUP; da_d.use = GLSL_CMAT_USE_A;
                 struct glsl_cmat_description db_d{};
-                db_d.rows = 16; db_d.cols = 16; db_d.element_type = static_cast<uint16_t>(ab_elem);
+                db_d.rows = 16; db_d.cols = 16; db_d.element_type = static_cast<uint16_t>(b_elem);
                 db_d.scope = SCOPE_SUBGROUP; db_d.use = GLSL_CMAT_USE_B;
                 struct glsl_cmat_description dc_d{};
                 dc_d.rows = 16; dc_d.cols = 16; dc_d.element_type = static_cast<uint16_t>(cd_elem);
@@ -1229,7 +1305,11 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 nir_variable *vb = nir_local_variable_create(b_.impl, glsl_cmat_type(&db_d), "t_mm_b");
                 nir_variable *vc = nir_local_variable_create(b_.impl, glsl_cmat_type(&dc_d), "t_mm_acc");
                 nir_deref_instr *dc_ref = nir_build_deref_var(&b_, vc);
-                nir_cmat_construct(&b_, &dc_ref->def, nir_imm_zero(&b_, 1, cd_eb * 8u));
+                if (accum_c) {
+                    transfer(output, tile_m, tile_n, dc_ref, cd_elem, cd_eb, false, false);
+                } else {
+                    nir_cmat_construct(&b_, &dc_ref->def, nir_imm_zero(&b_, 1, cd_eb * 8u));
+                }
 
                 nir_variable *k_var = create_temp_var(glsl_uint_type(), "t_mm_k");
                 nir_store_var(&b_, k_var, nir_imm_int(&b_, 0), 1);
@@ -1241,15 +1321,15 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
 
                 nir_deref_instr *da_ref = nir_build_deref_var(&b_, va);
                 nir_deref_instr *db_ref = nir_build_deref_var(&b_, vb);
-                transfer(left, tile_m, k, da_ref, false);
-                transfer(right, k, tile_n, db_ref, false);
+                transfer(left, tile_m, k, da_ref, a_elem, a_eb, false, trans_a);
+                transfer(right, k, tile_n, db_ref, b_elem, b_eb, false, trans_b);
                 nir_cmat_muladd(&b_, &dc_ref->def, &da_ref->def, &db_ref->def, &dc_ref->def,
                                 .saturate = false,
                                 .cmat_signed_mask = static_cast<nir_cmat_signed>(signed_mask));
                 nir_store_var(&b_, k_var, nir_iadd_imm(&b_, k, 16), 1);
                 nir_pop_loop(&b_, loop);
 
-                transfer(output, tile_m, tile_n, dc_ref, true);
+                transfer(output, tile_m, tile_n, dc_ref, cd_elem, cd_eb, true, false);
                 nir_pop_if(&b_, active);
                 return true;
             }
