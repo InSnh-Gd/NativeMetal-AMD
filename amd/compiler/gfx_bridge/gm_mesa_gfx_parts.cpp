@@ -119,7 +119,8 @@ gm_mesa_compile_ps_epilog_gfx12(const struct radeon_info *rad_info,
 
    uint8_t int8_mask = 0, int10_mask = 0;
    einfo.spi_shader_col_format = build_color_format_masks(
-       opts.color_formats, opts.dual_src_blend, opts.alpha_to_coverage, int8_mask, int10_mask);
+       opts.color_formats, static_cast<uint64_t>(opts.colors_written_mask) << FRAG_RESULT_DATA0,
+       opts.dual_src_blend, opts.alpha_to_coverage, int8_mask, int10_mask);
    einfo.color_is_int8 = int8_mask;
    einfo.color_is_int10 = int10_mask;
    einfo.mrt0_is_dual_src = opts.dual_src_blend;

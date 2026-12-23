@@ -38,6 +38,10 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
       uses_stage_table = true;
    };
 
+   /* Buffers are still SSBO/UBO accesses here, so a global access is a pointer the caller
+    * cannot see in the binding table. */
+   out_args->reads_memory_pointers = false;
+   out_args->writes_memory_pointers = false;
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
@@ -50,7 +54,7 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
                      nir_def *slot = nullptr;
                      if (decode_vulkan_res_index(tex->src[i].src.ssa, ds, slot)) {
                         if (ds >= 2u)
-                           uses_tier2_heap = true;
+                           uses_tier2_heap = out_args->reads_memory_pointers = true;
                         else
                            uses_stage_table = true;
                      }
@@ -85,13 +89,27 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
                uint32_t ds = 0;
                nir_def *slot = nullptr;
                if (decode_vulkan_res_index(intr->src[0].ssa, ds, slot)) {
-                  if (ds >= 2u)
-                     uses_tier2_heap = true;
-                  else
+                  if (ds >= 2u) {
+                     uses_tier2_heap = out_args->reads_memory_pointers = true;
+                     if (intr->intrinsic == nir_intrinsic_bindless_image_store ||
+                         intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+                         intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap)
+                        out_args->writes_memory_pointers = true;
+                  } else {
                      uses_stage_table = true;
+                  }
                }
                break;
             }
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+               out_args->writes_memory_pointers = true;
+               FALLTHROUGH;
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+               out_args->reads_memory_pointers = true;
+               break;
             case nir_intrinsic_load_num_subgroups:
                uses_tg_size = true;
                break;
@@ -151,6 +169,110 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
    return true;
 }
 
+/*
+ * Tier-2 resource IDs come from memory, so lanes of one wave may name different descriptors, while
+ * the image instructions take one descriptor per wave. Wrap every such access in a loop that runs
+ * once per distinct ID. The loop compares the 32-bit ID instead of the loaded descriptor.
+ */
+static void
+lower_divergent_descriptor_slots(nir_shader *nir)
+{
+   auto dynamic_slot = [](nir_def *handle, uint32_t &set) -> nir_def * {
+      nir_def *slot = nullptr;
+      if (!decode_vulkan_res_index(handle, set, slot) || nir_src_is_const(nir_src_for_ssa(slot)))
+         return nullptr;
+      return slot;
+   };
+   auto is_image_access = [](nir_intrinsic_op op) {
+      return op == nir_intrinsic_bindless_image_load || op == nir_intrinsic_bindless_image_store ||
+             op == nir_intrinsic_bindless_image_size || op == nir_intrinsic_bindless_image_samples ||
+             op == nir_intrinsic_bindless_image_atomic ||
+             op == nir_intrinsic_bindless_image_atomic_swap;
+   };
+   auto is_handle = [](nir_tex_src_type t) {
+      return t == nir_tex_src_texture_handle || t == nir_tex_src_sampler_handle;
+   };
+
+   bool any = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            uint32_t set = 0;
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; ++i)
+                  any |= is_handle(tex->src[i].src_type) && dynamic_slot(tex->src[i].src.ssa, set);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               any |= is_image_access(intr->intrinsic) && dynamic_slot(intr->src[0].ssa, set);
+            }
+         }
+      }
+   }
+   if (!any)
+      return;
+
+   NIR_PASS(_, nir, nir_convert_to_lcssa, true, true);
+   nir_divergence_analysis(nir);
+
+   /* Expose the bare slot to the loop pass, and remember which descriptor set it indexes. */
+   struct slot_use {
+      nir_src *src;
+      uint32_t set;
+   };
+   std::vector<slot_use> uses;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            uint32_t set = 0;
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; ++i) {
+                  if (!is_handle(tex->src[i].src_type))
+                     continue;
+                  nir_def *slot = dynamic_slot(tex->src[i].src.ssa, set);
+                  if (!slot || !slot->divergent)
+                     continue;
+                  if (tex->src[i].src_type == nir_tex_src_texture_handle)
+                     tex->texture_non_uniform = true;
+                  else
+                     tex->sampler_non_uniform = true;
+                  nir_src_rewrite(&tex->src[i].src, slot);
+                  uses.push_back({&tex->src[i].src, set});
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               nir_def *slot = is_image_access(intr->intrinsic) ? dynamic_slot(intr->src[0].ssa, set)
+                                                                : nullptr;
+               if (!slot || !slot->divergent)
+                  continue;
+               nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(
+                                                  nir_intrinsic_access(intr) | ACCESS_NON_UNIFORM));
+               nir_src_rewrite(&intr->src[0], slot);
+               uses.push_back({&intr->src[0], set});
+            }
+         }
+      }
+   }
+
+   if (!uses.empty()) {
+      nir_lower_non_uniform_access_options options = {};
+      options.types = static_cast<enum nir_lower_non_uniform_access_type>(
+          nir_lower_non_uniform_texture_access | nir_lower_non_uniform_texture_query |
+          nir_lower_non_uniform_image_access | nir_lower_non_uniform_image_query);
+      NIR_PASS(_, nir, nir_lower_non_uniform_access, &options);
+
+      for (const slot_use &use : uses) {
+         nir_builder b = nir_builder_at(nir_before_instr(nir_src_use_instr(use.src)));
+         struct _nir_vulkan_resource_index_indices idx = {};
+         idx.desc_set = use.set;
+         nir_src_rewrite(use.src,
+                         _nir_build_vulkan_resource_index(&b, 1, 32, use.src->ssa, idx));
+      }
+   }
+   NIR_PASS(_, nir, nir_opt_remove_phis);
+}
+
 bool
 gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                                          const gm_gfx12_compute_args *gargs,
@@ -161,6 +283,8 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
 
    const struct ac_shader_args *args = &gargs->ac;
    const struct ac_arg stage_table_va_arg = gargs->stage_table_va;
+
+   lower_divergent_descriptor_slots(nir);
 
    constexpr uint32_t kStageTableSlot = 31u;
    /* Stage Binding Table layout (byte offsets relative to stage_table_va):
@@ -178,6 +302,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
    constexpr uint32_t kExtDescBase = 6144u;
    constexpr uint32_t kTexSlotBase = 32u;
    constexpr uint32_t kSamplerSlotBase = 160u;
+   constexpr uint32_t kSqRsrcImg2dArray = 13u; /* SQ_RSRC_IMG_2D_ARRAY, resource type field [127:124] */
 
    bool progress = false;
 
@@ -268,7 +393,9 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
          if (tier2_desc_heap_count > 0u) {
             tier2_max_id = nir_imm_int(&top_b, static_cast<int>(tier2_desc_heap_count - 1u));
          } else {
-            nir_def *packed_cnt = nir_ushr_imm(&top_b, hi_packed, 16);
+            /* s3[31:16] counts blocks of kGmTier2HeapCountUnit descriptors. */
+            nir_def *packed_cnt = nir_imul_imm(&top_b, nir_ushr_imm(&top_b, hi_packed, 16),
+                                               kGmTier2HeapCountUnit);
             nir_if *cnt_if = nir_push_if(&top_b, nir_ine_imm(&top_b, packed_cnt, 0));
             nir_def *max_inline = nir_iadd_imm(&top_b, packed_cnt, -1);
             nir_push_else(&top_b, cnt_if);
@@ -308,7 +435,10 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                                : (kExtDescBase + s * 32u);
             byte_off = nir_imm_int(&b, off);
          } else {
-            byte_off = nir_iadd_imm(&b, nir_ishl_imm(&b, slot, 5), kExtDescBase);
+            /* Texture array element chosen at run time: same table area as a constant slot. */
+            nir_def *s = nir_umin(&b, nir_iadd_imm(&b, slot, -static_cast<int64_t>(kTexSlotBase)),
+                                  nir_imm_int(&b, kSamplerSlotBase - kTexSlotBase - 1u));
+            byte_off = nir_iadd_imm(&b, nir_ishl_imm(&b, s, 5), kTexDescBase);
          }
          nir_def *addr = nir_iadd(&b, stage_va, nir_u2u64(&b, byte_off));
          const auto desc_access = static_cast<enum gl_access_qualifier>(
@@ -337,7 +467,9 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                                : (kExtDescBase + s * 16u);
             byte_off = nir_imm_int(&b, off);
          } else {
-            byte_off = nir_iadd_imm(&b, nir_ishl_imm(&b, slot, 4), kExtDescBase);
+            nir_def *s = nir_umin(&b, nir_iadd_imm(&b, slot, -static_cast<int64_t>(kSamplerSlotBase)),
+                                  nir_imm_int(&b, 31));
+            byte_off = nir_iadd_imm(&b, nir_ishl_imm(&b, s, 4), kSamplerDescBase);
          }
          nir_def *addr = nir_iadd(&b, stage_va, nir_u2u64(&b, byte_off));
          const auto desc_access = static_cast<enum gl_access_qualifier>(
@@ -408,6 +540,13 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                       (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF);
                   b.cursor = nir_before_instr(instr);
                   nir_def *desc = load_image_desc(b, desc_set, slot, is_buf_tex);
+                  if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_CUBE) {
+                     /* Image loads and stores address cube faces as array layers, so the
+                      * descriptor type must be 2D array. Sampling still needs type cube. */
+                     nir_def *w3 = nir_iand_imm(&b, nir_channel(&b, desc, 3), 0x0FFFFFFFu);
+                     desc = nir_vector_insert_imm(
+                         &b, desc, nir_ior_imm(&b, w3, kSqRsrcImg2dArray << 28), 3);
+                  }
                   nir_src_rewrite(&intr->src[0], desc);
                   progress = true;
                }

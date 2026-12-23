@@ -296,9 +296,10 @@ build_kcache_coherence_nir(const nir_shader_compiler_options *nir_opts)
    return b.shader;
 }
 
-/* Build Tier-2 bindless texture + sampler compute shader with dynamic gpuResourceID. */
+/* Build Tier-2 bindless texture + sampler compute shader with dynamic gpuResourceID.
+ * `per_lane` indexes the argument buffer by invocation, so lanes of a wave use different textures. */
 nir_shader *
-build_tier2_argbuf_tex_nir(const nir_shader_compiler_options *nir_opts)
+build_tier2_argbuf_tex_nir(const nir_shader_compiler_options *nir_opts, bool per_lane)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
                                                   "gm_test_tier2_argbuf_tex");
@@ -315,8 +316,9 @@ build_tier2_argbuf_tex_nir(const nir_shader_compiler_options *nir_opts)
    struct _nir_load_ssbo_indices lidx = {};
    lidx.access = ACCESS_NON_WRITEABLE;
    lidx.align_mul = 4;
-   nir_def *tex_id = _nir_build_load_ssbo(&b, 1, 32, argbuf_h, nir_imm_int(&b, 0), lidx);
-   nir_def *samp_id = _nir_build_load_ssbo(&b, 1, 32, argbuf_h, nir_imm_int(&b, 4), lidx);
+   nir_def *entry = per_lane ? nir_ishl_imm(&b, gx, 3) : nir_imm_int(&b, 0);
+   nir_def *tex_id = _nir_build_load_ssbo(&b, 1, 32, argbuf_h, entry, lidx);
+   nir_def *samp_id = _nir_build_load_ssbo(&b, 1, 32, argbuf_h, nir_iadd_imm(&b, entry, 4), lidx);
 
    nir_def *tex_h = make_res_idx(b, 2u, tex_id);
    nir_def *samp_h = make_res_idx(b, 3u, samp_id);
@@ -973,7 +975,7 @@ test_tier2_and_textures(const struct radeon_info &rad_info,
 {
    /* 3A. Tier-2 dynamic gpuResourceID clamping: runtime s[2:3] + Stage Table fallback. */
    for (uint32_t clamp_cnt : {0u, 1024u}) {
-      nir_shader *nir = build_tier2_argbuf_tex_nir(&nir_opts);
+      nir_shader *nir = build_tier2_argbuf_tex_nir(&nir_opts, false);
       gm_aco_compute_compile_options copts;
       copts.family = rad_info.family;
       copts.enable_inline_buffer_sgprs = true;
@@ -995,6 +997,25 @@ test_tier2_and_textures(const struct radeon_info &rad_info,
                   family_name, clamp_cnt, res.config.num_vgprs, res.code.size());
    }
 
+   /* A wave takes one descriptor per image instruction: per-lane IDs need a loop, uniform ones must not pay for it. */
+   for (const bool per_lane : {false, true}) {
+      nir_shader *nir = build_tier2_argbuf_tex_nir(&nir_opts, per_lane);
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.enable_inline_buffer_sgprs = true;
+      copts.tier2_desc_heap_count = 1024u;
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+      ralloc_free(nir);
+      const bool loops = has_any_substr(res.disasm, {"s_cbranch_execnz", "s_cbranch_scc", "s_branch"});
+      if (!res.ok || !has_any_substr(res.disasm, {"image_sample"}) || loops != per_lane) {
+         std::fprintf(stderr, "FAIL: %s Tier-2 per_lane=%d: ok=%d loops=%d err=%s\n%s\n", family_name,
+                      per_lane, res.ok, loops, res.error.c_str(), res.disasm.c_str());
+         return 1;
+      }
+      std::printf("PASS [%s Tier-2 per_lane=%d]: loops=%d code_dw=%zu\n", family_name, per_lane, loops,
+                  res.code.size());
+   }
+
    /* 3B. Metal 2 compute textures across 1D, 2D, 2DArray, 3D, Cube, Buffer-Tex, Tier-1 ArgBuf. */
    struct TexCase {
       const char *label;
@@ -1012,6 +1033,7 @@ test_tier2_and_textures(const struct radeon_info &rad_info,
        {"tex2d_array_sample", GLSL_SAMPLER_DIM_2D, true, true, true, false, 34u, "image_sample"},
        {"tex3d_rw_size", GLSL_SAMPLER_DIM_3D, false, false, true, true, 36u, "image_store"},
        {"tex3d_sample", GLSL_SAMPLER_DIM_3D, false, true, false, false, 36u, "image_sample"},
+       {"tex_cube_sample_write", GLSL_SAMPLER_DIM_CUBE, false, true, true, false, 38u, "image_store"},
        {"tex_cube_sample", GLSL_SAMPLER_DIM_CUBE, false, true, false, false, 38u, "v_cube"},
        {"tex_buffer_rw", GLSL_SAMPLER_DIM_BUF, false, false, true, true, 40u, "buffer_store"},
        {"tier1_argbuf_tex2d", GLSL_SAMPLER_DIM_2D, false, true, false, true, 256u, "image_sample"},

@@ -244,6 +244,9 @@ struct GmAirInlineSamplerInfo {
     char global_name[96] = {};
 };
 
+// Decodes the two constant words AIR stores for a constexpr sampler. Backends cache the raw words.
+void decode_air_sampler_state(uint64_t raw0, uint64_t raw1, GmAirInlineSamplerInfo &out);
+
 struct GmAirFuncConstBinding {
     uint32_t index = 0;
     uint32_t type = 0;

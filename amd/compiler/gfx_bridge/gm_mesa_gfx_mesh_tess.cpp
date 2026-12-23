@@ -88,8 +88,11 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
 
    uint8_t color_is_int8 = 0, color_is_int10 = 0;
    const uint32_t spi_col_fmt =
-       build_color_format_masks(gfx_opts.color_formats, io_link.fs_dual_src_blend,
+       build_color_format_masks(gfx_opts.color_formats, fs_nir->info.outputs_written,
+                                io_link.fs_dual_src_blend,
                                 io_link.fs_alpha_to_coverage, color_is_int8, color_is_int10);
+   io_link.spi_shader_col_format = spi_col_fmt;
+   io_link.cb_shader_mask = ac_get_cb_shader_mask(spi_col_fmt);
 
    ac_nir_lower_ps_late_options late_opts = {};
    late_opts.gfx_level = rad_info->gfx_level;

@@ -863,6 +863,8 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
    result.uses_tg_size_sgpr = gargs.uses_tg_size_sgpr;
    result.uses_stage_table = gargs.uses_stage_table;
    result.uses_tier2_heap = gargs.uses_tier2_heap;
+   result.reads_memory_pointers = gargs.reads_memory_pointers;
+   result.writes_memory_pointers = gargs.writes_memory_pointers;
    result.uses_grid_tiles = uses_grid_tiles;
    result.has_partial_tg_guard = has_partial_tg;
    return result;

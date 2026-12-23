@@ -232,7 +232,8 @@ struct gm_gfx12_fs_args {
  *   - spi_interp_control_0  : R_028644_SPI_INTERP_CONTROL_0
  *   - spi_shader_pos_format : R_02864C_SPI_SHADER_POS_FORMAT
  *   - spi_shader_z_format   : R_028650_SPI_SHADER_Z_FORMAT
- *   - spi_shader_col_format : R_028654_SPI_SHADER_COL_FORMAT
+ *   - spi_shader_col_format : one R_028654_SPI_SHADER_COL_FORMAT nibble per attachment, zero for
+ *     attachments the shader leaves unwritten; exports are packed, so drop the zero nibbles on emit
  *   - pa_cl_vs_out_cntl     : R_028818_PA_CL_VS_OUT_CNTL
  *   - db_shader_control     : R_02806C_DB_SHADER_CONTROL
  *   - ps_input_map[0..31]   : R_028664_SPI_PS_INPUT_CNTL_0..31

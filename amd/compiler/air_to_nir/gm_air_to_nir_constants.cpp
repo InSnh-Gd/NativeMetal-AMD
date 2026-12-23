@@ -4,7 +4,25 @@
 #include "gm_air_to_nir_internal.h"
 
 namespace gm::air {
+
 #ifdef GM_AIR_HAS_MESA
+void decode_air_sampler_state(uint64_t raw0, uint64_t raw1, GmAirInlineSamplerInfo &out) {
+    out.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+    out.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+    out.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+    out.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+    out.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+    out.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+    out.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+    out.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+    out.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+    out.lod_min = detail::fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+    out.lod_max = detail::fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+    out.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+    out.raw_state[0] = raw0;
+    out.raw_state[1] = raw1;
+}
+
 namespace detail {
 
 AirVal AirToNirLowerer::make_zero_val(uint32_t tid) {
@@ -256,20 +274,7 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
                 GmAirInlineSamplerInfo si{};
                 si.desc_slot = slot;
                 si.desc_set = stage_desc_set();
-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
-                si.raw_state[0] = raw0;
-                si.raw_state[1] = raw1;
+                decode_air_sampler_state(raw0, raw1, si);
                 std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
                 meta_.inline_samplers.push_back(si);
 

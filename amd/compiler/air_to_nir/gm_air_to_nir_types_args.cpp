@@ -728,6 +728,7 @@ void AirToNirLowerer::record_binding(uint32_t kind, const AirArgMeta &arg, uint3
         b.address_space = arg.address_space;
         b.tex_dim = arg.tex_dim;
         b.tex_array = arg.tex_array ? 1u : 0u;
+        b.tex_depth = arg.tex_depth ? 1u : 0u;
         b.type_size = arg.type_size;
         b.buffer_size = arg.buffer_size;
         if (arg.kind == AirArgKind::Tensor) {

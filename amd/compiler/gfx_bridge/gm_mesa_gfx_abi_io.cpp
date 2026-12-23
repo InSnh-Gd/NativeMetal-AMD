@@ -312,6 +312,7 @@ build_gfx12_fs_args(const nir_shader *fs_nir,
 
 uint32_t
 build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &fmts,
+                         uint64_t outputs_written,
                          bool dual_src_blend,
                          bool alpha_to_coverage,
                          uint8_t &out_is_int8,
@@ -321,6 +322,10 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
    out_is_int8 = 0;
    out_is_int10 = 0;
    for (uint32_t i = 0; i < kGmGfx12MaxColorTargets; ++i) {
+      /* Announcing an export the shader never makes hangs the pixel pipe. */
+      if ((outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DATA0 + i) |
+                              BITFIELD64_BIT(FRAG_RESULT_COLOR))) == 0)
+         continue;
       const uint32_t nib = gm_gfx12_spi_col_format_for(fmts[i], alpha_to_coverage && i == 0u);
       spi_col |= (nib << (i * 4u));
       if (fmts[i] == GM_COLOR_FMT_RGBA8_UINT || fmts[i] == GM_COLOR_FMT_RGBA8_SINT)
@@ -610,7 +615,8 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
 
       uint8_t int8_mask = 0, int10_mask = 0;
       out_link->spi_shader_col_format =
-          build_color_format_masks(opts.color_formats, out_link->fs_dual_src_blend,
+          build_color_format_masks(opts.color_formats, fs_nir->info.outputs_written,
+                                   out_link->fs_dual_src_blend,
                                    out_link->fs_alpha_to_coverage, int8_mask, int10_mask);
       out_link->cb_shader_mask = ac_get_cb_shader_mask(out_link->spi_shader_col_format);
 

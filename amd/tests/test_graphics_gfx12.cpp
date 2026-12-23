@@ -481,6 +481,45 @@ bool
 test_color_formats_dual_src_a2c_kcache(const struct radeon_info &rad,
                                        const nir_shader_compiler_options &nir_opts)
 {
+   /* The announced exports must be exactly the ones the shader makes; an extra one hangs the pixel pipe. */
+   for (const uint32_t written : {0x1u, 0x2u, 0x5u, 0x0u}) {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "mrt_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "mrt_fs");
+      for (uint32_t i = 0; i < 3u; ++i) {
+         if ((written & (1u << i)) != 0u)
+            emit_store_out(fb, nir_imm_vec4(&fb, 0.1f, 0.2f, 0.3f, 1.0f), i,
+                           static_cast<gl_frag_result>(FRAG_RESULT_DATA0 + i), nir_type_float32, 0);
+      }
+      fb.shader->num_outputs = 3;
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+      opts.color_formats[1] = GM_COLOR_FMT_RGBA16_FLOAT;
+      opts.color_formats[2] = GM_COLOR_FMT_RGBA32_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      uint32_t announced = 0u, exported = 0u;
+      for (uint32_t i = 0; i < 8u; ++i) {
+         if (((pipe.io_link.spi_shader_col_format >> (i * 4u)) & 0xFu) != 0u) {
+            announced |= 1u << i;
+            ++exported;
+         }
+         GM_CHECK(((pipe.io_link.cb_shader_mask >> (i * 4u)) & 0xFu) == ((written >> i) & 1u ? 0xFu : 0u),
+                  "CB_SHADER_MASK covers exactly the written attachments");
+      }
+      GM_CHECK(announced == written, "color export formats must match the written attachments");
+      for (uint32_t i = 0; i < 3u; ++i) {
+         const std::string target = "mrt" + std::to_string(i);
+         GM_CHECK(has_exp_target(pipe.fs.disasm, target.c_str()) == (i < exported),
+                  "written attachments export to consecutive targets");
+      }
+   }
    /* 5a. Dual-Source Blend (index(0) + index(1)) + Alpha-to-Coverage */
    {
       nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "dsb_vs");
