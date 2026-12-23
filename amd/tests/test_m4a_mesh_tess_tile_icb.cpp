@@ -386,6 +386,70 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* 4b. GFX12 Passthrough LS+HS (MESA_SHADER_TESS_CTRL) compiler */
+        {
+            const struct {
+                const char *tag;
+                uint32_t patch_type;
+                uint32_t cp_count;
+                uint32_t num_patches;
+                bool per_instance;
+                bool has_patch_index;
+                uint8_t patch_index_bytes;
+            } hs_cases[] = {
+                {"tri_direct", 1u, 3u, 8u, false, false, 2u},
+                {"tri_pidx_u16", 1u, 3u, 8u, false, true, 2u},
+                {"tri_pidx_u32_inst", 1u, 3u, 4u, true, true, 4u},
+                {"quad_direct", 2u, 4u, 8u, false, false, 2u},
+                {"quad_pidx_u16", 2u, 4u, 8u, false, true, 2u},
+                {"quad_pidx_u32_inst", 2u, 4u, 4u, true, true, 4u},
+            };
+            for (const auto &hc : hs_cases) {
+                GmTessCtrlPassthroughOptions hopts;
+                hopts.patch_type = hc.patch_type;
+                hopts.control_point_count = hc.cp_count;
+                hopts.tcs_num_patches = hc.num_patches;
+                hopts.max_tess_factor = 64u;
+                hopts.factor_per_instance = hc.per_instance;
+                hopts.has_patch_index_buf = hc.has_patch_index;
+                hopts.patch_index_bytes = hc.patch_index_bytes;
+                hopts.record_asm = true;
+                auto hs = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, hopts);
+                const std::string lbl =
+                    std::string("ACO compile passthrough LS+HS ") + hc.tag + " " + ftag;
+                const bool has_tf_store = hs.disasm.find("buffer_store") != std::string::npos;
+                const bool has_global_ld = hs.disasm.find("global_load") != std::string::npos;
+                check(hs.ok && !hs.code.empty() && hs.wave_size == 32u &&
+                          hs.num_user_sgprs == GmTessCtrlUserSgprLayout::kNumUserSgprs &&
+                          hs.config.scratch_bytes_per_wave == 0u &&
+                          hs.config.lds_size >= 16u &&
+                          has_tf_store && has_global_ld,
+                      lbl.c_str(),
+                      hs.ok ? (has_tf_store ? (has_global_ld ? "" : "missing global_load")
+                                            : "missing buffer_store")
+                            : hs.error);
+            }
+
+            /* Fail-closed invalid option checks */
+            GmTessCtrlPassthroughOptions bad;
+            bad.patch_type = 3u;
+            check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
+                  (std::string("fail-closed HS invalid patch_type ") + ftag).c_str());
+            bad = {};
+            bad.control_point_count = 33u;
+            check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
+                  (std::string("fail-closed HS cp_count > 32 ") + ftag).c_str());
+            bad = {};
+            bad.max_tess_factor = 65u;
+            check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
+                  (std::string("fail-closed HS max_tess_factor > 64 ") + ftag).c_str());
+            bad = {};
+            bad.has_patch_index_buf = true;
+            bad.patch_index_bytes = 3u;
+            check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
+                  (std::string("fail-closed HS bad patch_index_bytes ") + ftag).c_str());
+        }
+
         /* 5. Metal 3 Tile / Imageblock (!air.tile -> GFX12 ACO ISA, zero IR3 assumptions) */
         {
             const AirEntryPointMeta *tile_ep = find_entry(mod, "tile_imageblock_rw");

@@ -5,6 +5,9 @@
 // Vertex (NGG TES) lowering & ACO compilation bridge.
 #include "gm_mesa_gfx_internal.h"
 
+#include "amd/common/ac_shader_util.h"
+#include "compiler/nir/nir_tcs_info.h"
+
 using namespace gm::gfx_detail;
 
 namespace {
@@ -626,7 +629,7 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
                break;
             }
             case nir_intrinsic_load_ring_tess_offchip_amd:
-               rep = load_ring_desc_smem(b, &ac, ac.ring_offsets, 16u);
+               rep = load_ring_desc_smem(b, &ac, ac.ring_offsets, kGmRingOffTessOffchipDesc);
                break;
             case nir_intrinsic_load_tcs_num_patches_amd:
                rep = nir_imm_int(&b, static_cast<int>(opts.num_tess_patches));
@@ -702,4 +705,334 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
 
    pipe.ok = true;
    return pipe;
+}
+
+gm_aco_compiled_shader
+gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
+                                            const GmTessCtrlPassthroughOptions &opts)
+{
+   gm_aco_compiled_shader res;
+   if (!rad_info) {
+      res.error = "null radeon_info";
+      return res;
+   }
+   if (rad_info->family != CHIP_GFX1200 && rad_info->family != CHIP_GFX1201) {
+      res.error = "unsupported GFX12 family";
+      return res;
+   }
+   if (opts.patch_type != 1u && opts.patch_type != 2u) {
+      res.error = "invalid patch_type (expected 1=Tri or 2=Quad)";
+      return res;
+   }
+   if (opts.control_point_count == 0u || opts.control_point_count > 32u) {
+      res.error = "control_point_count must be in [1..32]";
+      return res;
+   }
+   if (opts.tcs_num_patches == 0u || opts.tcs_num_patches > 127u) {
+      res.error = "tcs_num_patches must be in [1..127]";
+      return res;
+   }
+   if (static_cast<uint64_t>(opts.tcs_num_patches) * opts.control_point_count > 1024u) {
+      res.error = "tcs_num_patches * control_point_count exceeds 1024 threads";
+      return res;
+   }
+   if (opts.max_tess_factor == 0u || opts.max_tess_factor > 64u) {
+      res.error = "max_tess_factor must be in [1..64]";
+      return res;
+   }
+   if (opts.has_patch_index_buf && opts.patch_index_bytes != 2u && opts.patch_index_bytes != 4u) {
+      res.error = "patch_index_bytes must be 2 or 4 when has_patch_index_buf is true";
+      return res;
+   }
+
+   struct radeon_info local_rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   if (!gm_mesa_init_gfx12_target(rad_info->family, &local_rad_info, &nir_opts)) {
+      res.error = "gm_mesa_init_gfx12_target failed for passthrough LS+HS";
+      return res;
+   }
+
+   const unsigned wave_size = 32u;
+   const unsigned api_wg_size = opts.tcs_num_patches * opts.control_point_count;
+   const unsigned hw_wg_size = align_up_u32(std::max(api_wg_size, wave_size), wave_size);
+   const enum tess_primitive_mode prim_mode =
+       (opts.patch_type == 1u) ? TESS_PRIMITIVE_TRIANGLES : TESS_PRIMITIVE_QUADS;
+
+   struct ac_shader_args ac = {};
+   struct ac_arg ring_offsets = {};
+   struct ac_arg tess_factor_va = {};
+   struct ac_arg patch_index_va = {};
+   struct ac_arg tess_factor_instance_stride = {};
+   struct ac_arg tess_factor_scale_bits = {};
+   struct ac_arg patch_base = {};
+   struct ac_arg factor_stride_bytes = {};
+
+   /* Merged GFX12 LS+HS system SGPRs s[0..5] (matches Mesa radv_shader_args.c). */
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tess_offchip_offset);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.merged_wave_info);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tcs_factor_offset);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tcs_wave_id);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
+
+   /* User-Data SGPRs SPI_SHADER_USER_DATA_HS_0..10 (s[6..16]). */
+   ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &ring_offsets);
+   ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &tess_factor_va);
+   ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &patch_index_va);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &tess_factor_instance_stride);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &tess_factor_scale_bits);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tcs_offchip_layout);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &patch_base);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &factor_stride_bytes);
+
+   /* Merged GFX12 LS+HS hardware VGPRs: TCS first (v0, v1), then VS/LS (v2, v3). */
+   ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.tcs_patch_id);
+   ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.tcs_rel_ids);
+   ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.vertex_id);
+   ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.instance_id);
+
+   /* 1. Build paired LS (MESA_SHADER_VERTEX). Empty unless per-instance factors need instance_id. */
+   nir_builder ls_b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts,
+                                                     "gm_tess_passthrough_ls");
+   nir_shader *ls_nir = ls_b.shader;
+   ls_nir->info.internal = true;
+   if (opts.factor_per_instance) {
+      nir_def *inst_id = nir_load_instance_id(&ls_b);
+      struct _nir_store_output_indices oi = {};
+      oi.base = 0;
+      oi.range = 1;
+      oi.write_mask = 0x1u;
+      oi.component = 0;
+      oi.src_type = nir_type_uint32;
+      oi.io_semantics.location = VARYING_SLOT_VAR0;
+      oi.io_semantics.num_slots = 1;
+      _nir_build_store_output(&ls_b, inst_id, nir_imm_int(&ls_b, 0), oi);
+      ls_nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_VAR0);
+      ls_nir->num_outputs = 1;
+   }
+   nir_shader_gather_info(ls_nir, nir_shader_get_entrypoint(ls_nir));
+
+   /* 2. Build passthrough HS (MESA_SHADER_TESS_CTRL). */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL, &nir_opts,
+                                                  "gm_tess_passthrough_hs");
+   nir_shader *hs_nir = b.shader;
+   hs_nir->info.internal = true;
+   hs_nir->info.tess._primitive_mode = prim_mode;
+   hs_nir->info.tess.tcs_vertices_out = opts.control_point_count;
+   hs_nir->info.tess.spacing = TESS_SPACING_UNSPECIFIED;
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *inv_id = nir_load_invocation_id(&b);
+   nir_def *inst_id = nullptr;
+   if (opts.factor_per_instance) {
+      struct _nir_load_per_vertex_input_indices ii = {};
+      ii.base = 0;
+      ii.range = 1;
+      ii.component = 0;
+      ii.dest_type = nir_type_uint32;
+      ii.io_semantics.location = VARYING_SLOT_VAR0;
+      ii.io_semantics.num_slots = 1;
+      inst_id = _nir_build_load_per_vertex_input(&b, 1, 32, inv_id, zero, ii);
+      hs_nir->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_VAR0);
+      hs_nir->num_inputs = 1;
+   }
+
+   nir_if *if_inv0 = nir_push_if(&b, nir_ieq_imm(&b, inv_id, 0));
+   {
+      nir_def *patch_id = nir_load_primitive_id(&b);
+      nir_def *pbase = ac_nir_load_arg(&b, &ac, patch_base);
+      nir_def *global_patch = nir_iadd(&b, patch_id, pbase);
+
+      const auto ro_acc = static_cast<enum gl_access_qualifier>(
+          ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      nir_def *eff_patch = global_patch;
+      if (opts.has_patch_index_buf) {
+         nir_def *pidx_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, patch_index_va));
+         nir_def *pidx_off = nir_imul_imm(&b, nir_u2u64(&b, global_patch), opts.patch_index_bytes);
+         nir_def *pidx_addr = nir_iadd(&b, pidx_va, pidx_off);
+         if (opts.patch_index_bytes == 2u) {
+            nir_def *idx16 = nir_load_global(&b, 1, 16, pidx_addr, .access = ro_acc, .align_mul = 2);
+            eff_patch = nir_u2u32(&b, idx16);
+         } else {
+            eff_patch = nir_load_global(&b, 1, 32, pidx_addr, .access = ro_acc, .align_mul = 4);
+         }
+      }
+
+      nir_def *fstride = ac_nir_load_arg(&b, &ac, factor_stride_bytes);
+      nir_def *byte_off = nir_imul(&b, nir_u2u64(&b, eff_patch), nir_u2u64(&b, fstride));
+      if (opts.factor_per_instance) {
+         nir_def *istride = ac_nir_load_arg(&b, &ac, tess_factor_instance_stride);
+         nir_def *inst_off = nir_imul(&b, nir_u2u64(&b, inst_id), nir_u2u64(&b, istride));
+         byte_off = nir_iadd(&b, byte_off, inst_off);
+      }
+
+      nir_def *tf_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, tess_factor_va));
+      nir_def *tf_addr = nir_iadd(&b, tf_va, byte_off);
+      nir_def *scale = ac_nir_load_arg(&b, &ac, tess_factor_scale_bits);
+      nir_def *max_tf = nir_imm_float(&b, static_cast<float>(opts.max_tess_factor));
+      nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+      auto clamp_factor = [&](nir_def *raw_f32) -> nir_def * {
+         nir_def *scaled = nir_fmul(&b, raw_f32, scale);
+         return nir_fmax(&b, nir_fmin(&b, scaled, max_tf), zero_f);
+      };
+
+      nir_def *outer_vec = nullptr;
+      nir_def *inner_vec = nullptr;
+      unsigned outer_mask = 0u;
+      unsigned inner_mask = 0u;
+      if (opts.patch_type == 1u) {
+         /* Triangle: 3 outer + 1 inner = 4 fp16 (8 bytes). */
+         nir_def *raw = nir_load_global(&b, 2, 32, tf_addr, .access = ro_acc, .align_mul = 4);
+         nir_def *dw0 = nir_channel(&b, raw, 0);
+         nir_def *dw1 = nir_channel(&b, raw, 1);
+         nir_def *o0 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, dw0)));
+         nir_def *o1 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, dw0)));
+         nir_def *o2 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, dw1)));
+         nir_def *i0 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, dw1)));
+         outer_vec = nir_vec4(&b, o0, o1, o2, zero_f);
+         inner_vec = nir_vec2(&b, i0, zero_f);
+         outer_mask = 0x7u;
+         inner_mask = 0x1u;
+      } else {
+         /* Quad: 4 outer + 2 inner = 6 fp16 (12 bytes). */
+         nir_def *raw01 = nir_load_global(&b, 2, 32, tf_addr, .access = ro_acc, .align_mul = 4);
+         nir_def *raw2 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, tf_addr, 8),
+                                         .access = ro_acc, .align_mul = 4);
+         nir_def *dw0 = nir_channel(&b, raw01, 0);
+         nir_def *dw1 = nir_channel(&b, raw01, 1);
+         nir_def *o0 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, dw0)));
+         nir_def *o1 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, dw0)));
+         nir_def *o2 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, dw1)));
+         nir_def *o3 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, dw1)));
+         nir_def *i0 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, raw2)));
+         nir_def *i1 = clamp_factor(nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, raw2)));
+         outer_vec = nir_vec4(&b, o0, o1, o2, o3);
+         inner_vec = nir_vec2(&b, i0, i1);
+         outer_mask = 0xFu;
+         inner_mask = 0x3u;
+      }
+
+      struct _nir_store_output_indices out_idx = {};
+      out_idx.base = 0;
+      out_idx.range = 1;
+      out_idx.write_mask = outer_mask;
+      out_idx.component = 0;
+      out_idx.src_type = nir_type_float32;
+      out_idx.io_semantics.location = VARYING_SLOT_TESS_LEVEL_OUTER;
+      out_idx.io_semantics.num_slots = 1;
+      _nir_build_store_output(&b, outer_vec, zero, out_idx);
+
+      struct _nir_store_output_indices in_idx = {};
+      in_idx.base = 1;
+      in_idx.range = 1;
+      in_idx.write_mask = inner_mask;
+      in_idx.component = 0;
+      in_idx.src_type = nir_type_float32;
+      in_idx.io_semantics.location = VARYING_SLOT_TESS_LEVEL_INNER;
+      in_idx.io_semantics.num_slots = 1;
+      _nir_build_store_output(&b, inner_vec, zero, in_idx);
+
+      hs_nir->info.outputs_written |= VARYING_BIT_TESS_LEVEL_OUTER | VARYING_BIT_TESS_LEVEL_INNER;
+   }
+   nir_pop_if(&b, if_inv0);
+
+   nir_shader_gather_info(hs_nir, nir_shader_get_entrypoint(hs_nir));
+
+   nir_tcs_info tcs_info = {};
+   nir_gather_tcs_info(hs_nir, &tcs_info, prim_mode, TESS_SPACING_UNSPECIFIED);
+
+   ac_nir_tess_io_info io_info = {};
+   ac_nir_get_tess_io_info(hs_nir, &tcs_info, 0ull, 0u, map_tes_io_driver_location, false, &io_info);
+
+   const uint64_t via_temp = opts.factor_per_instance ? BITFIELD64_BIT(VARYING_SLOT_VAR0) : 0ull;
+   NIR_PASS(_, ls_nir, ac_nir_lower_ls_outputs_to_mem, map_tes_io_driver_location,
+            rad_info->gfx_level, true, via_temp, 0ull);
+   NIR_PASS(_, hs_nir, ac_nir_lower_hs_inputs_to_mem, map_tes_io_driver_location,
+            rad_info->gfx_level, true, via_temp, 0ull);
+   NIR_PASS(_, hs_nir, ac_nir_lower_hs_outputs_to_mem, &tcs_info, &io_info,
+            map_tes_io_driver_location, rad_info->gfx_level, wave_size);
+
+   /* Lower TF ring (+0), offchip ring (+16), and TCS constants. */
+   nir_foreach_function_impl (impl, hs_nir) {
+      nir_builder lb = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            lb.cursor = nir_before_instr(instr);
+            nir_def *rep = nullptr;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_ring_tess_factors_amd:
+               rep = load_ring_desc_smem(lb, &ac, ring_offsets, 0u);
+               break;
+            case nir_intrinsic_load_ring_tess_offchip_amd:
+               rep = load_ring_desc_smem(lb, &ac, ring_offsets, 16u);
+               break;
+            case nir_intrinsic_load_tcs_num_patches_amd:
+               rep = nir_imm_int(&lb, static_cast<int>(opts.tcs_num_patches));
+               break;
+            case nir_intrinsic_load_tcs_primitive_mode_amd:
+               rep = nir_imm_int(&lb, static_cast<int>(prim_mode));
+               break;
+            case nir_intrinsic_load_tcs_tess_levels_to_tes_amd:
+               rep = nir_imm_false(&lb);
+               break;
+            case nir_intrinsic_load_tcs_mem_attrib_stride:
+            case nir_intrinsic_load_hs_out_patch_data_offset_amd:
+               rep = nir_imm_int(&lb, 0);
+               break;
+            default:
+               break;
+            }
+            if (rep) {
+               nir_def_rewrite_uses(&intr->def, rep);
+               nir_instr_remove(instr);
+               changed = true;
+            }
+         }
+      }
+      if (changed)
+         nir_progress(true, impl, nir_metadata_none);
+   }
+
+   run_gfx12_common_nir_backend_passes(ls_nir, rad_info, &ac,
+                                       AC_HW_HULL_SHADER, wave_size, hw_wg_size);
+   run_gfx12_common_nir_backend_passes(hs_nir, rad_info, &ac,
+                                       AC_HW_HULL_SHADER, wave_size, hw_wg_size);
+   nir_validate_shader(ls_nir, "gm_mesa_compile_tess_ctrl_passthrough_gfx12: ls pre-aco");
+   nir_validate_shader(hs_nir, "gm_mesa_compile_tess_ctrl_passthrough_gfx12: hs pre-aco");
+
+   struct aco_compiler_options aco_opts = {};
+   aco_opts.compiler_info = &rad_info->compiler_info;
+   aco_opts.record_asm = opts.record_asm;
+   aco_opts.record_ir = opts.record_ir;
+   aco_opts.wgp_mode = false;
+   aco_opts.family = rad_info->family;
+   aco_opts.gfx_level = rad_info->gfx_level;
+
+   struct aco_shader_info aco_info = {};
+   aco_info.hw_stage = AC_HW_HULL_SHADER;
+   aco_info.wave_size = static_cast<uint8_t>(wave_size);
+   aco_info.workgroup_size = hw_wg_size;
+   aco_info.lds_size = std::max<unsigned>(hs_nir->info.shared_size, AC_TESS_LEVEL_VOTE_LDS_BYTES);
+   aco_info.vs.tcs_in_out_eq = true;
+   aco_info.vs.any_tcs_inputs_via_lds = false;
+
+   void *raw_hs = nullptr;
+   nir_shader *hs_pair[2] = {ls_nir, hs_nir};
+   aco_compile_shader(&aco_opts, &aco_info, 2, hs_pair, &ac,
+                      &gm_gfx_aco_build_binary_cb, &raw_hs);
+   res = extract_aco_result(raw_hs, "GFX12 Passthrough LS+HS");
+   ralloc_free(ls_nir);
+   ralloc_free(hs_nir);
+   if (!res.ok)
+      return res;
+
+   res.num_user_sgprs = GmTessCtrlUserSgprLayout::kNumUserSgprs;
+   res.uses_stage_table = false;
+   return res;
 }

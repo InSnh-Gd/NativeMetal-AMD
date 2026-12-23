@@ -36,6 +36,16 @@ static constexpr uint32_t kGmStageTableNggcSettingsOffset = 432u;
 static constexpr uint32_t kGmStageTableNggcViewportOffset = 448u;
 static constexpr uint32_t kGmStageTableAmplificationIdOffset = 464u;
 static constexpr uint32_t kGmStageTableVertexStrideBase = 5632u;
+/* Unified ring_offsets_bo_ V# descriptor byte offsets (16B each; zero collision across all 6 rings):
+ *   +0  : NGG attribute ring
+ *   +16 : Task draw ring
+ *   +32 : Task payload ring
+ *   +48 : Mesh scratch ring
+ *   +64 : Tessellation factor ring
+ *   +80 : Tessellation offchip ring
+ */
+static constexpr uint32_t kGmRingOffTessFactorDesc = 64u;
+static constexpr uint32_t kGmRingOffTessOffchipDesc = 80u;
 static constexpr uint32_t kGmNggcCullFaceNegativeDet = 1u << 0;
 static constexpr uint32_t kGmNggcCullFacePositiveDet = 1u << 1;
 static constexpr uint32_t kGmNggcSmallPrimitives = 1u << 2;
@@ -487,6 +497,63 @@ GmMeshCompiledPipeline gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
                                                   nir_shader *fs_nir,
                                                   const struct radeon_info *rad_info,
                                                   const GmMeshCompileOptions &opts);
+
+/*
+ * GFX12 merged LS+HS (MESA_SHADER_TESS_CTRL) ABI:
+ *
+ * System SGPRs (s[0..5], hardware-populated on GFX12):
+ *   s0: ac.tess_offchip_offset (per-WG offchip ring byte offset)
+ *   s1: ac.merged_wave_info    ([15:8] = HS thread count, [7:0] = LS thread count)
+ *   s2: ac.tcs_factor_offset   (per-WG tess factor ring byte offset)
+ *   s3: ac.tcs_wave_id         ([2:0] = subgroup ID within WG, GFX11+)
+ *   s4: reserved (null)
+ *   s5: reserved (null)
+ *
+ * User-Data SGPRs (SPI_SHADER_USER_DATA_HS_0..10 = 0x00B430..0x00B458, s[6..16]):
+ *   HS_0..1  (s[6:7]):   ring_offsets (u64 VA: caller passes ring_offsets_bo_ + kGmRingOffTessFactorDesc (64u);
+ *                                      +0 = TF ring 16B V# (+64u), +16 = offchip ring 16B V# (+80u))
+ *   HS_2..3  (s[8:9]):   tess_factor_va (u64 VA: MTL{Triangle,Quad}TessellationFactorsHalf base)
+ *   HS_4..5  (s[10:11]): patch_index_va (u64 VA: patchIndexBuffer base when has_patch_index_buf, else 0)
+ *   HS_6     (s12):      tess_factor_instance_stride (u32: per-instance byte stride; 0 when !factor_per_instance)
+ *   HS_7     (s13):      tess_factor_scale_bits (u32: IEEE-754 float32 bit pattern of tessFactorScale)
+ *   HS_8     (s14):      tcs_offchip_layout (u32: matches TES ac.tcs_offchip_layout)
+ *   HS_9     (s15):      patch_base (u32: patchStart added to tcs_patch_id)
+ *   HS_10    (s16):      factor_stride_bytes (u32: per-patch byte stride: 0=Constant/PerInstance, 8=Tri, 12=Quad)
+ */
+struct GmTessCtrlUserSgprLayout {
+   static constexpr uint32_t kNumSystemSgprs = 6u;
+   static constexpr uint32_t kRingOffsets = 0u;              /* HS_0..1 (2 SGPRs, u64) */
+   static constexpr uint32_t kTessFactorVa = 2u;             /* HS_2..3 (2 SGPRs, u64) */
+   static constexpr uint32_t kPatchIndexVa = 4u;             /* HS_4..5 (2 SGPRs, u64) */
+   static constexpr uint32_t kTessFactorInstanceStride = 6u; /* HS_6    (1 SGPR,  u32) */
+   static constexpr uint32_t kTessFactorScaleBits = 7u;      /* HS_7    (1 SGPR,  u32) */
+   static constexpr uint32_t kTcsOffchipLayout = 8u;         /* HS_8    (1 SGPR,  u32) */
+   static constexpr uint32_t kPatchBase = 9u;                /* HS_9    (1 SGPR,  u32) */
+   static constexpr uint32_t kFactorStrideBytes = 10u;       /* HS_10   (1 SGPR,  u32) */
+   static constexpr uint32_t kNumUserSgprs = 11u;            /* HS_0..HS_10 */
+};
+
+struct GmTessCtrlPassthroughOptions {
+   uint32_t patch_type = 1u;              /* 1 = Tri (8B half factors), 2 = Quad (12B half factors) */
+   uint32_t control_point_count = 1u;     /* 1..32 */
+   uint32_t tcs_num_patches = 1u;         /* patches per threadgroup */
+   uint32_t max_tess_factor = 64u;        /* 1..64 */
+   bool     factor_per_instance = false;  /* true if MTLTessellationFactorStepFunctionPerInstance / PerPatchAndPerInstance */
+   bool     has_patch_index_buf = false;  /* true if indirect patchIndexBuffer is bound */
+   uint8_t  patch_index_bytes = 2u;       /* 2 (UInt16) or 4 (UInt32) when has_patch_index_buf */
+   bool     record_asm = true;
+   bool     record_ir = false;
+};
+
+/*
+ * Compile a pure nir_builder GFX12 merged LS+HS (MESA_SHADER_TESS_CTRL) passthrough
+ * Hull Shader that reads Metal half-precision tessellation factors from tess_factor_va,
+ * scales and clamps them to [0, max_tess_factor], and writes the GFX12 TF ring via
+ * ac_nir_lower_hs_outputs_to_mem + ACO (Wave32, wgp_mode = false).
+ */
+gm_aco_compiled_shader gm_mesa_compile_tess_ctrl_passthrough_gfx12(
+    const struct radeon_info *rad_info,
+    const GmTessCtrlPassthroughOptions &opts);
 
 /*
  * Compile a Metal Post-Tessellation Vertex shader (MESA_SHADER_TESS_EVAL) (+ optional FS)
