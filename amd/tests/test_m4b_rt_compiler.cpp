@@ -1189,7 +1189,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Wave G3.2: GVFT v2 table-private buffer slots (IFT + VFT) & cross-library stitch + linked_function_groups */
+        /* GVFT v2 table-private buffer slots (IFT + VFT) & cross-library stitch + linked_function_groups */
         for (enum radeon_family fam : families) {
             const char *fam_tag = (fam == CHIP_GFX1200) ? "GFX1200" : "GFX1201";
             struct radeon_info rad_info = {};

@@ -748,7 +748,7 @@ test_meta_gfx_shaders(enum radeon_family family)
       GM_CHECK(!cs.ok, "occlusion resolve must reject rb_count > 32");
    }
 
-   /* Wave G3.1 RT Private instanceDescriptorBuffer GPU transpose meta-shader */
+   /* RT Private instanceDescriptorBuffer GPU transpose meta-shader */
    {
       gm_aco_compiled_shader cs = gm_nir_meta_rt_instance_transpose_gfx12(family);
       GM_CHECK(cs.ok && !cs.code.empty(), cs.error.c_str());
