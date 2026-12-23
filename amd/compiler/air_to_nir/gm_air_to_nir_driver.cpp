@@ -12,6 +12,11 @@ GmAirNirOutput AirToNirLowerer::run() {
         if (!opts_.standalone_stitch_symbol.empty()) {
             return run_standalone_stitch();
         }
+        if (!validate_linked_function_groups()) {
+            out.status = status_;
+            out.error_detail = err_;
+            return out;
+        }
         const AirFunction *entry_fn = cur_mod_->lookup_function(entry_.func_val_id);
         if (!entry_fn || entry_fn->is_declaration) {
             out.status = GM_AIR_ERR_FUNCTION_NOT_FOUND;

@@ -27,6 +27,7 @@ enum class IftTargetKind : uint8_t { Unknown = 0, BoundingBox = 1, Triangle = 2 
 struct IftTargetSig {
     IftTargetKind kind = IftTargetKind::Unknown;
     std::vector<std::string> arg_tags;
+    std::vector<uint32_t> arg_buffer_slots;
 };
 
 IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) {
@@ -40,6 +41,21 @@ IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) 
         out = m->str;
         return true;
     };
+    auto md_uint = [&](uint32_t id, uint32_t &out) -> bool {
+        const AirMetadata *m = get_md(id);
+        if (!m || m->kind != MdKind::Value) return false;
+        const AirConstant *c = tm.lookup_constant(nullptr, m->val_id);
+        if (!c) return false;
+        if (c->kind == ValueKind::ConstInt) {
+            out = static_cast<uint32_t>(c->int_val);
+            return true;
+        }
+        if (c->kind == ValueKind::ConstNull) {
+            out = 0u;
+            return true;
+        }
+        return false;
+    };
     if (auto nit = tm.named_metadata.find("air.intersection");
         nit != tm.named_metadata.end()) {
         for (uint32_t mid : nit->second) {
@@ -51,19 +67,12 @@ IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) 
                 const AirMetadata *args_md = get_md(en->operands[2]);
                 if (args_md && args_md->kind == MdKind::Node) {
                     sig.arg_tags.assign(tf.arg_value_ids.size(), std::string{});
+                    sig.arg_buffer_slots.assign(tf.arg_value_ids.size(), UINT32_MAX);
                     for (uint32_t aid : args_md->operands) {
                         const AirMetadata *an = get_md(aid);
                         if (!an || an->kind != MdKind::Node || an->operands.empty()) continue;
-                        const AirMetadata *idx_md = get_md(an->operands[0]);
                         uint32_t aidx = 0u;
-                        if (idx_md && idx_md->kind == MdKind::Value) {
-                            const AirConstant *c = tm.lookup_constant(nullptr, idx_md->val_id);
-                            if (c && c->kind == ValueKind::ConstInt) {
-                                aidx = static_cast<uint32_t>(c->int_val);
-                            } else if (c && c->kind == ValueKind::ConstNull) {
-                                aidx = 0u;
-                            }
-                        }
+                        (void)md_uint(an->operands[0], aidx);
                         if (aidx >= sig.arg_tags.size()) continue;
                         for (size_t oi = 1; oi < an->operands.size(); ++oi) {
                             std::string s;
@@ -76,6 +85,15 @@ IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) 
                                 s == "air.front_facing") {
                                 sig.arg_tags[aidx] = s;
                                 break;
+                            }
+                            if (s == "air.buffer") {
+                                sig.arg_tags[aidx] = s;
+                            } else if (s == "air.location_index" && oi + 1 < an->operands.size()) {
+                                uint32_t slot = UINT32_MAX;
+                                if (md_uint(an->operands[oi + 1], slot)) {
+                                    sig.arg_buffer_slots[aidx] = slot;
+                                    ++oi;
+                                }
                             }
                         }
                     }
@@ -164,7 +182,11 @@ nir_def *AirToNirLowerer::load_vft_remap_target_id(uint32_t loc, nir_def *slot_i
     nir_if *if_va = nir_push_if(&b_, va_ok);
     {
         nir_def *cnt = nir_load_global(&b_, 1, 32, vft_va, .access = acc, .align_mul = 4u);
-        nir_def *in_b = nir_ult(&b_, slot_idx, cnt);
+        nir_def *magic = nir_load_global(
+            &b_, 1, 32, nir_iadd_imm(&b_, vft_va, 4), .access = acc, .align_mul = 4u);
+        nir_def *in_b = nir_iand(
+            &b_, nir_ieq_imm(&b_, magic, static_cast<int>(kGmNativeVftRemapMagic)),
+            nir_ult(&b_, slot_idx, cnt));
         nir_if *if_b = nir_push_if(&b_, in_b);
         {
             nir_def *off = nir_iadd_imm(
@@ -178,6 +200,62 @@ nir_def *AirToNirLowerer::load_vft_remap_target_id(uint32_t loc, nir_def *slot_i
     }
     nir_pop_if(&b_, if_va);
     return nir_load_var(&b_, tid_var);
+}
+
+nir_def *AirToNirLowerer::load_vft_table_private_buf_va(uint32_t table_loc, uint32_t buf_slot) {
+    nir_def *fallback_va = load_stage_table_slot_va(buf_slot);
+    if (buf_slot >= kGmNativeVftMaxBufferSlots) {
+        return fallback_va;
+    }
+    nir_def *table_va = load_stage_table_slot_va(table_loc);
+    nir_variable *va_var =
+        nir_local_variable_create(b_.impl, glsl_uint64_t_type(), "vft_priv_buf_va");
+    nir_store_var(&b_, va_var, fallback_va, 1);
+    const auto acc = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+
+    nir_if *if_va = nir_push_if(&b_, nir_ine_imm(&b_, table_va, 0));
+    {
+        nir_def *entry_cnt = nir_load_global(&b_, 1, 32, table_va, .access = acc, .align_mul = 4u);
+        nir_def *magic = nir_load_global(
+            &b_, 1, 32, nir_iadd_imm(&b_, table_va, 4), .access = acc, .align_mul = 4u);
+        nir_def *buf_off = nir_load_global(
+            &b_, 1, 32, nir_iadd_imm(&b_, table_va, static_cast<int64_t>(kGmNativeVftBufTableOffsetField)),
+            .access = acc, .align_mul = 4u);
+        nir_def *buf_cnt = nir_load_global(
+            &b_, 1, 32, nir_iadd_imm(&b_, table_va, static_cast<int64_t>(kGmNativeVftBufSlotCountField)),
+            .access = acc, .align_mul = 4u);
+
+        nir_def *min_off64 = nir_iadd_imm(
+            &b_, nir_imul_imm(&b_, nir_u2u64(&b_, entry_cnt), 4),
+            static_cast<int64_t>(kGmNativeVftRemapHeaderBytes));
+        nir_def *buf_off64 = nir_u2u64(&b_, buf_off);
+        nir_def *slot_off64 = nir_iadd_imm(&b_, buf_off64, static_cast<int64_t>(buf_slot) * 8);
+        nir_def *max_off64 = nir_isub(&b_, nir_imm_int64(&b_, ~0ull), table_va);
+
+        nir_def *hdr_ok = nir_iand(
+            &b_,
+            nir_iand(&b_, nir_ieq_imm(&b_, magic, static_cast<int>(kGmNativeVftRemapMagic)),
+                     nir_ine_imm(&b_, buf_off, 0)),
+            nir_iand(&b_, nir_ieq_imm(&b_, nir_iand_imm(&b_, buf_off, 7), 0),
+                     nir_iand(&b_, nir_uge(&b_, buf_off64, min_off64),
+                              nir_iand(&b_, nir_uge(&b_, nir_imm_int(&b_, static_cast<int>(kGmNativeVftMaxBufferSlots)), buf_cnt),
+                                       nir_ult(&b_, nir_imm_int(&b_, static_cast<int>(buf_slot)), buf_cnt)))));
+        nir_def *bounds_ok = nir_iand(&b_, hdr_ok,
+                                      nir_iand(&b_, nir_uge(&b_, max_off64, slot_off64),
+                                               nir_uge(&b_, nir_imm_int64(&b_, ~0ull - 8ull),
+                                                       nir_iadd(&b_, table_va, slot_off64))));
+        nir_if *if_ok = nir_push_if(&b_, bounds_ok);
+        {
+            nir_def *pair = nir_load_global(&b_, 2, 32, nir_iadd(&b_, table_va, slot_off64),
+                                            .access = acc, .align_mul = 8u);
+            nir_def *priv_va = nir_pack_64_2x32(&b_, pair);
+            nir_def *chosen = nir_bcsel(&b_, nir_ine_imm(&b_, priv_va, 0), priv_va, fallback_va);
+            nir_store_var(&b_, va_var, chosen, 1);
+        }
+        nir_pop_if(&b_, if_ok);
+    }
+    nir_pop_if(&b_, if_va);
+    return nir_load_var(&b_, va_var);
 }
 
 bool AirToNirLowerer::bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
@@ -820,6 +898,21 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                 } else if (tag == "air.front_facing") {
                     av.ssa = nir_rq_load(&b_, 1, 1, &rq->def, .committed = false,
                                          .ray_query_value = nir_ray_query_value_intersection_front_face);
+                } else if (tag == "air.buffer") {
+                    const uint32_t bslot =
+                        (ai < sig.arg_buffer_slots.size()) ? sig.arg_buffer_slots[ai] : UINT32_MAX;
+                    if (bslot >= kGmStageTableSlot) {
+                        return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                                    "IFT buffer location_index exceeds direct slots (0..30) in " +
+                                        tf.name);
+                    }
+                    nir_def *va = use_ift_remap ? load_vft_table_private_buf_va(ift_loc, bslot)
+                                                : load_stage_table_slot_va(bslot);
+                    av.is_ptr = true;
+                    av.ptr.kind = PtrKind::GlobalAddr;
+                    av.ptr.global_va = va;
+                    av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    av.ptr.metal_index = bslot;
                 } else {
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "UNSUPPORTED(IFT intersection arg '" + tag + "' in " + tf.name + ")");

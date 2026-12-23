@@ -1188,6 +1188,190 @@ int main(int argc, char **argv) {
                 ralloc_free(s);
             }
         }
+
+        /* Wave G3.2: GVFT v2 table-private buffer slots (IFT + VFT) & cross-library stitch + linked_function_groups */
+        for (enum radeon_family fam : families) {
+            const char *fam_tag = (fam == CHIP_GFX1200) ? "GFX1200" : "GFX1201";
+            struct radeon_info rad_info = {};
+            nir_shader_compiler_options nir_opts = {};
+            if (!gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts)) {
+                check(false, (std::string(fam_tag) + ": init target for G3.2").c_str());
+                continue;
+            }
+            GmAirCompilerOptions copts;
+            copts.nir_options = &nir_opts;
+            /* 1. IFT callee declaring air.buffer(location_index=4) resolved via GVFT v2 private table + Stage Table fallback */
+            auto ift_mod = std::make_shared<AirModule>();
+            AirType t_void; t_void.kind = TypeKind::Void;
+            AirType t_i1;   t_i1.kind = TypeKind::Integer; t_i1.bit_width = 1;
+            AirType t_i32;  t_i32.kind = TypeKind::Integer; t_i32.bit_width = 32;
+            AirType t_f32;  t_f32.kind = TypeKind::Float;
+            AirType t_ptr;  t_ptr.kind = TypeKind::Pointer; t_ptr.addr_space = 1; t_ptr.elem_type = 3;
+            ift_mod->types = {t_void, t_i1, t_i32, t_f32, t_ptr};
+            ift_mod->values.emplace_back(); /* reserve 0 */
+
+            AirFunction isec_fn;
+            isec_fn.name = "ift_priv_buf_fn";
+            isec_fn.is_declaration = false;
+            isec_fn.arg_type_ids = {4u};
+            AirValueRef bvr; bvr.kind = ValueKind::Argument; bvr.index = 0; bvr.type_id = 4u;
+            const uint32_t bvid = static_cast<uint32_t>(ift_mod->values.size());
+            ift_mod->values.push_back(bvr);
+            isec_fn.arg_value_ids = {bvid};
+            auto push_const_i = [&](uint32_t type_id, uint64_t val) -> uint32_t {
+                AirConstant c; c.kind = ValueKind::ConstInt; c.type_id = type_id; c.int_val = val;
+                const uint32_t cidx = static_cast<uint32_t>(ift_mod->constants.size());
+                ift_mod->constants.push_back(c);
+                AirValueRef vr; vr.kind = ValueKind::ConstInt; vr.type_id = type_id; vr.index = cidx;
+                const uint32_t vid = static_cast<uint32_t>(ift_mod->values.size());
+                ift_mod->values.push_back(vr);
+                return vid;
+            };
+            const uint32_t true_vid = push_const_i(1u, 1u);
+            const uint32_t z_vid = push_const_i(2u, 0u);
+            const uint32_t four_vid = push_const_i(2u, 4u);
+            AirBasicBlock ibb;
+            AirInst rinst; rinst.kind = InstKind::Ret; rinst.type_id = 1u; rinst.operands = {true_vid};
+            ibb.insts.push_back(rinst);
+            isec_fn.blocks.push_back(ibb);
+            isec_fn.value_id = static_cast<uint32_t>(ift_mod->values.size());
+            ift_mod->functions.push_back(isec_fn);
+            AirValueRef fvr; fvr.kind = ValueKind::Function; fvr.type_id = 1u; fvr.index = 0u;
+            ift_mod->values.push_back(fvr);
+
+            /* Attach !air.intersection metadata: arg 0 = air.buffer, air.location_index = 4, tag = bounding_box */
+            ift_mod->metadata.emplace_back(); /* reserve 0 */
+            auto add_md_str = [&](const char *s) -> uint32_t {
+                AirMetadata m; m.kind = MdKind::String; m.str = s;
+                ift_mod->metadata.push_back(m);
+                return static_cast<uint32_t>(ift_mod->metadata.size() - 1);
+            };
+            auto add_md_val = [&](uint32_t vid) -> uint32_t {
+                AirMetadata m; m.kind = MdKind::Value; m.val_id = vid;
+                ift_mod->metadata.push_back(m);
+                return static_cast<uint32_t>(ift_mod->metadata.size() - 1);
+            };
+            auto add_md_node = [&](std::initializer_list<uint32_t> ops) -> uint32_t {
+                AirMetadata m; m.kind = MdKind::Node; m.operands.assign(ops.begin(), ops.end());
+                ift_mod->metadata.push_back(m);
+                return static_cast<uint32_t>(ift_mod->metadata.size() - 1);
+            };
+            const uint32_t m_arg0 = add_md_node({add_md_val(z_vid), add_md_str("air.buffer"),
+                                                 add_md_str("air.location_index"), add_md_val(four_vid)});
+            const uint32_t m_args = add_md_node({m_arg0});
+            const uint32_t m_tags = add_md_node({add_md_str("air.intersection_tags"), add_md_str("bounding_box")});
+            const uint32_t m_fn_val = add_md_val(ift_mod->functions[0].value_id);
+            const uint32_t m_root = add_md_node({m_fn_val, add_md_node({}), m_args, m_tags});
+            ift_mod->named_metadata["air.intersection"] = {m_root};
+
+            if (ep_ift_remap) {
+                GmAirLinkedFunctionTarget tgt;
+                tgt.module = ift_mod;
+                tgt.entry_name = "ift_priv_buf_fn";
+                GmAirLoweringOptions ropts;
+                ropts.rt_ift_use_remap_table = true;
+                ropts.intersection_function_tables[1u] = {tgt};
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_ift_remap, ropts);
+                bool saw_gvft_magic = false;
+                bool saw_hdr16 = false;
+                if (nout.nir) {
+                    nir_foreach_function_impl (impl, nout.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (instr, blk) {
+                                if (instr->type != nir_instr_type_load_const) continue;
+                                auto *lc = nir_instr_as_load_const(instr);
+                                if (lc->def.num_components == 1) {
+                                    if (lc->def.bit_size == 32 && lc->value[0].u32 == kGmNativeVftRemapMagic)
+                                        saw_gvft_magic = true;
+                                    if ((lc->def.bit_size == 32 && lc->value[0].u32 == kGmNativeVftRemapHeaderBytes) ||
+                                        (lc->def.bit_size == 64 && lc->value[0].u64 == kGmNativeVftRemapHeaderBytes))
+                                        saw_hdr16 = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                check(nout.status == GM_AIR_OK && nout.nir && saw_gvft_magic && saw_hdr16,
+                      (std::string(fam_tag) + ": GVFT v2 IFT private buffer slot NIR ('GVFT', hdr=16)").c_str(),
+                      nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    auto r = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(r.ok && !r.code.empty(),
+                          (std::string(fam_tag) + ": GVFT v2 IFT private buffer slot compiles to GFX12 ACO").c_str(),
+                          r.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+
+            /* 2. linked_function_groups positive (valid + duplicate + empty group) & negative fail-closed checks */
+            if (ep_tri) {
+                GmAirLinkedFunctionTarget lt;
+                lt.module = ift_mod;
+                lt.entry_name = "ift_priv_buf_fn";
+                GmAirLoweringOptions gopts;
+                gopts.linked_functions["ift_priv_buf_fn"] = lt;
+                gopts.linked_function_groups["grp_ok"] = {"ift_priv_buf_fn", "ift_priv_buf_fn"};
+                gopts.linked_function_groups["grp_empty"] = {};
+                GmAirNirOutput gout = lower_air_to_nir(copts, *mod, *ep_tri, gopts);
+                check(gout.status == GM_AIR_OK && gout.nir != nullptr,
+                      (std::string(fam_tag) + ": linked_function_groups valid+dedup+empty PASS").c_str(),
+                      gout.error_detail);
+                if (gout.nir) ralloc_free(gout.nir);
+
+                GmAirLoweringOptions bad_g1;
+                bad_g1.linked_function_groups[""] = {};
+                check(lower_air_to_nir(copts, *mod, *ep_tri, bad_g1).status == GM_AIR_ERR_INVALID_ARGUMENT,
+                      (std::string(fam_tag) + ": linked_function_groups rejects empty group name").c_str());
+
+                GmAirLoweringOptions bad_g2;
+                bad_g2.linked_function_groups["grp_bad"] = {"missing_cross_lib_fn"};
+                check(lower_air_to_nir(copts, *mod, *ep_tri, bad_g2).status == GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                      (std::string(fam_tag) + ": linked_function_groups rejects missing member").c_str());
+            }
+
+            /* 3. Cross-library stitch using Itanium mangled name lookup */
+            if (ep_tri) {
+                auto xmod = std::make_shared<AirModule>();
+                AirType x_f32; x_f32.kind = TypeKind::Float;
+                xmod->types = {x_f32};
+                xmod->values.emplace_back();
+                AirConstant c_one; c_one.kind = ValueKind::ConstFloat; c_one.type_id = 0u; c_one.int_val = 0x3F800000u;
+                const uint32_t one_vid = static_cast<uint32_t>(xmod->values.size());
+                xmod->constants.push_back(c_one);
+                xmod->values.push_back({ValueKind::ConstFloat, 0u, 0u});
+                AirFunction xf;
+                xf.name = "_Z9xlib_gainf";
+                xf.is_declaration = false;
+                AirBasicBlock xbb;
+                AirInst xret; xret.kind = InstKind::Ret; xret.type_id = 0u; xret.operands = {one_vid};
+                xbb.insts.push_back(xret);
+                xf.blocks.push_back(xbb);
+                xmod->functions.push_back(xf);
+
+                GmAirLinkedFunctionTarget xtgt;
+                xtgt.module = xmod;
+                xtgt.entry_name = "_Z9xlib_gainf";
+                GmAirStitchGraphDef sg;
+                sg.symbol_name = "xlib_stitch";
+                GmAirStitchNodeDef node;
+                node.callee_name = "_Z9xlib_gainf";
+                sg.nodes.push_back(node);
+                sg.output_node_index = 0u;
+                sg.functions["xlib_gain"] = xtgt; /* base-name lookup across library boundary */
+
+                GmAirLoweringOptions sopts;
+                sopts.standalone_stitch_symbol = "xlib_stitch";
+                sopts.stitched_functions["xlib_stitch"] = sg;
+                sopts.linked_function_groups["stitch_grp"] = {"xlib_stitch"};
+                GmAirNirOutput sout = lower_air_to_nir(copts, *mod, *ep_tri, sopts);
+                check(sout.status == GM_AIR_OK && sout.nir != nullptr,
+                      (std::string(fam_tag) + ": cross-library stitch mangled base-name lookup PASS").c_str(),
+                      sout.error_detail);
+                if (sout.nir) ralloc_free(sout.nir);
+            }
+        }
     }
 
     std::printf("\n=== M4b RT Compiler Suite Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

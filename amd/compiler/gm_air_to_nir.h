@@ -161,7 +161,11 @@ inline constexpr uint32_t kGmNativeRtMaxMlasDepth = 3u;
 inline constexpr uint32_t kGmNativeVftRemapMagic = 0x54465647u; /* "GVFT" LE */
 inline constexpr uint32_t kGmNativeVftEmptySlot = 0xFFFFFFFFu;
 inline constexpr uint32_t kGmNativeIftOpaqueTriSlot = 0xFFFFFFFEu; /* Opaque triangle override sentinel */
-inline constexpr uint32_t kGmNativeVftRemapHeaderBytes = 8u;
+inline constexpr uint32_t kGmNativeVftRemapV1HeaderBytes = 8u;
+inline constexpr uint32_t kGmNativeVftRemapHeaderBytes = 16u; /* v2: +0 entry_count, +4 magic, +8 buf_table_offset, +12 buf_slot_count */
+inline constexpr uint32_t kGmNativeVftBufTableOffsetField = 8u;
+inline constexpr uint32_t kGmNativeVftBufSlotCountField = 12u;
+inline constexpr uint32_t kGmNativeVftMaxBufferSlots = 31u;
 /* RT04 sidecar ABI constants (exact match to garnet_rt_curves.h / garnet_rt_motion.h). */
 inline constexpr uint32_t kGmNativeRtCurveMetaMagic = 0x52544356u;  /* 'RTCV' */
 inline constexpr uint32_t kGmNativeRtCurveMetaHeaderBytes = 48u;
@@ -302,6 +306,7 @@ struct GmAirLoweringOptions {
     uint32_t mesh_prim_pass_index = 0u;
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
+    std::unordered_map<std::string, std::vector<std::string>> linked_function_groups;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
     // Runtime IFT/VFT slot counts for large tables lowered via ACO native indirect call.

@@ -1205,6 +1205,43 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     if (t.stitch) {
                         return inline_stitch_graph(*t.stitch, cargs, cur_mod_, inst.type_id, ret_out, nullptr, nullptr);
                     }
+                    if (opts_.rt_vft_use_remap_table && t.mod && t.fn &&
+                        cargs.size() < t.fn->arg_value_ids.size()) {
+                        std::vector<AirVal> bound = cargs;
+                        bound.reserve(t.fn->arg_value_ids.size());
+                        size_t filled_extra = 0u;
+                        for (const auto &ep : t.mod->entries) {
+                            if (ep.func_val_id != t.fn->value_id && ep.func_name != t.fn->name)
+                                continue;
+                            for (const auto &am : ep.inputs) {
+                                if (am.arg_index < cargs.size() ||
+                                    am.arg_index >= t.fn->arg_value_ids.size())
+                                    continue;
+                                if (am.kind == AirArgKind::Buffer &&
+                                    am.location_index < kGmStageTableSlot) {
+                                    if (bound.size() <= am.arg_index)
+                                        bound.resize(am.arg_index + 1u);
+                                    AirVal bav{};
+                                    bav.type_id = (am.arg_index < t.fn->arg_type_ids.size())
+                                                      ? t.fn->arg_type_ids[am.arg_index]
+                                                      : 0u;
+                                    bav.is_ptr = true;
+                                    bav.ptr.kind = PtrKind::GlobalAddr;
+                                    bav.ptr.global_va = load_vft_table_private_buf_va(
+                                        fpv.ptr.vft_location, am.location_index);
+                                    bav.ptr.byte_offset = nir_imm_int(&b_, 0);
+                                    bav.ptr.metal_index = am.location_index;
+                                    bound[am.arg_index] = std::move(bav);
+                                    ++filled_extra;
+                                }
+                            }
+                            break;
+                        }
+                        if (bound.size() == t.fn->arg_value_ids.size() &&
+                            filled_extra == (t.fn->arg_value_ids.size() - cargs.size())) {
+                            return inline_call_target(*t.mod, *t.fn, bound, inst.type_id, ret_out, t.fcs);
+                        }
+                    }
                     return inline_call_target(*t.mod, *t.fn, cargs, inst.type_id, ret_out, t.fcs);
                 };
                 nir_def *idx_def = fpv.ptr.vft_index ? fpv.ptr.vft_index : nir_imm_int(&b_, 0);

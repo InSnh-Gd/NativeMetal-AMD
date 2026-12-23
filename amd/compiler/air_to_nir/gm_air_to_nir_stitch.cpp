@@ -152,15 +152,29 @@ bool AirToNirLowerer::resolve_stitch_callee(const GmAirStitchGraphDef &graph, co
         out_fcs = nullptr;
         out_sub_graph = nullptr;
         const std::string stripped = strip_vis_suffix(raw_name);
-        if (auto it = graph.functions.find(stripped); it != graph.functions.end() && it->second.module) {
-            out_mod = it->second.module.get();
-            out_fn = out_mod->find_function_by_name(it->second.entry_name);
-            out_fcs = &it->second.func_constants;
+        const std::string mangled_base = extract_itanium_base_name(stripped);
+        auto find_in_graph = [&](const std::string &k) {
+            return graph.functions.find(k);
+        };
+        auto git_local = find_in_graph(stripped);
+        if (git_local == graph.functions.end() && raw_name != stripped) {
+            git_local = find_in_graph(raw_name);
+        }
+        if (git_local == graph.functions.end() && !mangled_base.empty()) {
+            git_local = find_in_graph(mangled_base);
+        }
+        if (git_local != graph.functions.end() && git_local->second.module) {
+            out_mod = git_local->second.module.get();
+            out_fn = out_mod->find_function_by_name(git_local->second.entry_name);
+            out_fcs = &git_local->second.func_constants;
             return out_fn && !out_fn->is_declaration;
         }
         auto lit = opts_.linked_functions.find(raw_name);
         if (lit == opts_.linked_functions.end() && stripped != raw_name) {
             lit = opts_.linked_functions.find(stripped);
+        }
+        if (lit == opts_.linked_functions.end() && !mangled_base.empty()) {
+            lit = opts_.linked_functions.find(mangled_base);
         }
         if (lit != opts_.linked_functions.end()) {
             if (lit->second.module) {
@@ -280,8 +294,48 @@ bool AirToNirLowerer::inline_stitch_graph(const GmAirStitchGraphDef &graph, cons
         return true;
     }
 
+bool AirToNirLowerer::validate_linked_function_groups() {
+        auto resolves = [&](const std::string &raw_name) -> bool {
+            const std::string stripped = strip_vis_suffix(raw_name);
+            const std::string base = extract_itanium_base_name(stripped);
+            auto check_key = [&](const std::string &k) -> bool {
+                if (k.empty()) return false;
+                if (opts_.linked_functions.find(k) != opts_.linked_functions.end()) return true;
+                if (opts_.stitched_functions.find(k) != opts_.stitched_functions.end()) return true;
+                if (cur_mod_) {
+                    const AirFunction *f = cur_mod_->find_function_by_name(k);
+                    if (f && !f->is_declaration) return true;
+                }
+                return false;
+            };
+            return check_key(raw_name) || check_key(stripped) || check_key(base);
+        };
+        for (const auto &[gname, members] : opts_.linked_function_groups) {
+            if (gname.empty()) {
+                return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                            "linked_function_groups contains an empty group name");
+            }
+            for (const auto &mname : members) {
+                if (mname.empty()) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                                "linked_function_groups['" + gname + "'] contains an empty function name");
+                }
+                if (!resolves(mname)) {
+                    return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                "linked_function_groups['" + gname + "'] missing function: " + mname);
+                }
+            }
+        }
+        return true;
+    }
+
 GmAirNirOutput AirToNirLowerer::run_standalone_stitch() {
         GmAirNirOutput out;
+        if (!validate_linked_function_groups()) {
+            out.status = status_;
+            out.error_detail = err_;
+            return out;
+        }
         auto git = opts_.stitched_functions.find(opts_.standalone_stitch_symbol);
         if (git == opts_.stitched_functions.end()) {
             out.status = GM_AIR_ERR_FUNCTION_NOT_FOUND;
