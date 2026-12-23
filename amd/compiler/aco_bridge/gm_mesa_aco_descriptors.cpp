@@ -337,8 +337,11 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
       nir_def *stage_va = load_stage_va(b);
       nir_def *slot_byte_off = nir_u2u64(&b, nir_ishl_imm(&b, slot, 3));
       nir_def *entry_addr = nir_iadd(&b, stage_va, slot_byte_off);
+      /* A run-time slot may differ between threads: leave the choice of a scalar load to
+       * ac_nir_flag_smem_for_loads, which checks that the address is uniform. */
       const auto tbl_access = static_cast<enum gl_access_qualifier>(
-          ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+          ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+          (nir_src_is_const(nir_src_for_ssa(slot)) ? ACCESS_SMEM_AMD : 0));
       nir_def *va_pair = nir_load_global(
           &b, 2, 32, entry_addr, .access = tbl_access, .align_mul = 8);
       return nir_pack_64_2x32(&b, va_pair);
@@ -645,8 +648,10 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                align_off = (align_mul > 0) ? (align_off % align_mul) : 0u;
                enum gl_access_qualifier acc = nir_intrinsic_access(intr);
                if (is_load_ubo) {
+                  /* Not ACCESS_SMEM_AMD: with an offset that differs between threads, a scalar
+                   * load returns the first thread's value to all of them. */
                   acc = static_cast<enum gl_access_qualifier>(
-                      acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+                      acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                } else if (!(acc & ACCESS_CAN_REORDER)) {
                   /* ac_nir_flag_smem_for_loads promotes any uniform ACCESS_NON_WRITEABLE
                    * load to K$ s_load; clear it on device SSBO loads to preserve K$ coherence. */

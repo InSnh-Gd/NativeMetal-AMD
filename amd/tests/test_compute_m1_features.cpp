@@ -296,6 +296,28 @@ build_kcache_coherence_nir(const nir_shader_compiler_options *nir_opts)
    return b.shader;
 }
 
+/* out[i] = constants[per_lane ? i : 0], or the same with the buffer slot chosen at run time. */
+nir_shader *
+build_constant_read_nir(const nir_shader_compiler_options *nir_opts, bool per_lane, bool index_slot)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
+                                                  "gm_test_constant_read");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *gx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *index = per_lane ? gx : nir_imm_int(&b, 0);
+   nir_def *slot = index_slot ? nir_iadd_imm(&b, nir_iand_imm(&b, index, 3), 8) : nir_imm_int(&b, 1);
+   nir_def *offset = index_slot ? nir_imm_int(&b, 0) : nir_ishl_imm(&b, index, 2);
+   struct _nir_load_ubo_indices lidx = {};
+   lidx.align_mul = 4;
+   lidx.range = ~0u;
+   nir_def *value = _nir_build_load_ubo(&b, 1, 32, make_res_idx(b, 0u, slot), offset, lidx);
+   nir_store_ssbo(&b, value, make_res_idx(b, 0u, nir_imm_int(&b, 0)), nir_ishl_imm(&b, gx, 2),
+                  .write_mask = 1, .align_mul = 4);
+   return b.shader;
+}
+
 /* Build Tier-2 bindless texture + sampler compute shader with dynamic gpuResourceID.
  * `per_lane` indexes the argument buffer by invocation, so lanes of a wave use different textures. */
 nir_shader *
@@ -995,6 +1017,28 @@ test_tier2_and_textures(const struct radeon_info &rad_info,
       }
       std::printf("PASS [%s Tier-2 clamp=%u]: tier2=1 min_clamp=1 image_sample=1 vgpr=%u code_dw=%zu\n",
                   family_name, clamp_cnt, res.config.num_vgprs, res.code.size());
+   }
+
+   /* A scalar load gives every thread the first thread's value, so it may only serve uniform addresses. */
+   for (const bool index_slot : {false, true}) {
+      for (const bool per_lane : {false, true}) {
+         nir_shader *nir = build_constant_read_nir(&nir_opts, per_lane, index_slot);
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         copts.enable_inline_buffer_sgprs = true;
+         GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, copts);
+         ralloc_free(nir);
+         const bool vector_load = has_any_substr(res.disasm, {"global_load_dword"});
+         const bool first_lane = has_any_substr(res.disasm, {"v_readfirstlane_b32"});
+         if (!res.ok || vector_load != per_lane || first_lane) {
+            std::fprintf(stderr, "FAIL: %s constant read per_lane=%d index_slot=%d: ok=%d vector=%d "
+                         "readfirstlane=%d err=%s\n%s\n", family_name, per_lane, index_slot, res.ok,
+                         vector_load, first_lane, res.error.c_str(), res.disasm.c_str());
+            return 1;
+         }
+         std::printf("PASS [%s constant read per_lane=%d index_slot=%d]: vector_load=%d\n", family_name,
+                     per_lane, index_slot, vector_load);
+      }
    }
 
    /* A wave takes one descriptor per image instruction: per-lane IDs need a loop, uniform ones must not pay for it. */
