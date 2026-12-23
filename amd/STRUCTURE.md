@@ -39,16 +39,20 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | Unit | Responsibilities |
 | --- | --- |
 | `gm_air_to_nir_internal.h` | Private `PointerRef`, `AirVal`, `LocalPtrSlot`, `SpillSlot`, and `AirToNirLowerer` class definition. |
-| `gm_air_to_nir_driver.cpp` | Top-level `run()`, redundant `u8` txf cast cleanup, Tier-1 argbuf pointer promotion, function inlining, stitch graphs, and `lower_air_to_nir()`. |
-| `gm_air_to_nir_types_args.cpp` | Type/vector/`bfloat16` queries, dynamic threadgroup layout, entry argument binding (buffers, textures, samplers, tensors, sysvals), constants, and globals. |
+| `gm_air_to_nir_driver.cpp` | Top-level `run()`, redundant `u8` txf cast cleanup, Tier-1 argbuf pointer promotion, and `lower_air_to_nir()`. |
+| `gm_air_to_nir_stitch.cpp` | Cross-module helper inlining, type remapping (`remap_val_types`), stitch graph resolution/inlining, and standalone stitch entrypoint. |
+| `gm_air_to_nir_types_args.cpp` | Type/vector/`bfloat16` queries, dynamic threadgroup layout, and entry argument binding (buffers, textures, samplers, tensors, sysvals). |
+| `gm_air_to_nir_constants.cpp` | Zero/scalar/aggregate constant materialization, global pointer materialization, constant flattening, `get_val()`, and function constant loading. |
 | `gm_air_to_nir_mem_cast.cpp` | GEP calculation, Tier-1/Tier-2 argument-buffer pointer resolution, loads, stores, casts (including `bfloat16`), and atomics. |
 | `gm_air_to_nir_tex_img.cpp` | Texture sample/fetch/read/write/query lowering (`1D`/`2D`/`2DArray`/`3D`/`Cube`/`Buffer`) and tile imageblock ops. |
 | `gm_air_to_nir_intrinsics.cpp` | Scalar/vector math, `bfloat16` math intrinsics, bit manipulation, barriers, and subgroup/quad shuffles & reductions. |
 | `gm_air_to_nir_wmma_tensor.cpp` | `classify_entry_tensor_slots` entry-slot semantics (`DATA_VA` vs `GPU_DESCRIPTOR_272`), bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering, and Metal 4 `air.tensor.*` / `matmul2d` / `air.get_data_pointer_typed_global_tensor` descriptor lowering. |
 | `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), and `!air.tile` LDS imageblock lowering. |
 | `gm_air_to_nir_rt.cpp` | Metal Hardware Ray Tracing frontend (`air.ray_*`, `air.intersector_*`, `air.intersect_*`, `air.acceleration_structure_*`, IFT/VFT dual-strategy inline vs ACO indirect call lowering). |
+| `gm_air_to_nir_rt_cm.cpp` | Analytic sidecar ray-curve and ray-motion-blur intersection emitters (`'RTCV'`, `'RTMG'`, `'RTMT'`). |
 | `gm_air_to_nir_insts.cpp` | Stage output emission and non-terminator LLVM instruction lowering (`BinOp`, `UnOp`, `Cast`, `Cmp`, `Select`, `Shuffle`, `Extract`/`Insert`, `Call`). |
 | `gm_air_to_nir_ptr_prepass.cpp` | Spill-slot construction, constant pointer chain tracing, and pre-CFG pointer provenance analysis (`run_ptr_prepass`). |
+| `gm_air_to_nir_sccp.cpp` | Sound Sparse Conditional Constant Propagation (SCCP) FC-pruning pre-pass (`run_cfg_sccp`, `eval_sccp_val`). |
 | `gm_air_to_nir_cfg.cpp` | Structured control-flow, reducible loop, switch, and cross-BB PHI reconstruction (`lower_function`). |
 
 ### 4. Mesa NIR/ACO Compute Bridge (`amd/compiler/aco_bridge/`)

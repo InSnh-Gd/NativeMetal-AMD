@@ -1472,6 +1472,28 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                          std::unordered_set<const AirFunction *> &visiting,
                          uint32_t depth);
 
+    enum class SccpKind : uint8_t { Top = 0, Const = 1, Bottom = 2 };
+    struct SccpVal {
+        SccpKind kind = SccpKind::Top;
+        uint64_t val = 0;
+        uint32_t bit_size = 32;
+    };
+    struct SccpState {
+        std::unordered_map<uint32_t, SccpVal> vals;
+        std::vector<uint8_t> bb_exec;
+        std::set<std::pair<uint32_t, uint32_t>> exec_edges;
+        bool converged = false;
+    };
+
+    SccpVal eval_sccp_val(const AirFunction &fn,
+                          const std::unordered_map<uint32_t, uint32_t> &def_bb,
+                          const SccpState &st,
+                          uint32_t vid) const;
+
+    SccpState run_cfg_sccp(const AirFunction &fn,
+                           const std::unordered_map<uint32_t, AirVal> &vals,
+                           const std::unordered_map<uint32_t, uint32_t> &def_bb) const;
+
     bool lower_function(const AirFunction &fn,
                         std::unordered_map<uint32_t, AirVal> &vals,
                         bool is_entry,

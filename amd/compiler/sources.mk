@@ -11,7 +11,9 @@ BITCODE_SRCS := \
 
 AIR_TO_NIR_SRCS := \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_driver.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_stitch.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_types_args.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_constants.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_mem_cast.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_tex_img.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_intrinsics.cpp \
@@ -21,6 +23,7 @@ AIR_TO_NIR_SRCS := \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt_cm.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_insts.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_ptr_prepass.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_sccp.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_cfg.cpp
 
 AIR_FRONTEND_SRCS := \
