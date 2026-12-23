@@ -271,6 +271,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
         bool has_mdsz = false;
         uint64_t mod_rel_off = 0;
         uint64_t mod_size = 0;
+        uint64_t reflection_rel_off = UINT64_MAX;
     };
     std::vector<PendingFn> pending;
     pending.reserve(fn_count);
@@ -338,6 +339,8 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
                 if (tlen != 8) { err = "invalid MDSZ tag length"; return false; }
                 entry.mod_size = le64(val);
                 entry.has_mdsz = true;
+            } else if (tag == tag4('R', 'F', 'L', 'T')) {
+                if (tlen == 8) entry.reflection_rel_off = le64(val);
             } else if (tag == tag4('V', 'E', 'R', 'S')) {
                 if (tlen == 8) {
                     fn.air_major = le16(val + 0);
@@ -355,6 +358,21 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
 
         pending.push_back(std::move(entry));
         cur = rec_end;
+    }
+
+    // Header extension tags follow the function list. RLST locates the reflection section.
+    uint64_t refl_off = 0, refl_len = 0;
+    for (size_t p = list_end; inside(p, 6, slice_size) && le32(s + p) != tag4('E', 'N', 'D', 'T');) {
+        const uint32_t tag = le32(s + p);
+        const size_t tlen = le16(s + p + 4);
+        if (!inside(p + 6, tlen, slice_size)) break;
+        if (tag == tag4('R', 'L', 'S', 'T') && tlen == 16) {
+            refl_off = le64(s + p + 6);
+            refl_len = le64(s + p + 14);
+            if (refl_off > slice_size || refl_len > slice_size - refl_off) refl_off = refl_len = 0;
+            break;
+        }
+        p += 6 + tlen;
     }
 
     // Legacy MTLB archives (<= v2.2) omit the MDSZ tag; each module spans from
@@ -446,6 +464,24 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
             fn.wrapper_size = wlen;
             fn.bitcode_ptr = bc_ptr;
             fn.bitcode_size = bc_len;
+        }
+
+        // Record: u32 size (itself included), "RBUF", u32 payload size, padding, AIRR flatbuffer.
+        // Reflection is optional, so a record that does not parse is ignored.
+        if (entry.reflection_rel_off < refl_len && refl_len - entry.reflection_rel_off >= 12) {
+            const uint8_t *rec = s + refl_off + entry.reflection_rel_off;
+            const uint64_t rec_size = le32(rec);
+            const uint64_t payload = le32(rec + 8);
+            if (rec_size >= 12 && rec_size <= refl_len - entry.reflection_rel_off &&
+                le32(rec + 4) == tag4('R', 'B', 'U', 'F') && payload <= rec_size - 12) {
+                const uint8_t *body = rec + 12;
+                for (uint64_t pad = 0; pad < 16 && pad + 8 <= payload; ++pad) {
+                    if (le32(body + pad + 4) != tag4('A', 'I', 'R', 'R')) continue;
+                    fn.reflection_ptr = body + pad;
+                    fn.reflection_size = static_cast<size_t>(payload - pad);
+                    break;
+                }
+            }
         }
 
         out.functions.push_back(std::move(fn));
