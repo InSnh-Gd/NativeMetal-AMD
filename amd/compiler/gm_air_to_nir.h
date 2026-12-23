@@ -298,6 +298,9 @@ struct GmAirLoweringOptions {
     bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    /* Byte length of each [[threadgroup(N)]] argument when the caller knows it at compile time;
+     * zero leaves the argument sized at dispatch. */
+    uint32_t threadgroup_bytes[31] = {};
     // Metal 512-primitive -> GFX12 256-primitive mesh split contract:
     // When allow_mesh_prim_split is true and mesh_max_primitives in (256, 512],
     // mesh_prim_pass_index selects pass 0 ([0..255]) or pass 1 ([256..511]).
@@ -453,6 +456,12 @@ GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &compiler_opts,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const GmAirLoweringOptions &opts);
+
+// Metal matches fragment stage_in members to pre-raster outputs by name, not by position. Moves the
+// fragment shader's inputs to the locations `producer` assigned to the same names; inputs it does not
+// write move to unused locations. Call before compiling the pair.
+// Returns false if more than 32 locations are needed.
+bool link_fragment_inputs_by_name(const GmAirReflectionMeta &producer, GmAirNirOutput &fragment);
 
 // Classifies every !air.tensor entry parameter by its actual body uses:
 // DATA_VA (stored into a local MPP wrapper, backing VA binding),

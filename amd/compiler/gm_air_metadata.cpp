@@ -2,6 +2,7 @@
 // Copyright (c) 2026, UniXNU contributors
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_metadata.h"
+#include <cstdio>
 
 #include <cstring>
 #include <unordered_set>
@@ -506,6 +507,54 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
     return arg;
 }
 
+// Vertex and primitive data are indexed separately but share the 32 varying locations. Explicit
+// user(locnN) wins; the rest fill the gaps, vertex data first.
+void parse_mesh_data_lists(const AirModule &mod, const AirMetadata *vertex_list,
+                           const AirMetadata *primitive_list, AirEntryPointMeta &ep) {
+    constexpr uint32_t kMaxVaryings = 32u;
+    auto parse_list = [&](const AirMetadata *list, const char *key, std::vector<AirMeshDataMeta> &out) {
+        out.clear();
+        if (!list || list->kind != MdKind::Node) return;
+        for (uint32_t id : list->operands) {
+            const AirMetadata *node = get_md(mod, id);
+            if (!node || node->kind != MdKind::Node || node->operands.size() < 3) continue;
+            std::string tag, name;
+            uint64_t index = 0;
+            if (!md_is_string(mod, node->operands[0], tag) || tag != key ||
+                !md_is_uint(mod, node->operands[1], index) || index >= kMaxVaryings ||
+                !md_is_string(mod, node->operands[2], name))
+                continue;
+            if (out.size() <= index) out.resize(index + 1);
+            out[index].stage_io_tag = name;
+        }
+    };
+    parse_list(vertex_list, "air.mesh_vertex_data", ep.mesh_vertex_data);
+    parse_list(primitive_list, "air.mesh_primitive_data", ep.mesh_primitive_data);
+
+    uint32_t used = 0;
+    for (auto *list : {&ep.mesh_vertex_data, &ep.mesh_primitive_data}) {
+        for (AirMeshDataMeta &d : *list) {
+            unsigned loc = 0;
+            char close = 0;
+            if (std::sscanf(d.stage_io_tag.c_str(), "user(locn%2u%c", &loc, &close) == 2 &&
+                close == ')' && loc < kMaxVaryings) {
+                d.location = loc;
+                used |= 1u << loc;
+            }
+        }
+    }
+    for (auto *list : {&ep.mesh_vertex_data, &ep.mesh_primitive_data}) {
+        for (AirMeshDataMeta &d : *list) {
+            if (d.location != UINT32_MAX) continue;
+            uint32_t loc = 0;
+            while (loc < kMaxVaryings && (used & (1u << loc))) ++loc;
+            if (loc == kMaxVaryings) break; // stays UINT32_MAX; lowering rejects the store
+            d.location = loc;
+            used |= 1u << loc;
+        }
+    }
+}
+
 AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, uint32_t elem_idx) {
     AirOutputMeta out;
     out.struct_elem_index = elem_idx;
@@ -671,6 +720,9 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                                     mtag != "air.mesh_type_info")
                                     continue;
                                 uint64_t mv = 0;
+                                if (mti->operands.size() > 2)
+                                    parse_mesh_data_lists(mod, get_md(mod, mti->operands[1]),
+                                                          get_md(mod, mti->operands[2]), ep);
                                 if (mti->operands.size() > 3 && md_is_uint(mod, mti->operands[3], mv) && mv > 0)
                                     ep.mesh_max_vertices = static_cast<uint32_t>(mv);
                                 if (mti->operands.size() > 4 && md_is_uint(mod, mti->operands[4], mv) && mv > 0)

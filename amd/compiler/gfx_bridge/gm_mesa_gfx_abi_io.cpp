@@ -406,6 +406,10 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       nir_shader_gather_info(fs_nir, nir_shader_get_entrypoint(fs_nir));
 
    const uint64_t vs_written = vs_nir->info.outputs_written;
+   /* A mesh shader exports these with the primitive rather than with its vertices. */
+   const uint64_t per_prim =
+       vs_nir->info.stage == MESA_SHADER_MESH ? vs_written & vs_nir->info.per_primitive_outputs : 0;
+   const uint64_t per_vertex = vs_written & ~per_prim;
 
    /* Position & clip/cull/misc exports (PA_CL_VS_OUT_CNTL + SPI_SHADER_POS_FORMAT) */
    uint8_t clip_mask = 0;
@@ -420,8 +424,10 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
    }
    out_link->clip_dist_mask = clip_mask;
    out_link->vs_writes_point_size = (vs_written & VARYING_BIT_PSIZ) != 0;
-   out_link->vs_writes_layer = (vs_written & VARYING_BIT_LAYER) != 0;
-   out_link->vs_writes_viewport = (vs_written & VARYING_BIT_VIEWPORT) != 0;
+   out_link->vs_writes_layer = (per_vertex & VARYING_BIT_LAYER) != 0;
+   out_link->vs_writes_viewport = (per_vertex & VARYING_BIT_VIEWPORT) != 0;
+   out_link->spi_shader_idx_format =
+       (per_prim & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ? V_028708_SPI_SHADER_2COMP : V_028708_SPI_SHADER_1COMP;
    out_link->metal_dx_clip_space_z = true;
    out_link->metal_y_flip_viewport = !opts.flip_y_in_vs;
 
@@ -467,14 +473,15 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
 
    if (fs_nir) {
       const uint64_t fs_reads = fs_nir->info.inputs_read;
-      if ((fs_reads & VARYING_BIT_PRIMITIVE_ID) != 0)
+      /* Mesh shaders write the primitive ID themselves; other stages have it added in NGG lowering. */
+      if ((fs_reads & VARYING_BIT_PRIMITIVE_ID) != 0 && vs_nir->info.stage != MESA_SHADER_MESH)
          out_link->vs_exports_prim_id = true;
       /* Export only varyings consumed by FS (keeping deterministic slot order). */
       param_mask &= fs_reads;
    }
 
    for (unsigned slot = 0; slot < 64u; ++slot) {
-      if ((param_mask & (UINT64_C(1) << slot)) == 0)
+      if ((param_mask & ~per_prim & (UINT64_C(1) << slot)) == 0)
          continue;
       if (param_count >= kGmGfx12MaxPsInputs) {
          if (out_err)
@@ -491,6 +498,22 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       }
       out_link->vs_output_param_offset[VARYING_SLOT_PRIMITIVE_ID] = static_cast<uint8_t>(param_count++);
    }
+
+   /* Per-primitive attributes follow the per-vertex ones, after the slot the hardware always
+    * reserves for a vertex attribute. */
+   const uint32_t vertex_params = param_count;
+   for (unsigned slot = 0; slot < 64u; ++slot) {
+      if ((param_mask & per_prim & (UINT64_C(1) << slot)) == 0)
+         continue;
+      param_count = std::max(param_count, 1u);
+      if (param_count >= kGmGfx12MaxPsInputs) {
+         if (out_err)
+            *out_err = "mesh parameter export count exceeds 32 GFX12 attribute slots";
+         return false;
+      }
+      out_link->vs_output_param_offset[slot] = static_cast<uint8_t>(param_count++);
+   }
+   const uint32_t prim_params = (param_mask & per_prim) ? param_count - std::max(vertex_params, 1u) : 0u;
 
    out_link->vs_out_count = param_count;
    out_link->vs_attr_ring_stride_bytes = 16u * std::max<uint32_t>(1u, param_count);
@@ -562,11 +585,13 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
          } else if (out_link->vs_output_param_offset[slot] != AC_EXP_PARAM_UNDEFINED) {
             const uint32_t vs_off = out_link->vs_output_param_offset[slot];
             const uint64_t slot_bit = UINT64_C(1) << slot;
+            const bool is_per_prim = (per_prim & slot_bit) != 0;
             const bool is_flat =
                 (((flat_inputs_mask & slot_bit) != 0) && ((interp_inputs_mask & slot_bit) == 0)) ||
                 slot == VARYING_SLOT_PRIMITIVE_ID ||
                 slot == VARYING_SLOT_VIEWPORT;
-            cntl = S_028664_OFFSET(vs_off) | S_028664_FLAT_SHADE(is_flat ? 1u : 0u);
+            cntl = S_028664_OFFSET(vs_off) | S_028664_FLAT_SHADE(is_flat && !is_per_prim ? 1u : 0u) |
+                   S_028664_PRIM_ATTR(is_per_prim ? 1u : 0u);
          } else {
             /* Unwritten varying defaults to (0, 0, 0, 1). */
             cntl = S_028664_OFFSET(32u) | S_028664_DEFAULT_VAL(1u);
@@ -630,9 +655,9 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
    out_link->num_ps_inputs = num_ps_inputs;
 
    /* GFX12 SPI_SHADER_GS_OUT_CONFIG_PS / _PS_GS (R_00B0C4 / R_00B2C4) */
-   const uint32_t vs_exp_cnt = (param_count > 0) ? (param_count - 1u) : 0u;
+   const uint32_t vs_exp_cnt = (vertex_params > 0) ? (vertex_params - 1u) : 0u;
    out_link->spi_vs_out_config = S_00B0C4_VS_EXPORT_COUNT(vs_exp_cnt) |
-                                 S_00B0C4_PRIM_EXPORT_COUNT(0u) |
+                                 S_00B0C4_PRIM_EXPORT_COUNT(prim_params) |
                                  S_00B0C4_NO_PC_EXPORT(param_count == 0 ? 1u : 0u) |
                                  S_00B0C4_NUM_INTERP(num_ps_inputs) |
                                  S_00B0C4_NUM_PRIM_INTERP(0u);

@@ -257,6 +257,40 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
    return res;
 }
 
+/* The fragment frontend cannot know which inputs a mesh shader writes per primitive. */
+static void
+mark_per_primitive_fs_inputs(nir_shader *fs_nir, uint64_t per_prim_outputs)
+{
+   nir_foreach_function_impl (impl, fs_nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_input &&
+                intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (sem.location >= 64u || !(per_prim_outputs & BITFIELD64_BIT(sem.location)))
+               continue;
+            b.cursor = nir_before_instr(instr);
+            struct _nir_load_per_primitive_input_indices idx = {};
+            idx.base = nir_intrinsic_base(intr);
+            idx.component = nir_intrinsic_component(intr);
+            idx.dest_type = nir_intrinsic_dest_type(intr);
+            idx.io_semantics = sem;
+            nir_def *v = _nir_build_load_per_primitive_input(
+                &b, intr->def.num_components, intr->def.bit_size, nir_get_io_offset_src(intr)->ssa, idx);
+            nir_def_replace(&intr->def, v);
+            changed = true;
+         }
+      }
+      nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+}
+
 GmMeshCompiledPipeline
 gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
                            nir_shader *fs_nir,
@@ -305,6 +339,8 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
       gm_mesa_cleanup_air_nir(fs_nir);
       nir_validate_shader(fs_nir, "gm_mesa_compile_mesh_gfx12: fs entry");
       lower_fs_metal_pre_link_intrinsics(fs_nir, fs_uses_barycentric);
+      nir_shader_gather_info(mesh_nir, nir_shader_get_entrypoint(mesh_nir));
+      mark_per_primitive_fs_inputs(fs_nir, mesh_nir->info.per_primitive_outputs);
       NIR_PASS(_, fs_nir, nir_lower_io_to_scalar,
                static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out),
                nullptr, nullptr);

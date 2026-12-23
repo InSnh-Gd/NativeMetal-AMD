@@ -371,6 +371,13 @@ struct AirOutputMeta {
     std::string arg_name;
 };
 
+// One user-defined mesh output (!air.mesh_vertex_data / !air.mesh_primitive_data). The set_*_data_mesh
+// intrinsics name it by position in its own list, so each list maps index -> varying location.
+struct AirMeshDataMeta {
+    std::string stage_io_tag;
+    uint32_t location = UINT32_MAX;
+};
+
 struct AirFuncConstMeta {
     uint32_t global_val_id = 0;  // The .MTL_FC_INIT_* global value ID
     std::string global_name;
@@ -401,6 +408,8 @@ struct AirEntryPointMeta {
     uint32_t mesh_max_vertices = 0;
     uint32_t mesh_max_primitives = 0;
     AirMeshTopology mesh_topology = AirMeshTopology::Unknown;
+    std::vector<AirMeshDataMeta> mesh_vertex_data;
+    std::vector<AirMeshDataMeta> mesh_primitive_data;
     uint32_t object_payload_size = 0;
     bool mesh_has_object_stage = false;
     // Post-tessellation vertex metadata (!air.patch / [[position_in_patch]] / [[patch_id]])

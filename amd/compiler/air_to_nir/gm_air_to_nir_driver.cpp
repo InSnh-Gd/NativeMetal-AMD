@@ -1616,7 +1616,82 @@ GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &compiler_opts,
     return lowerer.run();
 }
 
+bool link_fragment_inputs_by_name(const GmAirReflectionMeta &producer, GmAirNirOutput &fragment) {
+    if (!fragment.nir || fragment.nir->info.stage != MESA_SHADER_FRAGMENT) return true;
+    auto is_generic = [](uint32_t slot) { return slot >= VARYING_SLOT_VAR0 && slot <= VARYING_SLOT_VAR31; };
+
+    std::unordered_map<std::string, uint32_t> slot_by_name;
+    uint64_t used = 0;
+    for (const auto &[slot, name] : producer.output_name_by_slot) {
+        if (!is_generic(slot)) continue;
+        slot_by_name[name] = slot;
+        used |= BITFIELD64_BIT(slot);
+    }
+
+    uint64_t read = 0;
+    auto for_each_input = [&](auto &&fn) {
+        nir_foreach_function_impl(impl, fragment.nir) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                    if (intr->intrinsic != nir_intrinsic_load_input &&
+                        intr->intrinsic != nir_intrinsic_load_interpolated_input &&
+                        intr->intrinsic != nir_intrinsic_load_input_vertex)
+                        continue;
+                    if (is_generic(nir_intrinsic_io_semantics(intr).location)) fn(intr);
+                }
+            }
+        }
+    };
+    for_each_input([&](nir_intrinsic_instr *intr) {
+        read |= BITFIELD64_BIT(nir_intrinsic_io_semantics(intr).location);
+    });
+
+    uint32_t remap[64];
+    std::vector<uint32_t> unwritten;
+    for (uint32_t slot = VARYING_SLOT_VAR0; slot <= VARYING_SLOT_VAR31; ++slot) {
+        remap[slot] = slot;
+        if (!(read & BITFIELD64_BIT(slot))) continue;
+        auto name = fragment.meta.input_name_by_slot.find(slot);
+        auto match = name == fragment.meta.input_name_by_slot.end() ? slot_by_name.end()
+                                                                    : slot_by_name.find(name->second);
+        if (match != slot_by_name.end())
+            remap[slot] = match->second;
+        else
+            unwritten.push_back(slot);
+    }
+    for (uint32_t slot : unwritten) {
+        uint32_t to = slot;
+        if (used & BITFIELD64_BIT(to)) {
+            to = VARYING_SLOT_VAR0;
+            while (to <= VARYING_SLOT_VAR31 && (used & BITFIELD64_BIT(to))) ++to;
+            if (to > VARYING_SLOT_VAR31) return false;
+        }
+        used |= BITFIELD64_BIT(to);
+        remap[slot] = to;
+    }
+
+    for_each_input([&](nir_intrinsic_instr *intr) {
+        nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+        sem.location = remap[sem.location];
+        nir_intrinsic_set_io_semantics(intr, sem);
+    });
+    // Keep the metadata in step, so linking the same shader again changes nothing.
+    std::unordered_map<uint32_t, std::string> names;
+    std::unordered_map<uint32_t, uint32_t> interp;
+    for (const auto &[slot, name] : fragment.meta.input_name_by_slot)
+        if (is_generic(slot) && (read & BITFIELD64_BIT(slot))) names[remap[slot]] = name;
+    for (const auto &[slot, mode] : fragment.meta.input_interp_by_slot)
+        if (is_generic(slot) && (read & BITFIELD64_BIT(slot))) interp[remap[slot]] = mode;
+    fragment.meta.input_name_by_slot = std::move(names);
+    fragment.meta.input_interp_by_slot = std::move(interp);
+    return true;
+}
+
 #else
+
+bool link_fragment_inputs_by_name(const GmAirReflectionMeta &, GmAirNirOutput &) { return true; }
 
 GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &,
                                 const AirModule &,

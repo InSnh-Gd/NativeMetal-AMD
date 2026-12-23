@@ -16,6 +16,7 @@
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_nir_meta_compute.h"
+#include "amdgfxregs.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -261,6 +262,90 @@ int main(int argc, char **argv) {
                 if (m_out.nir) ralloc_free(m_out.nir);
                 if (f_out.nir) ralloc_free(f_out.nir);
             }
+        }
+
+        /* 2b. Per-primitive attributes and builtin mesh outputs, as Apple's compiler emits them */
+        static const char *const kMeshPairs[][2] = {{"mesh_per_prim", "frag_per_prim"},
+                                                    {"mesh_builtins", "frag_builtins"}};
+        for (const auto &names : kMeshPairs) {
+            const bool builtins = std::string(names[0]) == "mesh_builtins";
+            const std::string tag = std::string(names[0]) + " " + ftag;
+            const AirEntryPointMeta *mep = find_entry(mod, names[0]);
+            const AirEntryPointMeta *fep = find_entry(mod, names[1]);
+            check(mep && fep, ("metadata " + tag).c_str());
+            if (!mep || !fep) continue;
+            GmAirLoweringOptions lopts;
+            auto m_out = lower_air_to_nir(copts, mod, *mep, lopts);
+            auto f_out = lower_air_to_nir(copts, mod, *fep, lopts);
+            check(m_out.nir && f_out.nir, ("lower " + tag).c_str(), m_out.error_detail + f_out.error_detail);
+            if (m_out.nir && f_out.nir) {
+                check(link_fragment_inputs_by_name(m_out.meta, f_out), ("link " + tag).c_str());
+                GmMeshCompileOptions mopts;
+                mopts.family = fam;
+                auto pipe = gm_mesa_compile_mesh_gfx12(m_out.nir, f_out.nir, &rad_info, mopts);
+                check(pipe.ok, ("compile " + tag).c_str(), pipe.error);
+                const auto &io = pipe.io_link;
+                uint32_t prim_inputs = 0;
+                for (uint32_t i = 0; i < io.num_ps_inputs; ++i) {
+                    if (!G_028664_PRIM_ATTR(io.ps_input_map[i])) continue;
+                    ++prim_inputs;
+                    /* Slot 0 always belongs to a vertex attribute. */
+                    check(G_028664_OFFSET(io.ps_input_map[i]) >= 1u &&
+                              G_028664_OFFSET(io.ps_input_map[i]) < io.vs_out_count,
+                          ("per-primitive attribute offset " + tag).c_str());
+                }
+                /* The linker may pack both flat values of the builtin pair into one attribute. */
+                check(prim_inputs == 1u && G_00B0C4_PRIM_EXPORT_COUNT(io.spi_vs_out_config) == 1u &&
+                          G_00B0C4_VS_EXPORT_COUNT(io.spi_vs_out_config) == 0u && io.vs_out_count == 2u,
+                      ("per-primitive export counts " + tag).c_str());
+                check(io.spi_shader_idx_format == (builtins ? 2u : 1u),
+                      ("primitive export format " + tag).c_str());
+                check(io.vs_writes_point_size == builtins && io.clip_dist_mask == (builtins ? 0x3u : 0u) &&
+                          !io.vs_writes_layer && !io.vs_writes_viewport,
+                      ("vertex builtin exports " + tag).c_str());
+            }
+            if (m_out.nir) ralloc_free(m_out.nir);
+            if (f_out.nir) ralloc_free(f_out.nir);
+        }
+
+        /* 2c. Fragment inputs follow the producer's names, not their own order */
+        for (const char *fs_name : {"link_fs_reordered", "link_fs_unused"}) {
+            const std::string tag = std::string(fs_name) + " " + ftag;
+            const AirEntryPointMeta *vep = find_entry(mod, "link_vs");
+            const AirEntryPointMeta *fep = find_entry(mod, fs_name);
+            check(vep && fep, ("metadata " + tag).c_str());
+            if (!vep || !fep) continue;
+            GmAirLoweringOptions lopts;
+            auto v_out = lower_air_to_nir(copts, mod, *vep, lopts);
+            auto f_out = lower_air_to_nir(copts, mod, *fep, lopts);
+            check(v_out.nir && f_out.nir, ("lower " + tag).c_str(), v_out.error_detail + f_out.error_detail);
+            if (v_out.nir && f_out.nir) {
+                for (int again = 0; again < 2; ++again) {
+                    check(link_fragment_inputs_by_name(v_out.meta, f_out), ("link " + tag).c_str());
+                    uint64_t read = 0;
+                    nir_foreach_function_impl(impl, f_out.nir) {
+                        nir_foreach_block(block, impl) {
+                            nir_foreach_instr(instr, block) {
+                                if (instr->type != nir_instr_type_intrinsic) continue;
+                                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+                                if (in->intrinsic == nir_intrinsic_load_interpolated_input)
+                                    read |= BITFIELD64_BIT(nir_intrinsic_io_semantics(in).location);
+                            }
+                        }
+                    }
+                    /* The vertex shader has a, b, c in 0, 2, 3 around the explicit location 1. */
+                    const uint64_t want = std::string(fs_name) == "link_fs_unused"
+                                              ? VARYING_BIT_VAR(3)
+                                              : VARYING_BIT_VAR(0) | VARYING_BIT_VAR(3) | VARYING_BIT_VAR(4);
+                    check(read == want, ("matched locations " + tag).c_str());
+                }
+                GmGfxCompileOptions gopts;
+                gopts.family = fam;
+                auto pipe = gm_mesa_compile_graphics_gfx12(v_out.nir, f_out.nir, &rad_info, gopts);
+                check(pipe.ok, ("compile " + tag).c_str(), pipe.error);
+            }
+            if (v_out.nir) ralloc_free(v_out.nir);
+            if (f_out.nir) ralloc_free(f_out.nir);
         }
 
         /* 3. Metal 512-primitive -> GFX12 256-primitive split & limit contract */

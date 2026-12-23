@@ -984,9 +984,12 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     }
                 } else if (arg.address_space == 3) {
                     av.ptr.kind = PtrKind::ThreadgroupBuffer;
-                    if (arg.buffer_size > 0u) {
-                        av.ptr.shared_base = b_.shader->info.shared_size;
-                        b_.shader->info.shared_size = (b_.shader->info.shared_size + arg.buffer_size + 15u) & ~15u;
+                    uint32_t tg_bytes = arg.buffer_size;
+                    if (tg_bytes == 0u && arg.location_index < std::size(opts_.threadgroup_bytes))
+                        tg_bytes = opts_.threadgroup_bytes[arg.location_index];
+                    if (tg_bytes > 0u) {
+                        av.ptr.shared_base = (b_.shader->info.shared_size + 15u) & ~15u;
+                        b_.shader->info.shared_size = (av.ptr.shared_base + tg_bytes + 15u) & ~15u;
                     } else {
                         av.ptr.shared_base = 0u;
                         nir_load_const_instr *base_lc = nir_load_const_instr_create(b_.shader, 1, 32);

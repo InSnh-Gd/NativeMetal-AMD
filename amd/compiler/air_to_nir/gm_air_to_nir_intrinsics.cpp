@@ -279,11 +279,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
 
         if (starts_with(name, "air.mesh.") || starts_with(name, "air.set_mesh_") ||
-            starts_with(name, "air.set_primitive_count_mesh") ||
-            starts_with(name, "air.set_position_mesh") ||
-            starts_with(name, "air.set_vertex_data_mesh") ||
-            starts_with(name, "air.set_primitive_data_mesh") ||
-            starts_with(name, "air.set_index_mesh") ||
+            (starts_with(name, "air.set_") && contains(name, "_mesh")) ||
             starts_with(name, "air.mesh_grid_properties.") ||
             starts_with(name, "air.set_threadgroups_per_grid") ||
             starts_with(name, "air.object.")) {

@@ -154,14 +154,97 @@ entry:
   ret void
 }
 
+; Varyings that match by name only: the fragment inputs are reordered, skip members, and include one
+; the vertex shader never writes.
+define <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> @link_vs(i32 %vid) local_unnamed_addr {
+  %x = uitofp i32 %vid to float
+  %v = insertelement <4 x float> <float 0.0, float 1.0, float 2.0, float 3.0>, float %x, i32 0
+  %b = insertelement <2 x float> <float 0.0, float 7.0>, float %x, i32 0
+  %r0 = insertvalue <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> undef, <4 x float> %v, 0
+  %r1 = insertvalue <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> %r0, <4 x float> %v, 1
+  %r2 = insertvalue <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> %r1, <2 x float> %b, 2
+  %r3 = insertvalue <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> %r2, <4 x float> %v, 3
+  %r4 = insertvalue <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> %r3, <4 x float> %v, 4
+  ret <{ <4 x float>, <4 x float>, <2 x float>, <4 x float>, <4 x float> }> %r4
+}
+
+define <4 x float> @link_fs_reordered(i32 %pid, <4 x float> %c, <4 x float> %missing, <4 x float> %a) local_unnamed_addr {
+  %p = uitofp i32 %pid to float
+  %p4 = insertelement <4 x float> zeroinitializer, float %p, i32 0
+  %s0 = fadd <4 x float> %c, %p4
+  %s1 = fadd <4 x float> %s0, %missing
+  %s2 = fmul <4 x float> %s1, %a
+  ret <4 x float> %s2
+}
+
+define <4 x float> @link_fs_unused(<4 x float> %pos, <4 x float> %a, <2 x float> %b, <4 x float> %c) local_unnamed_addr {
+  ret <4 x float> %c
+}
+
+; Mesh shader as Apple's compiler emits it: vertex and primitive data are both index 0, told apart by
+; list and by user(locnN).
+define void @mesh_per_prim(ptr addrspace(7) %out, i32 %tid) local_unnamed_addr {
+  %x = uitofp i32 %tid to float
+  %v = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  call void @air.set_position_mesh(ptr addrspace(7) %out, i32 %tid, <4 x float> %v)
+  call void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) %out, i32 0, i32 %tid, <4 x float> %v)
+  call void @air.set_indices_mesh.v2i8(ptr addrspace(7) %out, i32 0, <2 x i8> <i8 0, i8 1>)
+  call void @air.set_index_mesh(ptr addrspace(7) %out, i32 2, i8 2)
+  call void @air.set_primitive_data_mesh.v4f32(ptr addrspace(7) %out, i32 0, i32 %tid, <4 x float> %v)
+  call void @air.set_primitive_count_mesh(ptr addrspace(7) %out, i32 1)
+  ret void
+}
+
+define <4 x float> @frag_per_prim(<4 x float> %v, <4 x float> %p) local_unnamed_addr {
+  %s = fadd <4 x float> %v, %p
+  ret <4 x float> %s
+}
+
+define void @mesh_builtins(ptr addrspace(7) %out, i32 %tid) local_unnamed_addr {
+  %cull = icmp eq i32 %tid, 3
+  call void @air.set_position_mesh(ptr addrspace(7) %out, i32 %tid, <4 x float> zeroinitializer)
+  call void @air.set_point_size_mesh(ptr addrspace(7) %out, i32 %tid, float 2.0)
+  call void @air.set_clip_distance_mesh(ptr addrspace(7) %out, i32 0, i32 %tid, float 1.0)
+  call void @air.set_clip_distance_mesh(ptr addrspace(7) %out, i32 1, i32 %tid, float 2.0)
+  call void @air.set_index_mesh(ptr addrspace(7) %out, i32 %tid, i8 0)
+  call void @air.set_primitive_id_mesh(ptr addrspace(7) %out, i32 %tid, i32 %tid)
+  call void @air.set_render_target_array_index_mesh.i32(ptr addrspace(7) %out, i32 %tid, i32 1)
+  call void @air.set_viewport_array_index_mesh.i32(ptr addrspace(7) %out, i32 %tid, i32 0)
+  call void @air.set_primitive_culled_mesh(ptr addrspace(7) %out, i32 %tid, i1 %cull)
+  call void @air.set_primitive_data_mesh.i32(ptr addrspace(7) %out, i32 0, i32 %tid, i32 %tid)
+  call void @air.set_primitive_count_mesh(ptr addrspace(7) %out, i32 8)
+  ret void
+}
+
+define <4 x float> @frag_builtins(i32 %k, i32 %pid) local_unnamed_addr {
+  %s = add i32 %k, %pid
+  %f = uitofp i32 %s to float
+  %r = insertelement <4 x float> zeroinitializer, float %f, i32 0
+  ret <4 x float> %r
+}
+
+declare void @air.set_position_mesh(ptr addrspace(7), i32, <4 x float>)
+declare void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7), i32, i32, <4 x float>)
+declare void @air.set_primitive_data_mesh.v4f32(ptr addrspace(7), i32, i32, <4 x float>)
+declare void @air.set_primitive_data_mesh.i32(ptr addrspace(7), i32, i32, i32)
+declare void @air.set_index_mesh(ptr addrspace(7), i32, i8)
+declare void @air.set_indices_mesh.v2i8(ptr addrspace(7), i32, <2 x i8>)
+declare void @air.set_primitive_count_mesh(ptr addrspace(7), i32)
+declare void @air.set_point_size_mesh(ptr addrspace(7), i32, float)
+declare void @air.set_clip_distance_mesh(ptr addrspace(7), i32, i32, float)
+declare void @air.set_primitive_id_mesh(ptr addrspace(7), i32, i32)
+declare void @air.set_render_target_array_index_mesh.i32(ptr addrspace(7), i32, i32)
+declare void @air.set_viewport_array_index_mesh.i32(ptr addrspace(7), i32, i32)
+declare void @air.set_primitive_culled_mesh(ptr addrspace(7), i32, i1)
+
 !air.version = !{!0}
 !air.language_version = !{!1}
 !air.kernel = !{!80, !90}
 !air.object = !{!10}
-!air.mesh = !{!20, !30}
-!air.vertex = !{!40, !50}
+!air.mesh = !{!20, !30, !230, !250}
+!air.vertex = !{!40, !50, !200}
 !air.tile = !{!60}
-!air.fragment = !{!70}
+!air.fragment = !{!70, !210, !220, !240, !260}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -240,3 +323,52 @@ entry:
 !86 = !{!"air.reqd_workgroup_size", i32 16, i32 16, i32 1}
 
 !90 = !{ptr @compute_implicit_imageblock_bad_slice, !81, !82, !86}
+
+!200 = !{ptr @link_vs, !201, !207}
+!201 = !{!42, !202, !203, !204, !205}
+!202 = !{!"air.vertex_output", !"generated(1aDv4_f)", !"air.arg_type_name", !"float4"}
+!203 = !{!"air.vertex_output", !"generated(1bDv2_f)", !"air.arg_type_name", !"float2"}
+!204 = !{!"air.vertex_output", !"generated(1cDv4_f)", !"air.arg_type_name", !"float4"}
+!205 = !{!"air.vertex_output", !"user(locn1)", !"air.arg_type_name", !"float4"}
+!207 = !{!208}
+!208 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+
+!210 = !{ptr @link_fs_reordered, !71, !211}
+!211 = !{!212, !213, !214, !215}
+!212 = !{i32 0, !"air.primitive_id", !"air.arg_type_name", !"uint"}
+!213 = !{i32 1, !"air.fragment_input", !"generated(1cDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+!214 = !{i32 2, !"air.fragment_input", !"generated(7missingDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+!215 = !{i32 3, !"air.fragment_input", !"generated(1aDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+
+!220 = !{ptr @link_fs_unused, !71, !221}
+!221 = !{!222, !223, !224, !225}
+!222 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_unused"}
+!223 = !{i32 1, !"air.fragment_input", !"generated(1aDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_unused"}
+!224 = !{i32 2, !"air.fragment_input", !"generated(1bDv2_f)", !"air.flat", !"air.arg_type_name", !"float2", !"air.arg_unused"}
+!225 = !{i32 3, !"air.fragment_input", !"generated(1cDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+
+!230 = !{ptr @mesh_per_prim, !11, !231}
+!231 = !{!232, !238}
+!232 = !{i32 0, !"air.mesh", !233, !"air.arg_type_name", !"mesh<VertOut, PrimOut, 4, 2, triangle>"}
+!233 = !{!"air.mesh_type_info", !234, !236, i32 4, i32 2, !"air.triangle"}
+!234 = !{!42, !235}
+!235 = !{!"air.mesh_vertex_data", i32 0, !"user(locn0)", !"air.arg_type_name", !"float4"}
+!236 = !{!237}
+!237 = !{!"air.mesh_primitive_data", i32 0, !"user(locn1)", !"air.arg_type_name", !"float4"}
+!238 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}
+!240 = !{ptr @frag_per_prim, !71, !241}
+!241 = !{!242, !243}
+!242 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+!243 = !{i32 1, !"air.fragment_input", !"user(locn1)", !"air.flat", !"air.arg_type_name", !"float4"}
+
+!250 = !{ptr @mesh_builtins, !11, !251}
+!251 = !{!252, !238}
+!252 = !{i32 0, !"air.mesh", !253, !"air.arg_type_name", !"mesh<V, P, 8, 8, point>"}
+!253 = !{!"air.mesh_type_info", !254, !255, i32 8, i32 8, !"air.point"}
+!254 = !{!42}
+!255 = !{!256}
+!256 = !{!"air.mesh_primitive_data", i32 0, !"generated(1kj)", !"air.arg_type_name", !"uint"}
+!260 = !{ptr @frag_builtins, !71, !261}
+!261 = !{!262, !263}
+!262 = !{i32 0, !"air.fragment_input", !"generated(1kj)", !"air.flat", !"air.arg_type_name", !"uint"}
+!263 = !{i32 1, !"air.primitive_id", !"air.arg_type_name", !"uint"}

@@ -243,6 +243,7 @@ struct GmGfxIoLinkInfo {
    uint32_t spi_ps_input_addr = 0;
    uint32_t spi_ps_in_control = 0;
    uint32_t spi_interp_control_0 = 0;
+   uint32_t spi_shader_idx_format = 1; /* 1COMP; 2COMP when a mesh writes layer/viewport per primitive */
    uint32_t spi_shader_pos_format = 0;
    uint32_t spi_shader_z_format = 0;
    uint32_t spi_shader_col_format = 0;
@@ -250,7 +251,7 @@ struct GmGfxIoLinkInfo {
    uint32_t pa_cl_vs_out_cntl = 0;
    uint32_t db_shader_control = 0;
 
-   uint32_t vs_out_count = 0;
+   uint32_t vs_out_count = 0; /* attribute ring slots per vertex/primitive, including the reserved one */
    uint32_t num_ps_inputs = 0;
    uint32_t ps_input_map[kGmGfx12MaxPsInputs] = {};
    uint8_t vs_output_param_offset[NUM_TOTAL_VARYING_SLOTS] = {};
