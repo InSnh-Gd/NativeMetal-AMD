@@ -172,6 +172,93 @@ test_air_kernels_for_family(enum radeon_family family,
    run_one("simd_matrix_8x8_f16_kernel", "v_wmma_f32_16x16x16_f16", true, false); /* GARNET_NO_SIMD_WMMA */
    run_one("simd_matrix_8x8_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true, true);
    run_one("simd_matrix_8x8_i8_kernel", "v_wmma_i32_16x16x16_iu8", true, true);
+   run_one("gemm_fp16_sg_loop_kernel", "v_wmma_f32_16x16x16_f16", true, true);
+   {
+      auto count_substr = [](const std::string &hay, const char *needle) -> size_t {
+         size_t cnt = 0, pos = 0;
+         const size_t nlen = std::strlen(needle);
+         while ((pos = hay.find(needle, pos)) != std::string::npos) {
+            ++cnt;
+            pos += nlen;
+         }
+         return cnt;
+      };
+      /* Loop-accumulated 4-accumulator WMMA GEMM must emit >= 4 v_wmma_f32_16x16x16_f16. */
+      const auto *sge = find_entry(entries, "gemm_fp16_sg_loop_kernel");
+      CHECK(sge != nullptr, "gemm_fp16_sg_loop_kernel");
+      auto sgr = compile_air_kernel(family, mod, *sge, true);
+      CHECK(sgr.ok && sgr.wave_size == 32, "gemm_fp16_sg_loop_kernel wave32 ok");
+      CHECK(count_substr(sgr.disasm, "v_wmma_f32_16x16x16_f16") >= 4u,
+            "gemm_fp16_sg_loop_kernel must emit >= 4 v_wmma_f32_16x16x16_f16");
+      ++g_pass;
+
+      /* Real Apple AIR 3-<2 x i64> (bounds, strides, origin) ABI regression check:
+       * bounds=<64,8> must NOT shift offsets by +8*64+64 (+576 elements = +1152B/+2304B). */
+      const auto *aae = find_entry(entries, "simd_matrix_8x8_apple_abi_kernel");
+      CHECK(aae != nullptr, "simd_matrix_8x8_apple_abi_kernel");
+      auto aar = compile_air_kernel(family, mod, *aae, true);
+      CHECK(aar.ok && aar.wave_size == 32 &&
+                aar.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
+            "simd_matrix_8x8_apple_abi_kernel must compile to Wave32 WMMA");
+      CHECK(aar.disasm.find("offset:1152") == std::string::npos &&
+                aar.disasm.find("offset:2304") == std::string::npos &&
+                aar.disasm.find("0x480") == std::string::npos &&
+                aar.disasm.find("0x900") == std::string::npos,
+            "Apple AIR 3-vec2 bounds=<64,8> must NOT be added as origin offset");
+      std::printf("  [PASS] [%s] simd_matrix_8x8_apple_abi_kernel (wave=%u vgpr=%u code_dw=%zu)\n",
+                  fam_name, aar.wave_size, aar.config.num_vgprs, aar.code.size());
+      ++g_pass;
+
+      /* Negative fail-closed cmat PHI test: non-zero non-cmat value into cmat PHI must fail. */
+      const auto *bpe = find_entry(entries, "simd_matrix_8x8_bad_phi_kernel");
+      CHECK(bpe != nullptr, "simd_matrix_8x8_bad_phi_kernel");
+      auto bpr = compile_air_kernel(family, mod, *bpe, true);
+      CHECK(!bpr.ok && bpr.error.find("cmat") != std::string::npos,
+            "non-cmat incoming into simdgroup_matrix PHI must fail closed");
+      ++g_pass;
+
+      /* Tiled FP32 GEMM (for k = 0..15 over LDS): inner loop must unroll by default,
+       * respect GARNET_NO_LOOP_UNROLL=1 kill-switch, keep default Wave64, and honor GARNET_CS_WAVE_SIZE=32. */
+      const auto *ge = find_entry(entries, "gemm_fp32_tiled_kernel");
+      CHECK(ge != nullptr, "gemm_fp32_tiled_kernel");
+      unsetenv("GARNET_NO_LOOP_UNROLL");
+      unsetenv("GARNET_CS_WAVE_SIZE");
+      auto gr_unroll = compile_air_kernel(family, mod, *ge, true);
+      CHECK(gr_unroll.ok && !gr_unroll.code.empty(), "gemm_fp32_tiled_kernel unrolled compile ok");
+      CHECK(gr_unroll.wave_size == 64, "gemm_fp32_tiled_kernel default must stay Wave64");
+      const size_t fma_unroll =
+          count_substr(gr_unroll.disasm, "v_fmac_f32") + count_substr(gr_unroll.disasm, "v_fma_f32");
+      const size_t ds128_unroll = count_substr(gr_unroll.disasm, "ds_load_b128") +
+                                  count_substr(gr_unroll.disasm, "ds_read_b128");
+      std::printf("  [INFO] [%s] gemm_fp32_tiled_kernel unrolled (wave=%u vgpr=%u sgpr=%u lds=%u code_dw=%zu fma=%zu ds128=%zu)\n",
+                  fam_name, gr_unroll.wave_size, gr_unroll.config.num_vgprs, gr_unroll.config.num_sgprs,
+                  gr_unroll.config.lds_size, gr_unroll.code.size(), fma_unroll, ds128_unroll);
+      /* k=0 folds 0.0 + a*b to v_mul_f32, leaving 15 FMAs for k=1..15. */
+      CHECK(fma_unroll >= 15u, "gemm_fp32_tiled_kernel inner k=0..15 loop must unroll (>=15 FMAs)");
+      CHECK(ds128_unroll >= 4u, "gemm_fp32_tiled_kernel unrolled LDS loads must coalesce to ds_load_b128");
+      ++g_pass;
+
+      setenv("GARNET_CS_WAVE_SIZE", "32", 1);
+      auto gr_w32 = compile_air_kernel(family, mod, *ge, true);
+      unsetenv("GARNET_CS_WAVE_SIZE");
+      CHECK(gr_w32.ok && gr_w32.wave_size == 32, "GARNET_CS_WAVE_SIZE=32 must select Wave32");
+      std::printf("  [PASS] [%s] gemm_fp32_tiled_kernel wave32 override (wave=%u vgpr=%u sgpr=%u code_dw=%zu)\n",
+                  fam_name, gr_w32.wave_size, gr_w32.config.num_vgprs, gr_w32.config.num_sgprs,
+                  gr_w32.code.size());
+      ++g_pass;
+
+      setenv("GARNET_NO_LOOP_UNROLL", "1", 1);
+      auto gr_nounroll = compile_air_kernel(family, mod, *ge, true);
+      unsetenv("GARNET_NO_LOOP_UNROLL");
+      CHECK(gr_nounroll.ok && !gr_nounroll.code.empty(), "GARNET_NO_LOOP_UNROLL=1 compile ok");
+      const size_t fma_nounroll =
+          count_substr(gr_nounroll.disasm, "v_fmac_f32") + count_substr(gr_nounroll.disasm, "v_fma_f32");
+      CHECK(fma_nounroll < 16u, "GARNET_NO_LOOP_UNROLL=1 must keep inner loop un-unrolled");
+      std::printf("  [PASS] [%s] gemm_fp32_tiled_kernel no-unroll (wave=%u vgpr=%u sgpr=%u code_dw=%zu fma=%zu)\n",
+                  fam_name, gr_nounroll.wave_size, gr_nounroll.config.num_vgprs, gr_nounroll.config.num_sgprs,
+                  gr_nounroll.code.size(), fma_nounroll);
+      ++g_pass;
+   }
    run_one("mtl4_tensor_rw_kernel", nullptr, false);
    run_one("mtl4_tensor_matmul2d_f16_kernel", "v_wmma_f32_16x16x16_f16", true);
    run_one("mtl4_tensor_matmul2d_bf16_kernel", "v_wmma_f32_16x16x16_bf16", true);

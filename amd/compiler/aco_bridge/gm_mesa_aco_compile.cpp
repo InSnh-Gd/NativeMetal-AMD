@@ -403,6 +403,48 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
+   /* Bounded NIR loop optimization & unrolling (matches RADV max_unroll_iterations=32)
+    * BEFORE load/store vectorization and GFX12 ds_read_b128 coalescing.
+    * Skip hand-tuned internal meta shaders (which manage their own VGPR/unroll budgets).
+    * Triage kill-switch: GARNET_NO_LOOP_UNROLL=1 disables loop unrolling. */
+   const char *no_unroll_env = std::getenv("GARNET_NO_LOOP_UNROLL");
+   const bool allow_loop_unroll =
+       !nir->info.internal && !(no_unroll_env && std::strcmp(no_unroll_env, "1") == 0);
+   if (allow_loop_unroll && nir->options && nir->options->max_unroll_iterations > 0) {
+      nir_opt_peephole_select_options peephole_opts = {};
+      peephole_opts.limit = 8;
+      peephole_opts.indirect_load_ok = true;
+      peephole_opts.expensive_alu_ok = true;
+      peephole_opts.discard_ok = true;
+      bool loop_progress = true;
+      for (int iter = 0; loop_progress && iter < 8; ++iter) {
+         loop_progress = false;
+         NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+         NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
+         NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
+         NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
+         NIR_PASS(loop_progress, nir, nir_opt_algebraic);
+         NIR_PASS(loop_progress, nir, nir_opt_phi_to_bool);
+         NIR_PASS(loop_progress, nir, nir_opt_dead_cf);
+         NIR_PASS(loop_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+         NIR_PASS(loop_progress, nir, nir_opt_loop);
+         NIR_PASS(loop_progress, nir, nir_opt_cse);
+         NIR_PASS(loop_progress, nir, nir_opt_dce);
+         bool unrolled = false;
+         NIR_PASS(unrolled, nir, nir_opt_loop_unroll);
+         if (unrolled) {
+            loop_progress = true;
+            NIR_PASS(_, nir, nir_opt_remove_phis);
+            NIR_PASS(_, nir, nir_opt_dead_cf);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+      NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   }
+
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
 

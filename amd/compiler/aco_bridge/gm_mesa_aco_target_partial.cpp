@@ -27,6 +27,12 @@ gm_mesa_init_gfx12_target(enum radeon_family family,
 
    std::memset(out_nir_opts, 0, sizeof(*out_nir_opts));
    ac_nir_set_options(&out_rad_info->compiler_info, false, out_nir_opts);
+   /* Match RADV GFX12 loop unroll limits so fixed-trip LDS/GEMM loops unroll
+    * before load/store vectorization and ds_read_b128 coalescing. */
+   if (out_nir_opts->max_unroll_iterations < 32)
+      out_nir_opts->max_unroll_iterations = 32;
+   if (out_nir_opts->max_unroll_iterations_aggressive < 128)
+      out_nir_opts->max_unroll_iterations_aggressive = 128;
    return true;
 }
 
@@ -68,6 +74,17 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
       nir->info.min_subgroup_size = 32;
       nir->info.max_subgroup_size = 64;
       nir->info.api_subgroup_size = 0;
+      if (const char *env = std::getenv("GARNET_CS_WAVE_SIZE")) {
+         if (std::strcmp(env, "32") == 0) {
+            nir->info.min_subgroup_size = 32;
+            nir->info.max_subgroup_size = 32;
+            nir->info.api_subgroup_size = 32;
+         } else if (std::strcmp(env, "64") == 0) {
+            nir->info.min_subgroup_size = 64;
+            nir->info.max_subgroup_size = 64;
+            nir->info.api_subgroup_size = 64;
+         }
+      }
    }
 
    ac_nir_subgroup_size_options wave_opts = {};

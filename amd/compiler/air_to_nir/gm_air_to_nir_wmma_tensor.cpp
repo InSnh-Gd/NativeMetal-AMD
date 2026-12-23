@@ -386,58 +386,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
             };
 
             auto emit_quad0_load_to_cmat = [&](const AirVal &v, enum glsl_cmat_use use) -> nir_variable * {
-                if (v.cmat_var && v.cmat_use == use)
-                    return v.cmat_var;
-                if (!v.cmat_deferred_load)
-                    return v.cmat_var;
-
-                const unsigned eb = cmat_elem_bytes(v.cmat_elem);
-                const unsigned ebits = eb * 8u;
-                nir_def *lds_base = ensure_cmat8_lds_slot_off();
-                emit_zero_staging_16x16(lds_base, eb);
-
-                nir_def *lane = nir_load_subgroup_invocation(&b_);
-                nir_def *stride = v.cmat_load_stride ? as_u32(v.cmat_load_stride) : nir_imm_int(&b_, 8);
-                nir_def *ox = v.cmat_origin_x ? as_u32(v.cmat_origin_x) : nir_imm_int(&b_, 0);
-                nir_def *oy = v.cmat_origin_y ? as_u32(v.cmat_origin_y) : nir_imm_int(&b_, 0);
-
-                const bool is_tg = (v.ptr.kind == PtrKind::ThreadgroupBuffer);
-                nir_def *base_va = is_tg ? nullptr : materialize_buffer_va(v.ptr);
-                nir_def *tg_base = is_tg ? (v.ptr.byte_offset ? as_u32(v.ptr.byte_offset) : nir_imm_int(&b_, 0)) : nullptr;
-                if (!is_tg && !base_va)
-                    return nullptr;
-
-                /* 32 lanes x 2 elements = exact 64 elements of the 8x8 quadrant (zero OOB!). */
-                for (unsigned iter = 0; iter < 2u; ++iter) {
-                    nir_def *idx = nir_iadd_imm(&b_, lane, static_cast<int>(iter * 32u));
-                    nir_def *row = nir_ushr_imm(&b_, idx, 3u);
-                    nir_def *col = nir_iand_imm(&b_, idx, 7u);
-                    nir_def *src_r = v.cmat_transpose ? col : row;
-                    nir_def *src_c = v.cmat_transpose ? row : col;
-                    nir_def *elem_off = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, oy, src_r), stride),
-                                                 nir_iadd(&b_, ox, src_c));
-                    nir_def *byte_off = nir_imul_imm(&b_, elem_off, static_cast<int>(eb));
-                    nir_def *val = nullptr;
-                    if (is_tg) {
-                        val = nir_load_shared(&b_, 1, ebits, nir_iadd(&b_, tg_base, byte_off), .align_mul = eb);
-                    } else {
-                        nir_def *addr = nir_iadd(&b_, base_va, nir_u2u64(&b_, byte_off));
-                        val = nir_load_global(&b_, 1, ebits, addr, .align_mul = eb);
-                    }
-                    nir_def *dst_elem = nir_iadd(&b_, nir_ishl_imm(&b_, row, 4u), col);
-                    nir_def *dst_off = nir_iadd(&b_, lds_base, nir_imul_imm(&b_, dst_elem, static_cast<int>(eb)));
-                    nir_store_shared(&b_, val, dst_off, .write_mask = 1, .align_mul = eb);
-                }
-                emit_subgroup_shared_barrier();
-
-                nir_variable *var = make_cmat_var(v.cmat_elem, use, "air_cmat8_load");
-                nir_deref_instr *dst_deref = nir_build_deref_var(&b_, var);
-                nir_deref_instr *src_ptr = nir_build_deref_cast(
-                    &b_, lds_base, nir_var_mem_shared, glsl_scalar_type(v.cmat_elem), eb);
-                nir_cmat_load(&b_, &dst_deref->def, &src_ptr->def, nir_imm_int(&b_, 16),
-                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-                emit_subgroup_shared_barrier();
-                return var;
+                return materialize_cmat8_quad0_load(v, use);
             };
 
             if ((starts_with(op, "air.simdgroup_matrix_8x8_init_filled.") ||
@@ -507,27 +456,42 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 enum glsl_base_type elem = parse_cmat_elem(op, "air.simdgroup_matrix_8x8_load.", is_signed);
                 if (elem == GLSL_TYPE_ERROR)
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
+                const bool apple_vec2_abi =
+                    (args.size() >= 4 && args[3].ssa && args[3].ssa->num_components >= 2);
                 nir_def *stride = nir_imm_int(&b_, 8);
-                if (args[2].ssa) {
-                    nir_def *s1 = (args[2].ssa->num_components >= 2)
-                                      ? nir_channel(&b_, args[2].ssa, 1)
-                                      : args[2].ssa;
-                    stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
-                }
+                nir_def *col_stride = nullptr;
                 bool transpose = false;
-                if (args.size() >= 4 && args[3].ssa) {
-                    bool tb = false;
-                    if (eval_const_bool(args[3].ssa, tb))
-                        transpose = tb;
-                }
                 nir_def *ox = nullptr, *oy = nullptr;
-                if (args.size() >= 2 && args[1].ssa) {
-                    if (args[1].ssa->num_components >= 2) {
-                        ox = as_u32(nir_channel(&b_, args[1].ssa, 0));
-                        oy = as_u32(nir_channel(&b_, args[1].ssa, 1));
-                    } else {
-                        ox = as_u32(args[1].ssa);
-                        oy = nir_imm_int(&b_, 0);
+                if (apple_vec2_abi) {
+                    /* Real Apple AIR: (ptr, bounds <2xi64>, strides <2xi64>={col,row}, origin <2xi64>). */
+                    if (args[2].ssa) {
+                        col_stride = as_u32(nir_channel(&b_, args[2].ssa, 0));
+                        stride = (args[2].ssa->num_components >= 2)
+                                     ? as_u32(nir_channel(&b_, args[2].ssa, 1))
+                                     : as_u32(args[2].ssa);
+                    }
+                    ox = as_u32(nir_channel(&b_, args[3].ssa, 0));
+                    oy = as_u32(nir_channel(&b_, args[3].ssa, 1));
+                } else {
+                    if (args[2].ssa) {
+                        nir_def *s1 = (args[2].ssa->num_components >= 2)
+                                          ? nir_channel(&b_, args[2].ssa, 1)
+                                          : args[2].ssa;
+                        stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
+                    }
+                    if (args.size() >= 4 && args[3].ssa) {
+                        bool tb = false;
+                        if (eval_const_bool(args[3].ssa, tb))
+                            transpose = tb;
+                    }
+                    if (args.size() >= 2 && args[1].ssa) {
+                        if (args[1].ssa->num_components >= 2) {
+                            ox = as_u32(nir_channel(&b_, args[1].ssa, 0));
+                            oy = as_u32(nir_channel(&b_, args[1].ssa, 1));
+                        } else {
+                            ox = as_u32(args[1].ssa);
+                            oy = nir_imm_int(&b_, 0);
+                        }
                     }
                 }
                 out.is_cmat = true;
@@ -537,6 +501,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 out.ptr = args[0].ptr;
                 out.cmat_elem = elem;
                 out.cmat_load_stride = stride;
+                out.cmat_load_col_stride = col_stride;
                 out.cmat_origin_x = ox;
                 out.cmat_origin_y = oy;
                 return true;
@@ -546,7 +511,26 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                  starts_with(op, "air.simdgroup_matrix_8x8_multiply.")) &&
                 args.size() >= 2 && args[0].is_cmat && args[1].is_cmat) {
                 const bool has_acc = starts_with(op, "air.simdgroup_matrix_8x8_multiply_accumulate.");
-                if (has_acc && (args.size() < 3 || !args[2].is_cmat))
+                bool acc_is_zero_const = false;
+                if (has_acc && args.size() >= 3 && !args[2].is_cmat) {
+                    auto is_zero_acc = [](auto &self, const AirVal &v) -> bool {
+                        if (v.is_ptr) return false;
+                        if (v.is_agg) {
+                            for (const auto &ch : v.agg) {
+                                if (!self(self, ch)) return false;
+                            }
+                            return true;
+                        }
+                        if (!v.ssa) return true;
+                        for (unsigned c = 0; c < v.ssa->num_components; ++c) {
+                            uint64_t cv = 0;
+                            if (!eval_const_u64(v.ssa, cv, c) || cv != 0ull) return false;
+                        }
+                        return true;
+                    };
+                    acc_is_zero_const = is_zero_acc(is_zero_acc, args[2]);
+                }
+                if (has_acc && (args.size() < 3 || (!args[2].is_cmat && !acc_is_zero_const)))
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
                 nir_variable *va_mat = emit_quad0_load_to_cmat(args[0], GLSL_CMAT_USE_A);
                 nir_variable *vb_mat = emit_quad0_load_to_cmat(args[1], GLSL_CMAT_USE_B);
@@ -555,10 +539,10 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                                           : "air.simdgroup_matrix_8x8_multiply.";
                 enum glsl_base_type acc_elem = parse_cmat_elem(op, pfx, is_signed);
                 if (acc_elem == GLSL_TYPE_ERROR)
-                    acc_elem = has_acc ? args[2].cmat_elem : GLSL_TYPE_FLOAT;
+                    acc_elem = (has_acc && args[2].is_cmat) ? args[2].cmat_elem : GLSL_TYPE_FLOAT;
 
                 nir_variable *vc_mat = nullptr;
-                if (has_acc) {
+                if (has_acc && args[2].is_cmat) {
                     vc_mat = emit_quad0_load_to_cmat(args[2], GLSL_CMAT_USE_ACCUMULATOR);
                 } else {
                     vc_mat = make_cmat_var(acc_elem, GLSL_CMAT_USE_ACCUMULATOR, "air_cmat8_zero_acc");
@@ -599,28 +583,46 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                 if (!is_tg && !base_va)
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
 
+                const bool apple_vec2_abi =
+                    (args.size() >= 5 && args[4].ssa && args[4].ssa->num_components >= 2);
                 nir_def *stride = nir_imm_int(&b_, 8);
-                if (args[3].ssa) {
-                    nir_def *s1 = (args[3].ssa->num_components >= 2)
-                                      ? nir_channel(&b_, args[3].ssa, 1)
-                                      : args[3].ssa;
-                    stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
-                }
+                nir_def *col_stride = nullptr;
                 bool transpose = false;
-                if (args.size() >= 5 && args[4].ssa) {
-                    bool tb = false;
-                    if (eval_const_bool(args[4].ssa, tb))
-                        transpose = tb;
-                }
                 nir_def *ox = nir_imm_int(&b_, 0), *oy = nir_imm_int(&b_, 0);
-                if (args[2].ssa) {
-                    if (args[2].ssa->num_components >= 2) {
-                        ox = as_u32(nir_channel(&b_, args[2].ssa, 0));
-                        oy = as_u32(nir_channel(&b_, args[2].ssa, 1));
-                    } else {
-                        ox = as_u32(args[2].ssa);
+                if (apple_vec2_abi) {
+                    /* Real Apple AIR: (cmat, ptr, bounds <2xi64>, strides <2xi64>={col,row}, origin <2xi64>). */
+                    if (args[3].ssa) {
+                        col_stride = as_u32(nir_channel(&b_, args[3].ssa, 0));
+                        stride = (args[3].ssa->num_components >= 2)
+                                     ? as_u32(nir_channel(&b_, args[3].ssa, 1))
+                                     : as_u32(args[3].ssa);
+                    }
+                    ox = as_u32(nir_channel(&b_, args[4].ssa, 0));
+                    oy = as_u32(nir_channel(&b_, args[4].ssa, 1));
+                } else {
+                    if (args[3].ssa) {
+                        nir_def *s1 = (args[3].ssa->num_components >= 2)
+                                          ? nir_channel(&b_, args[3].ssa, 1)
+                                          : args[3].ssa;
+                        stride = (s1->bit_size == 32) ? s1 : nir_u2u32(&b_, s1);
+                    }
+                    if (args.size() >= 5 && args[4].ssa) {
+                        bool tb = false;
+                        if (eval_const_bool(args[4].ssa, tb))
+                            transpose = tb;
+                    }
+                    if (args[2].ssa) {
+                        if (args[2].ssa->num_components >= 2) {
+                            ox = as_u32(nir_channel(&b_, args[2].ssa, 0));
+                            oy = as_u32(nir_channel(&b_, args[2].ssa, 1));
+                        } else {
+                            ox = as_u32(args[2].ssa);
+                        }
                     }
                 }
+                uint64_t cs_const = 0;
+                const bool mul_col_stride =
+                    (col_stride != nullptr) && !(eval_const_u64(col_stride, cs_const) && cs_const == 1ull);
 
                 const unsigned eb = cmat_elem_bytes(args[0].cmat_elem);
                 const unsigned ebits = eb * 8u;
@@ -642,8 +644,12 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
                     nir_def *val = nir_load_shared(&b_, 1, ebits, src_off, .align_mul = eb);
                     nir_def *dst_r = transpose ? col : row;
                     nir_def *dst_c = transpose ? row : col;
+                    nir_def *col_term = nir_iadd(&b_, ox, dst_c);
+                    if (mul_col_stride) {
+                        col_term = nir_imul(&b_, col_term, col_stride);
+                    }
                     nir_def *elem_off = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, oy, dst_r), stride),
-                                                 nir_iadd(&b_, ox, dst_c));
+                                                 col_term);
                     nir_def *byte_off = nir_imul_imm(&b_, elem_off, static_cast<int>(eb));
                     if (is_tg) {
                         nir_store_shared(&b_, val, nir_iadd(&b_, tg_base, byte_off), .write_mask = 1, .align_mul = eb);
@@ -1337,6 +1343,102 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
         }
 
     return true;
+}
+
+nir_variable *AirToNirLowerer::materialize_cmat8_quad0_load(const AirVal &v, enum glsl_cmat_use use) {
+    if (v.cmat_var) {
+        return (v.cmat_use == use) ? v.cmat_var : nullptr;
+    }
+    if (!v.cmat_deferred_load) {
+        return nullptr;
+    }
+
+    unsigned eb = 4u;
+    if (v.cmat_elem == GLSL_TYPE_INT8 || v.cmat_elem == GLSL_TYPE_UINT8) eb = 1u;
+    else if (v.cmat_elem == GLSL_TYPE_FLOAT16 || v.cmat_elem == GLSL_TYPE_BFLOAT16) eb = 2u;
+    const unsigned ebits = eb * 8u;
+
+    if (cmat8_lds_base_ == UINT32_MAX) {
+        const uint32_t aligned = (b_.shader->info.shared_size + 63u) & ~63u;
+        cmat8_lds_base_ = aligned;
+        b_.shader->info.shared_size = aligned + 8192u;
+    }
+    nir_def *sg_id = nir_iand_imm(&b_, nir_load_subgroup_id(&b_), 7u);
+    nir_def *lds_base = nir_iadd_imm(&b_, nir_ishl_imm(&b_, sg_id, 10u), static_cast<int>(cmat8_lds_base_));
+
+    nir_def *lane = nir_load_subgroup_invocation(&b_);
+    const unsigned total_u32 = (16u * 16u * eb) / 4u;
+    const unsigned iters = (total_u32 + 31u) / 32u;
+    for (unsigned k = 0; k < iters; ++k) {
+        nir_def *widx = nir_iadd_imm(&b_, lane, static_cast<int>(k * 32u));
+        nir_def *boff = nir_iadd(&b_, lds_base, nir_ishl_imm(&b_, widx, 2u));
+        nir_store_shared(&b_, nir_imm_int(&b_, 0), boff, .write_mask = 1, .align_mul = 4);
+    }
+
+    nir_def *stride = v.cmat_load_stride ? as_u32(v.cmat_load_stride) : nir_imm_int(&b_, 8);
+    nir_def *ox = v.cmat_origin_x ? as_u32(v.cmat_origin_x) : nir_imm_int(&b_, 0);
+    nir_def *oy = v.cmat_origin_y ? as_u32(v.cmat_origin_y) : nir_imm_int(&b_, 0);
+
+    const bool is_tg = (v.ptr.kind == PtrKind::ThreadgroupBuffer);
+    nir_def *base_va = is_tg ? nullptr : materialize_buffer_va(v.ptr);
+    nir_def *tg_base = is_tg ? (v.ptr.byte_offset ? as_u32(v.ptr.byte_offset) : nir_imm_int(&b_, 0)) : nullptr;
+    if (!is_tg && !base_va)
+        return nullptr;
+
+    nir_def *col_stride = v.cmat_load_col_stride ? as_u32(v.cmat_load_col_stride) : nullptr;
+    uint64_t cs_const = 0;
+    const bool mul_col_stride =
+        (col_stride != nullptr) && !(eval_const_u64(col_stride, cs_const) && cs_const == 1ull);
+
+    for (unsigned iter = 0; iter < 2u; ++iter) {
+        nir_def *idx = nir_iadd_imm(&b_, lane, static_cast<int>(iter * 32u));
+        nir_def *row = nir_ushr_imm(&b_, idx, 3u);
+        nir_def *col = nir_iand_imm(&b_, idx, 7u);
+        nir_def *src_r = v.cmat_transpose ? col : row;
+        nir_def *src_c = v.cmat_transpose ? row : col;
+        nir_def *col_term = nir_iadd(&b_, ox, src_c);
+        if (mul_col_stride) {
+            col_term = nir_imul(&b_, col_term, col_stride);
+        }
+        nir_def *elem_off = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, oy, src_r), stride),
+                                     col_term);
+        nir_def *byte_off = nir_imul_imm(&b_, elem_off, static_cast<int>(eb));
+        nir_def *val = nullptr;
+        if (is_tg) {
+            val = nir_load_shared(&b_, 1, ebits, nir_iadd(&b_, tg_base, byte_off), .align_mul = eb);
+        } else {
+            nir_def *addr = nir_iadd(&b_, base_va, nir_u2u64(&b_, byte_off));
+            val = nir_load_global(&b_, 1, ebits, addr, .align_mul = eb);
+        }
+        nir_def *dst_elem = nir_iadd(&b_, nir_ishl_imm(&b_, row, 4u), col);
+        nir_def *dst_off = nir_iadd(&b_, lds_base, nir_imul_imm(&b_, dst_elem, static_cast<int>(eb)));
+        nir_store_shared(&b_, val, dst_off, .write_mask = 1, .align_mul = eb);
+    }
+
+    auto emit_sg_barrier = [&]() {
+        struct _nir_barrier_indices bi{};
+        bi.execution_scope = SCOPE_SUBGROUP;
+        bi.memory_scope = SCOPE_SUBGROUP;
+        bi.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+        bi.memory_modes = nir_var_mem_shared;
+        _nir_build_barrier(&b_, bi);
+    };
+    emit_sg_barrier();
+
+    struct glsl_cmat_description desc{};
+    desc.element_type = v.cmat_elem;
+    desc.scope = SCOPE_SUBGROUP;
+    desc.rows = 16;
+    desc.cols = 16;
+    desc.use = use;
+    nir_variable *var = nir_local_variable_create(b_.impl, glsl_cmat_type(&desc), "air_cmat8_load");
+    nir_deref_instr *dst_deref = nir_build_deref_var(&b_, var);
+    nir_deref_instr *src_ptr = nir_build_deref_cast(
+        &b_, lds_base, nir_var_mem_shared, glsl_scalar_type(v.cmat_elem), eb);
+    nir_cmat_load(&b_, &dst_deref->def, &src_ptr->def, nir_imm_int(&b_, 16),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+    emit_sg_barrier();
+    return var;
 }
 
 } // namespace detail

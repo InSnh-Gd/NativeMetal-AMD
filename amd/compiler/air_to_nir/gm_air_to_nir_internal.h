@@ -414,6 +414,7 @@ struct AirVal {
     enum glsl_base_type cmat_elem = GLSL_TYPE_FLOAT;
     enum glsl_cmat_use cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
     nir_def *cmat_load_stride = nullptr;
+    nir_def *cmat_load_col_stride = nullptr;
     nir_def *cmat_origin_x = nullptr;
     nir_def *cmat_origin_y = nullptr;
 };
@@ -1357,9 +1358,14 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         uint32_t type_id = 0;
         bool is_ptr_offset = false;
         bool is_agg = false;
+        bool is_cmat = false;
         bool has_ptr_tmpl = false;
         bool has_null_state = false;
+        bool cmat_is_signed = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
+        nir_variable *cmat_var = nullptr;       // nir_var_function_temp of glsl_cmat_type for simdgroup_matrix
+        enum glsl_base_type cmat_elem = GLSL_TYPE_FLOAT;
+        enum glsl_cmat_use cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
         nir_variable *global_va_var = nullptr;  // optional u64 GPU VA for PtrKind::GlobalAddr
         nir_variable *null_tex_var = nullptr;   // optional i1 for Pointer/Texture null state or Selected cond
         nir_variable *base_id_var = nullptr;    // optional u32 base selector for multi-base Pointer PHIs/spills
@@ -1367,6 +1373,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         std::vector<PointerRef> multi_bases;    // distinct active storage bases when base_id_var != nullptr
         std::vector<SpillSlot> agg_children;    // recursive child slots for nested Struct/Array aggregates
     };
+
+    nir_variable *materialize_cmat8_quad0_load(const AirVal &v, enum glsl_cmat_use use);
 
     bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth);
 

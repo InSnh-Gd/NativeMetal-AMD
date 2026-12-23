@@ -14,6 +14,10 @@ declare <8 x half> @air.simdgroup_matrix_8x8_load.f16(ptr addrspace(1), <2 x i32
 declare <8 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.f32(<8 x half>, <8 x half>, <8 x float>) local_unnamed_addr
 declare void @air.simdgroup_matrix_8x8_store.f32(<8 x float>, ptr addrspace(1), <2 x i32>, i64, i1) local_unnamed_addr
 
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32(<64 x half>, <64 x half>, <64 x float>) local_unnamed_addr
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr
+
 declare <8 x bfloat> @air.simdgroup_matrix_8x8_load.bf16(ptr addrspace(1), <2 x i32>, i64, i1) local_unnamed_addr
 declare <8 x float> @air.simdgroup_matrix_8x8_multiply.f32(<8 x bfloat>, <8 x bfloat>) local_unnamed_addr
 
@@ -41,6 +45,9 @@ declare void @air.tensor_ops.matmul2d.u8_i8_i32(ptr addrspace(1), ptr addrspace(
 declare void @air.tensor_ops.matmul2d.i4_i4_i32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
 declare void @air.tensor_ops.matmul2d.f32_f32_f32(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1)) local_unnamed_addr
 declare void @air.wg.barrier(i32, i32, i32) local_unnamed_addr
+
+@gemm_As = internal addrspace(3) global [256 x float] undef, align 16
+@gemm_Bs = internal addrspace(3) global [256 x float] undef, align 16
 
 ; Kernel 1: Full bfloat16 arithmetic, casts, bitcast, fcmp, and math intrinsics
 define void @bf16_math_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %out_bf, ptr addrspace(1) writeonly %out_f32, i32 %tid) local_unnamed_addr {
@@ -216,15 +223,138 @@ after_mm:
   ret void
 }
 
+; Kernel 20: Tiled FP32 GEMM with fixed k=0..15 LDS inner loop (tests nir_opt_loop_unroll + ds_read_b128)
+define void @gemm_fp32_tiled_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c, <2 x i32> %tid, <2 x i32> %gid) local_unnamed_addr {
+entry:
+  %tx = extractelement <2 x i32> %tid, i64 0
+  %ty = extractelement <2 x i32> %tid, i64 1
+  %gx = extractelement <2 x i32> %gid, i64 0
+  %gy = extractelement <2 x i32> %gid, i64 1
+  %row_off = shl i32 %ty, 4
+  %lds_idx = add i32 %row_off, %tx
+  %g_idx_32 = add i32 %gy, %gx
+  %g_idx = zext i32 %g_idx_32 to i64
+  %pa = getelementptr inbounds float, ptr addrspace(1) %a, i64 %g_idx
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 %g_idx
+  %va = load float, ptr addrspace(1) %pa, align 4
+  %vb = load float, ptr addrspace(1) %pb, align 4
+  %lds_idx64 = zext i32 %lds_idx to i64
+  %sa = getelementptr inbounds [256 x float], ptr addrspace(3) @gemm_As, i64 0, i64 %lds_idx64
+  %sb = getelementptr inbounds [256 x float], ptr addrspace(3) @gemm_Bs, i64 0, i64 %lds_idx64
+  store float %va, ptr addrspace(3) %sa, align 4
+  store float %vb, ptr addrspace(3) %sb, align 4
+  call void @air.wg.barrier(i32 1, i32 4, i32 2)
+  br label %loop
+
+loop:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %loop ]
+  %acc = phi float [ 0.0, %entry ], [ %acc_next, %loop ]
+  %a_idx = add i32 %row_off, %k
+  %a_idx64 = zext i32 %a_idx to i64
+  %pa_s = getelementptr inbounds [256 x float], ptr addrspace(3) @gemm_As, i64 0, i64 %a_idx64
+  %la = load float, ptr addrspace(3) %pa_s, align 4
+  %k16 = shl i32 %k, 4
+  %b_idx = add i32 %k16, %tx
+  %b_idx64 = zext i32 %b_idx to i64
+  %pb_s = getelementptr inbounds [256 x float], ptr addrspace(3) @gemm_Bs, i64 0, i64 %b_idx64
+  %lb = load float, ptr addrspace(3) %pb_s, align 4
+  %prod = fmul float %la, %lb
+  %acc_next = fadd float %acc, %prod
+  %k_next = add nuw nsw i32 %k, 1
+  %cmp = icmp ult i32 %k_next, 16
+  br i1 %cmp, label %loop, label %exit
+
+exit:
+  %pc = getelementptr inbounds float, ptr addrspace(1) %c, i64 %g_idx
+  store float %acc_next, ptr addrspace(1) %pc, align 4
+  ret void
+}
+
+; Kernel 21: Loop-accumulated FP16->FP32 WMMA GEMM with 4 live simdgroup_float8x8 accumulators across loop PHIs
+define void @gemm_fp16_sg_loop_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c, ptr addrspace(2) readonly %n_ptr) local_unnamed_addr {
+entry:
+  %n = load i32, ptr addrspace(2) %n_ptr, align 4
+  %z00 = call <8 x float> @air.simdgroup_matrix_8x8_init_filled.f32(float 0.0)
+  %z01 = call <8 x float> @air.simdgroup_matrix_8x8_init_filled.f32(float 0.0)
+  %z10 = call <8 x float> @air.simdgroup_matrix_8x8_init_filled.f32(float 0.0)
+  %z11 = call <8 x float> @air.simdgroup_matrix_8x8_init_filled.f32(float 0.0)
+  %enter = icmp sgt i32 %n, 0
+  br i1 %enter, label %loop, label %exit
+
+loop:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %loop ]
+  %a00 = phi <8 x float> [ %z00, %entry ], [ %n00, %loop ]
+  %a01 = phi <8 x float> [ %z01, %entry ], [ %n01, %loop ]
+  %a10 = phi <8 x float> [ %z10, %entry ], [ %n10, %loop ]
+  %a11 = phi <8 x float> [ zeroinitializer, %entry ], [ %n11, %loop ]
+  %orig_a0 = insertelement <2 x i32> zeroinitializer, i32 %k, i64 0
+  %orig_a1 = insertelement <2 x i32> %orig_a0, i32 8, i64 1
+  %orig_b0 = insertelement <2 x i32> zeroinitializer, i32 %k, i64 1
+  %orig_b1 = insertelement <2 x i32> %orig_b0, i32 8, i64 0
+  %stride64 = zext i32 %n to i64
+  %ma0 = call <8 x half> @air.simdgroup_matrix_8x8_load.f16(ptr addrspace(1) %a, <2 x i32> %orig_a0, i64 %stride64, i1 false)
+  %ma1 = call <8 x half> @air.simdgroup_matrix_8x8_load.f16(ptr addrspace(1) %a, <2 x i32> %orig_a1, i64 %stride64, i1 false)
+  %mb0 = call <8 x half> @air.simdgroup_matrix_8x8_load.f16(ptr addrspace(1) %b, <2 x i32> %orig_b0, i64 %stride64, i1 false)
+  %mb1 = call <8 x half> @air.simdgroup_matrix_8x8_load.f16(ptr addrspace(1) %b, <2 x i32> %orig_b1, i64 %stride64, i1 false)
+  %n00 = call <8 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.f32(<8 x half> %ma0, <8 x half> %mb0, <8 x float> %a00)
+  %n01 = call <8 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.f32(<8 x half> %ma0, <8 x half> %mb1, <8 x float> %a01)
+  %n10 = call <8 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.f32(<8 x half> %ma1, <8 x half> %mb0, <8 x float> %a10)
+  %n11 = call <8 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.f32(<8 x half> %ma1, <8 x half> %mb1, <8 x float> %a11)
+  %k_next = add i32 %k, 8
+  %cont = icmp slt i32 %k_next, %n
+  br i1 %cont, label %loop, label %exit
+
+exit:
+  %f00 = phi <8 x float> [ %z00, %entry ], [ %n00, %loop ]
+  %f01 = phi <8 x float> [ %z01, %entry ], [ %n01, %loop ]
+  %f10 = phi <8 x float> [ %z10, %entry ], [ %n10, %loop ]
+  %f11 = phi <8 x float> [ %z11, %entry ], [ %n11, %loop ]
+  %stride_out = zext i32 %n to i64
+  call void @air.simdgroup_matrix_8x8_store.f32(<8 x float> %f00, ptr addrspace(1) %c, <2 x i32> zeroinitializer, i64 %stride_out, i1 false)
+  call void @air.simdgroup_matrix_8x8_store.f32(<8 x float> %f01, ptr addrspace(1) %c, <2 x i32> <i32 8, i32 0>, i64 %stride_out, i1 false)
+  call void @air.simdgroup_matrix_8x8_store.f32(<8 x float> %f10, ptr addrspace(1) %c, <2 x i32> <i32 0, i32 8>, i64 %stride_out, i1 false)
+  call void @air.simdgroup_matrix_8x8_store.f32(<8 x float> %f11, ptr addrspace(1) %c, <2 x i32> <i32 8, i32 8>, i64 %stride_out, i1 false)
+  ret void
+}
+
+; Kernel 22: Negative fail-closed test (non-zero non-cmat incoming value into cmat PHI)
+define void @simd_matrix_8x8_bad_phi_kernel(ptr addrspace(1) writeonly %c, ptr addrspace(2) readonly %flag_ptr) local_unnamed_addr {
+entry:
+  %flag = load i32, ptr addrspace(2) %flag_ptr, align 4
+  %cond = icmp ne i32 %flag, 0
+  br i1 %cond, label %then, label %else
+then:
+  %m = call <8 x float> @air.simdgroup_matrix_8x8_init_filled.f32(float 0.0)
+  br label %merge
+else:
+  br label %merge
+merge:
+  %p = phi <8 x float> [ %m, %then ], [ <float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0, float 1.0>, %else ]
+  call void @air.simdgroup_matrix_8x8_store.f32(<8 x float> %p, ptr addrspace(1) %c, <2 x i32> zeroinitializer, i64 8, i1 false)
+  ret void
+}
+
+; Kernel 23: Real macOS 26.7 Apple AIR 3-<2 x i64> signature (bounds, strides={col,row}, origin)
+; Tests both non-transposed load (<64,8>, <1,64>, <0,0>) and transposed store (<8,64>, <64,1>, <0,0>).
+define void @simd_matrix_8x8_apple_abi_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c) local_unnamed_addr {
+entry:
+  %ma = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %a, <2 x i64> <i64 64, i64 8>, <2 x i64> <i64 1, i64 64>, <2 x i64> zeroinitializer)
+  %mb = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %b, <2 x i64> <i64 64, i64 8>, <2 x i64> <i64 1, i64 64>, <2 x i64> zeroinitializer)
+  %mc = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32(<64 x half> %ma, <64 x half> %mb, <64 x float> zeroinitializer)
+  call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %mc, ptr addrspace(1) %c, <2 x i64> <i64 8, i64 64>, <2 x i64> <i64 64, i64 1>, <2 x i64> zeroinitializer)
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130, !140, !150, !160, !170, !180, !190}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130, !140, !150, !160, !170, !180, !190, !200, !210, !220, !230}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 4, i32 0, i32 0}
 !2 = !{}
 !3 = !{!"air.reqd_workgroup_size", i32 64, i32 1, i32 1}
 !4 = !{!"air.reqd_workgroup_size", i32 32, i32 1, i32 1}
+!5 = !{!"air.reqd_workgroup_size", i32 16, i32 16, i32 1}
 
 !10 = !{ptr @bf16_math_kernel, !2, !11, !3}
 !11 = !{!12, !13, !14, !15, !16}
@@ -271,3 +401,22 @@ after_mm:
 !191 = !{!62, !63, !64, !192, !193}
 !192 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"marker"}
 !193 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag_buf"}
+
+!200 = !{ptr @gemm_fp32_tiled_kernel, !2, !201, !5}
+!201 = !{!202, !203, !204, !205, !206}
+!202 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"a"}
+!203 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+!204 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!205 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint2", !"air.arg_name", !"tid"}
+!206 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+
+!210 = !{ptr @gemm_fp16_sg_loop_kernel, !2, !211, !4}
+!211 = !{!22, !23, !24, !212}
+!212 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"uint", !"air.arg_name", !"n_ptr"}
+
+!220 = !{ptr @simd_matrix_8x8_bad_phi_kernel, !2, !221, !4}
+!221 = !{!222, !223}
+!222 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!223 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag_ptr"}
+
+!230 = !{ptr @simd_matrix_8x8_apple_abi_kernel, !2, !21, !4}
