@@ -1002,14 +1002,39 @@ gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
 namespace gm::gfx_detail {
 
 bool
-fs_has_unlowerable_msaa_sample_interp(nir_shader *fs_nir, const GmGfxCompileOptions &opts)
+lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
+                                   const GmGfxCompileOptions &opts,
+                                   std::string &out_err)
 {
    if (opts.raster_sample_count <= 1u)
-      return false;
-   bool unsupported = false;
+      return true;
+
+   struct SamplePos {
+      float x;
+      float y;
+   };
+   static constexpr SamplePos kPos2x[2] = {
+       {0.25f, 0.25f}, {-0.25f, -0.25f},
+   };
+   static constexpr SamplePos kPos4x[4] = {
+       {-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f},
+   };
+   static constexpr SamplePos kPos8x[8] = {
+       {0.0625f, -0.1875f},  {-0.0625f, 0.1875f}, {0.3125f, 0.0625f},  {-0.1875f, -0.3125f},
+       {-0.3125f, 0.3125f},  {-0.4375f, -0.0625f},{0.1875f, 0.4375f},  {0.4375f, -0.4375f},
+   };
+
+   const SamplePos *table = nullptr;
+   const uint32_t sc = opts.raster_sample_count;
+   if (sc == 2u) table = kPos2x;
+   else if (sc == 4u) table = kPos4x;
+   else if (sc == 8u) table = kPos8x;
+
    nir_foreach_function_impl (impl, fs_nir) {
+      bool changed = false;
+      nir_builder b = nir_builder_create(impl);
       nir_foreach_block (block, impl) {
-         nir_foreach_instr (instr, block) {
+         nir_foreach_instr_safe (instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -1020,12 +1045,47 @@ fs_has_unlowerable_msaa_sample_interp(nir_shader *fs_nir, const GmGfxCompileOpti
                nir_intrinsic_instr *si = nir_def_as_intrinsic(intr->src[0].ssa);
                current_sample = (si->intrinsic == nir_intrinsic_load_sample_id);
             }
-            if (!current_sample)
-               unsupported = true;
+            if (current_sample)
+               continue;
+            if (!table) {
+               out_err = "UNSUPPORTED(pull_model: unsupported MSAA sample count " +
+                         std::to_string(sc) + ")";
+               return false;
+            }
+            b.cursor = nir_before_instr(instr);
+            nir_def *idx = intr->src[0].ssa ? intr->src[0].ssa : nir_imm_int(&b, 0);
+            if (idx->bit_size != 32u)
+               idx = nir_u2u32(&b, idx);
+            nir_def *offset = nullptr;
+            if (nir_src_is_const(nir_src_for_ssa(idx))) {
+               const uint32_t cidx = std::min<uint32_t>(
+                   static_cast<uint32_t>(nir_src_as_uint(nir_src_for_ssa(idx))), sc - 1u);
+               offset = nir_vec2(&b, nir_imm_float(&b, table[cidx].x),
+                                 nir_imm_float(&b, table[cidx].y));
+            } else {
+               nir_def *clamped = nir_umin(&b, idx, nir_imm_int(&b, static_cast<int>(sc - 1u)));
+               nir_def *acc_x = nir_imm_float(&b, table[sc - 1u].x);
+               nir_def *acc_y = nir_imm_float(&b, table[sc - 1u].y);
+               for (int k = static_cast<int>(sc) - 2; k >= 0; --k) {
+                  nir_def *eq = nir_ieq_imm(&b, clamped, k);
+                  acc_x = nir_bcsel(&b, eq, nir_imm_float(&b, table[k].x), acc_x);
+                  acc_y = nir_bcsel(&b, eq, nir_imm_float(&b, table[k].y), acc_y);
+               }
+               offset = nir_vec2(&b, acc_x, acc_y);
+            }
+            struct _nir_load_barycentric_at_offset_indices oidx = {};
+            oidx.interp_mode = nir_intrinsic_interp_mode(intr);
+            nir_def *rep = _nir_build_load_barycentric_at_offset(&b, 32, offset, oidx);
+            nir_def_rewrite_uses(&intr->def, rep);
+            nir_instr_remove(instr);
+            changed = true;
          }
       }
+      if (changed) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
    }
-   return unsupported;
+   return true;
 }
 
 } // namespace gm::gfx_detail
@@ -1098,9 +1158,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       gm_mesa_cleanup_air_nir(fs_nir);
       nir_validate_shader(fs_nir, "gm_mesa_compile_graphics_gfx12: fs entry");
       lower_fs_metal_pre_link_intrinsics(fs_nir, fs_uses_barycentric);
-      if (fs_has_unlowerable_msaa_sample_interp(fs_nir, opts)) {
-         pipe.error =
-             "UNSUPPORTED(pull_model: MSAA arbitrary sample interpolation requires sample positions ABI)";
+      if (!lower_msaa_arbitrary_sample_interp(fs_nir, opts, pipe.error)) {
          return pipe;
       }
       if (!lower_gfx_stage_ray_queries(fs_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,

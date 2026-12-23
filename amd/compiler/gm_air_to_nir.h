@@ -130,6 +130,8 @@ inline constexpr uint32_t kGmStageTableTier2HeapCountBase = 412u;
 inline constexpr uint32_t kGmStageTableNumWorkgroupsBase = 416u;
 inline constexpr uint32_t kGmStageTableLocalSizeBase = 432u; /* runtime [tx,ty,tz] for ICB dynamic-WG */
 inline constexpr uint32_t kGmStageTableTotalBytes = 448u;
+/* Graphics-only slot for vertex amplification [[amplification_id]] (after NGGC viewport [448..463], before buffer lengths [512..1023]). */
+inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;

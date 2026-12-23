@@ -34,6 +34,7 @@
  */
 static constexpr uint32_t kGmStageTableNggcSettingsOffset = 432u;
 static constexpr uint32_t kGmStageTableNggcViewportOffset = 448u;
+static constexpr uint32_t kGmStageTableAmplificationIdOffset = 464u;
 static constexpr uint32_t kGmStageTableVertexStrideBase = 5632u;
 static constexpr uint32_t kGmNggcCullFaceNegativeDet = 1u << 0;
 static constexpr uint32_t kGmNggcCullFacePositiveDet = 1u << 1;
@@ -496,5 +497,23 @@ GmGfxCompiledPipeline gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
                                                       nir_shader *fs_nir,
                                                       const struct radeon_info *rad_info,
                                                       const GmTessCompileOptions &opts);
+
+struct GmOcclusionResolveOptions {
+   uint32_t rb_count = 0u;    /* 0 -> auto (8 on GFX1200, 16 on GFX1201); valid [1, 32] */
+   bool boolean_mode = false; /* true: write (sum != 0) ? 1ULL : 0ULL; false: exact 64-bit sum */
+   bool record_asm = true;
+   bool record_ir = false;
+};
+
+/*
+ * Pure nir_builder compute meta-shader resolving per-RB 16B ZPASS_DONE
+ * [begin_u64, end_u64] pairs into Metal visibilityResultBuffer slots:
+ *   slot 0 (SSBO ro): per-RB ZPASS_DONE raw buffer (16B per RB per query)
+ *   slot 1 (SSBO wo): destination visibilityResultBuffer (8B per query)
+ *   slot 2 (UBO  ro): { uint32 query_count, uint32 dst_base_qword, uint32 src_base_qword, uint32 reserved }
+ */
+gm_aco_compiled_shader gm_nir_meta_occlusion_resolve_gfx12(
+    enum radeon_family family,
+    const GmOcclusionResolveOptions &opts = {});
 
 #endif /* GM_MESA_GFX_BRIDGE_H */

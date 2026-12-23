@@ -728,6 +728,108 @@ test_meta_gfx_shaders(enum radeon_family family)
                    has_exp_target(pipe.fs.disasm, "mrtz"),
                "color+depth clear FS must export mrt0, mrt1, and mrtz");
    }
+
+   /* P0 Occlusion Query GPU Resolve meta-shader (count & boolean modes, auto/8/16 RB + invalid reject) */
+   for (bool boolean_mode : {false, true}) {
+      GmOcclusionResolveOptions ro;
+      ro.rb_count = 0u; /* auto: 8 on GFX1200, 16 on GFX1201 */
+      ro.boolean_mode = boolean_mode;
+      gm_aco_compiled_shader cs = gm_nir_meta_occlusion_resolve_gfx12(family, ro);
+      GM_CHECK(cs.ok && !cs.code.empty(), cs.error.c_str());
+      GM_CHECK(contains(cs.disasm, "global_load") && contains(cs.disasm, "global_store"),
+               "occlusion resolve must emit global_load and global_store");
+      GM_CHECK(cs.config.scratch_bytes_per_wave == 0u,
+               "occlusion resolve must use zero scratch");
+   }
+   {
+      GmOcclusionResolveOptions bad;
+      bad.rb_count = 33u;
+      gm_aco_compiled_shader cs = gm_nir_meta_occlusion_resolve_gfx12(family, bad);
+      GM_CHECK(!cs.ok, "occlusion resolve must reject rb_count > 32");
+   }
+
+   /* P1 Vertex Amplification [[amplification_id]] lowering from Stage Table offset 464 */
+   {
+      struct radeon_info rad = {};
+      nir_shader_compiler_options nir_opts = {};
+      GM_CHECK(gm_mesa_init_gfx12_target(family, &rad, &nir_opts), "init target for amp_id");
+
+      gm::air::AirModule mod;
+      gm::air::AirType t_void; t_void.kind = gm::air::TypeKind::Void;
+      gm::air::AirType t_i32;  t_i32.kind = gm::air::TypeKind::Integer; t_i32.bit_width = 32;
+      gm::air::AirType t_f32;  t_f32.kind = gm::air::TypeKind::Float;
+      gm::air::AirType t_v4f;  t_v4f.kind = gm::air::TypeKind::Vector; t_v4f.elem_type = 2; t_v4f.count = 4;
+      mod.types = {t_void, t_i32, t_f32, t_v4f};
+      mod.values.emplace_back(); /* reserve 0 */
+
+      gm::air::AirFunction vs_fn;
+      vs_fn.name = "amp_id_vs";
+      vs_fn.is_declaration = false;
+      vs_fn.arg_type_ids = {1u};
+      gm::air::AirValueRef vr;
+      vr.kind = gm::air::ValueKind::Argument; vr.index = 0; vr.type_id = 1u;
+      const uint32_t amp_vid = static_cast<uint32_t>(mod.values.size());
+      mod.values.push_back(vr);
+      vs_fn.arg_value_ids = {amp_vid};
+      gm::air::AirBasicBlock bb;
+      gm::air::AirInst ret;
+      ret.kind = gm::air::InstKind::Ret;
+      ret.type_id = 1u;
+      ret.operands.push_back(amp_vid);
+      bb.insts.push_back(ret);
+      vs_fn.blocks.push_back(bb);
+      mod.functions.push_back(vs_fn);
+
+      gm::air::AirEntryPointMeta ep;
+      ep.func_name = "amp_id_vs";
+      ep.func_val_id = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirValueRef fvr;
+      fvr.kind = gm::air::ValueKind::Function; fvr.index = 0;
+      mod.values.push_back(fvr);
+      ep.stage = gm::air::AirStage::Vertex;
+      gm::air::AirArgMeta am;
+      am.arg_index = 0u;
+      am.kind = gm::air::AirArgKind::AmplificationId;
+      ep.inputs.push_back(am);
+      gm::air::AirOutputMeta om;
+      om.kind = gm::air::AirOutputKind::Layer;
+      om.struct_elem_index = 0u;
+      ep.outputs.push_back(om);
+
+      gm::air::GmAirCompilerOptions acopts;
+      acopts.nir_options = &nir_opts;
+      gm::air::GmAirLoweringOptions alopts;
+      gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(acopts, mod, ep, alopts);
+      GM_CHECK(lowered.status == gm::air::GM_AIR_OK && lowered.nir != nullptr,
+               lowered.error_detail.c_str());
+      GM_CHECK(lowered.meta.uses_stage_table, "amplification_id must mark uses_stage_table=true");
+      bool saw_amp_offset = false;
+      nir_foreach_function_impl (impl, lowered.nir) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+               if (ins->type != nir_instr_type_intrinsic) continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+               if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                   nir_src_is_const(intr->src[1]) &&
+                   nir_src_as_uint(intr->src[1]) == gm::air::kGmStageTableAmplificationIdBase) {
+                  saw_amp_offset = true;
+               }
+            }
+         }
+      }
+      GM_CHECK(saw_amp_offset, "amplification_id must emit load_ubo at offset 464");
+      /* Also ensure NGG VS compilation succeeds end-to-end with a position output. */
+      nir_builder vb = nir_builder_create(nir_shader_get_entrypoint(lowered.nir));
+      vb.cursor = nir_before_impl(nir_shader_get_entrypoint(lowered.nir));
+      emit_store_out(vb, nir_imm_vec4(&vb, 0.0f, 0.0f, 0.0f, 1.0f), 1, VARYING_SLOT_POS);
+      lowered.nir->num_outputs = 2;
+      GmGfxCompileOptions gopts;
+      gopts.family = family;
+      GmGfxCompiledPipeline vp = gm_mesa_compile_graphics_gfx12(lowered.nir, nullptr, &rad, gopts);
+      ralloc_free(lowered.nir);
+      GM_CHECK(vp.ok && vp.vs.ok && !vp.vs.code.empty(), vp.error.c_str());
+      GM_CHECK(vp.vs.uses_stage_table, "amplification_id VS must require Stage Table");
+   }
    return true;
 }
 

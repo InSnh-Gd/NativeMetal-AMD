@@ -272,3 +272,97 @@ gm_meta_compile_color_depth_clear(enum radeon_family family, const GmMetaClearOp
    ralloc_free(fs);
    return res;
 }
+
+gm_aco_compiled_shader
+gm_nir_meta_occlusion_resolve_gfx12(enum radeon_family family,
+                                    const GmOcclusionResolveOptions &opts)
+{
+   gm_aco_compiled_shader err;
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   if (!gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts)) {
+      err.error = "gm_nir_meta_occlusion_resolve_gfx12: unsupported GFX12 family";
+      return err;
+   }
+   const uint32_t rb_count =
+       (opts.rb_count == 0u) ? ((family == CHIP_GFX1201) ? 16u : 8u) : opts.rb_count;
+   if (rb_count == 0u || rb_count > 32u) {
+      err.error = "gm_nir_meta_occlusion_resolve_gfx12: rb_count must be in [1, 32]";
+      return err;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                  "gm_meta_occlusion_resolve");
+   b.shader->info.internal = true;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   b.shader->info.num_ubos = 1;
+
+   nir_def *src_buf = make_stage_res_handle(b, 0u);
+   nir_def *dst_buf = make_stage_res_handle(b, 1u);
+   nir_def *prm_buf = make_stage_res_handle(b, 2u);
+
+   struct _nir_load_ubo_indices pidx = {};
+   pidx.align_mul = 16;
+   pidx.range = 16;
+   nir_def *params = _nir_build_load_ubo(&b, 4, 32, prm_buf, nir_imm_int(&b, 0), pidx);
+   nir_def *query_count = nir_channel(&b, params, 0);
+   nir_def *dst_base_qw = nir_channel(&b, params, 1);
+   nir_def *src_base_qw = nir_channel(&b, params, 2);
+
+   nir_def *q = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_if *in_bounds = nir_push_if(&b, nir_ult(&b, q, query_count));
+
+   nir_variable *rb_var = nir_local_variable_create(b.impl, glsl_uint_type(), "occ_rb");
+   nir_variable *sum_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "occ_sum");
+   nir_store_var(&b, rb_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, sum_var, nir_imm_int64(&b, 0), 1);
+
+   nir_def *q_src_qw = nir_iadd(&b, src_base_qw, nir_imul_imm(&b, q, static_cast<int>(rb_count * 2u)));
+   constexpr uint64_t kZpassCounterMask = 0x7FFFFFFFFFFFFFFFULL;
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *rb = nir_load_var(&b, rb_var);
+   nir_if *done = nir_push_if(&b, nir_uge_imm(&b, rb, static_cast<int>(rb_count)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, done);
+
+   nir_def *entry_off = nir_ishl_imm(&b, nir_iadd(&b, q_src_qw, nir_ishl_imm(&b, rb, 1)), 3);
+   struct _nir_load_ssbo_indices sidx = {};
+   sidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+   sidx.align_mul = 8;
+   nir_def *pair = _nir_build_load_ssbo(&b, 2, 64, src_buf, entry_off, sidx);
+   nir_def *begin_v = nir_channel(&b, pair, 0);
+   nir_def *end_v = nir_channel(&b, pair, 1);
+
+   /* GFX12 ZPASS_DONE sets bit 63 when a sample is valid; accumulate only valid pairs. */
+   nir_def *valid = nir_ine_imm(&b, nir_ushr_imm(&b, nir_iand(&b, begin_v, end_v), 63), 0);
+   nir_def *diff = nir_isub(&b, nir_iand_imm(&b, end_v, kZpassCounterMask),
+                            nir_iand_imm(&b, begin_v, kZpassCounterMask));
+   nir_def *delta = nir_bcsel(&b, valid, diff, nir_imm_int64(&b, 0));
+   nir_store_var(&b, sum_var, nir_iadd(&b, nir_load_var(&b, sum_var), delta), 1);
+   nir_store_var(&b, rb_var, nir_iadd_imm(&b, rb, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   nir_def *total = nir_load_var(&b, sum_var);
+   nir_def *result = opts.boolean_mode
+                         ? nir_bcsel(&b, nir_ine_imm(&b, total, 0),
+                                     nir_imm_int64(&b, 1), nir_imm_int64(&b, 0))
+                         : total;
+   nir_def *dst_off = nir_ishl_imm(&b, nir_iadd(&b, dst_base_qw, q), 3);
+   struct _nir_store_ssbo_indices didx = {};
+   didx.write_mask = 1u;
+   didx.align_mul = 8;
+   _nir_build_store_ssbo(&b, result, dst_buf, dst_off, didx);
+   nir_pop_if(&b, in_bounds);
+
+   gm_aco_compute_compile_options copts;
+   copts.family = family;
+   copts.record_asm = opts.record_asm;
+   copts.record_ir = opts.record_ir;
+   gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+   ralloc_free(b.shader);
+   return res;
+}

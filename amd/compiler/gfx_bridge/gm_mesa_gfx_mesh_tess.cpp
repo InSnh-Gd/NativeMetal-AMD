@@ -50,9 +50,7 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
       color_mask_32 |= (static_cast<uint32_t>(gfx_opts.color_write_masks[i] & 0xFu) << (i * 4u));
    }
 
-   if (fs_has_unlowerable_msaa_sample_interp(fs_nir, gfx_opts)) {
-      out_err =
-          "UNSUPPORTED(pull_model: MSAA arbitrary sample interpolation requires sample positions ABI)";
+   if (!lower_msaa_arbitrary_sample_interp(fs_nir, gfx_opts, out_err)) {
       return false;
    }
 

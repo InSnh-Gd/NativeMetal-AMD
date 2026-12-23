@@ -341,20 +341,26 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* MSAA sample interpolation guard: single-sample works, MSAA arbitrary fails before ACO. */
+    /* MSAA arbitrary sample interpolation lowered via standard 2x/4x/8x sample positions. */
     {
         GmGfxCompiledPipeline p = {};
         compile_pair(ctx, "pull_sample_arbitrary_fs", 1, false, p,
                      "pull_sample_arbitrary_msaa1");
         p = GmGfxCompiledPipeline{};
+        compile_pair(ctx, "pull_sample_arbitrary_fs", 2, false, p,
+                     "pull_sample_arbitrary_msaa2");
+        p = GmGfxCompiledPipeline{};
         compile_pair(ctx, "pull_sample_arbitrary_fs", 4, false, p,
-                     "pull_sample_arbitrary_msaa4", false);
+                     "pull_sample_arbitrary_msaa4");
+        p = GmGfxCompiledPipeline{};
+        compile_pair(ctx, "pull_sample_arbitrary_fs", 8, false, p,
+                     "pull_sample_arbitrary_msaa8");
         p = GmGfxCompiledPipeline{};
         compile_pair(ctx, "pull_sample_id_fs", 4, false, p,
-                     "pull_sample_id_msaa4_no_sample_shading", false);
+                     "pull_sample_id_msaa4_no_sample_shading");
     }
 
-    /* Paired-FS guard shared into compile_paired_fs_gfx12 (mesh/tess FS path). */
+    /* Paired-FS path shared into compile_paired_fs_gfx12 (mesh/tess FS path). */
     {
         std::string dir;
         const size_t slash = bc_path.find_last_of('/');
@@ -371,7 +377,10 @@ int main(int argc, char **argv) {
             if (!mesh_mod.entries.empty()) {
                 GmMeshCompiledPipeline mp = {};
                 compile_mesh_pair(ctx, mesh_mod, "pull_sample_arbitrary_fs", 4, mp,
-                                  "paired_pull_sample_arbitrary_msaa4", false);
+                                  "paired_pull_sample_arbitrary_msaa4");
+                mp = GmMeshCompiledPipeline{};
+                compile_mesh_pair(ctx, mesh_mod, "pull_sample_arbitrary_fs", 8, mp,
+                                  "paired_pull_sample_arbitrary_msaa8");
                 mp = GmMeshCompiledPipeline{};
                 compile_mesh_pair(ctx, mesh_mod, "pull_sample_arbitrary_fs", 1, mp,
                                   "paired_pull_sample_arbitrary_msaa1");
