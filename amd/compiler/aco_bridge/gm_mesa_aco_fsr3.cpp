@@ -6,6 +6,7 @@
  * NIR shaders (zero libvtn, zero SPIR-V).
  */
 #include "gm_mesa_aco_internal.h"
+#include "gm_fsr3_slots.h"
 
 namespace {
 
@@ -71,9 +72,10 @@ gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *nir,
             if (vri->intrinsic != nir_intrinsic_vulkan_resource_index)
                continue;
             const uint32_t raw_bind = nir_intrinsic_binding(vri);
-            const uint32_t buf_slot = (raw_bind >= map.ubo_ssbo_binding_offset)
-                                          ? (raw_bind - map.ubo_ssbo_binding_offset)
-                                          : raw_bind;
+            const uint32_t buf_slot = gm_fsr3_buffer_slot(raw_bind);
+            if (buf_slot == kGmFsr3InvalidSlot)
+               return set_err("gm_mesa_lower_fsr3_nir_for_gfx12: buffer binding " +
+                              std::to_string(raw_bind) + " has no Stage Table slot");
             b.cursor = nir_before_instr(instr);
             nir_def *arr_idx = vri->src[0].ssa ? vri->src[0].ssa : nir_imm_int(&b, 0);
             nir_def *slot_idx = buf_slot ? nir_iadd_imm(&b, arr_idx, buf_slot) : arr_idx;

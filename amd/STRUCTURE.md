@@ -62,7 +62,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_aco_target_partial.cpp` | GFX12 target init (`glsl_type_singleton_init_or_ref`), ABI snapshot, wave-size policy, post-AIR NIR cleanup, and software partial-threadgroup lowering. |
 | `gm_mesa_aco_descriptors.cpp` | 16-SGPR compute argument ABI builder and Stage Table / inline-SGPR / Tier-2 clamped descriptor lowering (preserving K$ coherence). |
 | `gm_mesa_aco_compile.cpp` | Compute NIR optimization & ACO lowering pipeline, `nir_serialize`/`nir_deserialize`, and `gm_mesa_opt_wmma_coalesce()`. |
-| `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. |
+| `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. `gm_fsr3_slots.h` maps buffer bindings to Stage Table slots for both compiler and runtime. |
 | `gm_mesa_aco_rt.cpp` | GFX12 BVH8 dual-stack ray query lowering (single-level HW LDS `bvh_stack_rtn_amd` vs multi-level MLAS software scratch/LDS stack) and ACO native indirect-call IFT/VFT validator & builder. |
 
 ### 5. Mesa NIR/ACO GFX12 Graphics Bridge (`amd/compiler/gfx_bridge/`)
