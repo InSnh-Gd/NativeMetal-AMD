@@ -1803,6 +1803,8 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
    ac_nir_lower_global_access(nir, rad_info->gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
+   /* Scalarize vector ALU before nir_opt_algebraic (pack_32_2x16 assumes scalar ALU). */
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
 
    bool progress = true;
    for (int iter = 0; progress && iter < 12; ++iter) {

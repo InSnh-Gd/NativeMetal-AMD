@@ -488,6 +488,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    nir_lower_idiv_options idiv_opts = {};
    idiv_opts.allow_fp16 = true;
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   /* Scalarize vector ALU before any nir_opt_algebraic pass: Mesa's pack_32_2x16
+    * algebraic rule assumes scalar ALU and otherwise produces scalar results feeding
+    * vector swizzles (e.g. vector bf16_convert_kernel). */
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
 
    /* Bounded NIR loop optimization & unrolling (matches RADV max_unroll_iterations=32)
     * BEFORE shared-to-subgroup DPP folding, ac_nir_lower_intrinsics_to_args,
