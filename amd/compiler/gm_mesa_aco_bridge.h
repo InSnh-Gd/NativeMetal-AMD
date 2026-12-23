@@ -289,6 +289,10 @@ bool gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                                               const gm_gfx12_compute_args *gargs,
                                               uint32_t tier2_desc_heap_count = 0);
 
+/* Replaces descriptor queries (left by ac_nir_lower_image_tex and ac_nir_lower_resinfo)
+ * with the T#/V#/S# values that Stage Table lowering already loaded. */
+void gm_mesa_resolve_descriptor_ops(nir_shader *nir);
+
 bool gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
                                            const struct ac_shader_args *args,
                                            struct ac_arg stage_table_va_arg);

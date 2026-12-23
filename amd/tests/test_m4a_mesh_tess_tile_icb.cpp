@@ -188,7 +188,12 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
         nir_build_deref_array(&b, nir_build_deref_struct(&b, ssbo_deref, 0), lid);
     nir_store_deref(&b, ssbo_el, sh_v, 1);
 
-    nir_def *out_col = nir_fmul(&b, &tex->def, scale);
+    /* The storage image size query reads the descriptor itself. */
+    nir_def *img_size = nir_image_deref_size(
+        &b, 2, 32, &nir_build_deref_var(&b, img_var)->def, nir_imm_int(&b, 0),
+        .image_dim = GLSL_SAMPLER_DIM_2D);
+    nir_def *out_col = nir_fmul(&b, nir_fmul(&b, &tex->def, scale),
+                                nir_u2f32(&b, nir_channel(&b, img_size, 0)));
     nir_def *coord4 = nir_vec4(&b, nir_channel(&b, gid, 0), nir_channel(&b, gid, 1),
                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
     nir_image_deref_store(&b, &nir_build_deref_var(&b, img_var)->def, coord4,

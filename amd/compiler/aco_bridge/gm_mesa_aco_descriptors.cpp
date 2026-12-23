@@ -545,3 +545,44 @@ gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
    compat.stage_table_va = stage_table_va_arg;
    return gm_mesa_lower_stage_table_descriptors_ex(nir, &compat, 0u);
 }
+
+void
+gm_mesa_resolve_descriptor_ops(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            nir_def *query = nullptr;
+            nir_def *desc = nullptr;
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->op != nir_texop_descriptor_amd &&
+                   tex->op != nir_texop_sampler_descriptor_amd)
+                  continue;
+               const int idx = nir_tex_instr_src_index(
+                   tex, tex->op == nir_texop_sampler_descriptor_amd ? nir_tex_src_sampler_handle
+                                                                    : nir_tex_src_texture_handle);
+               if (idx < 0)
+                  continue;
+               query = &tex->def;
+               desc = tex->src[idx].src.ssa;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_descriptor_amd)
+                  continue;
+               query = &intr->def;
+               desc = intr->src[0].ssa;
+            }
+            if (!query || desc->num_components < query->num_components)
+               continue;
+            if (desc->num_components != query->num_components) {
+               b.cursor = nir_before_instr(instr);
+               desc = nir_trim_vector(&b, desc, query->num_components);
+            }
+            nir_def_rewrite_uses(query, desc);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+}
