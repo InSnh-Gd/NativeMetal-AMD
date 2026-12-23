@@ -88,6 +88,7 @@ build_gfx12_fs_args(const nir_shader *fs_nir,
 
 uint32_t
 build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &fmts,
+                         uint64_t outputs_written, /* FRAG_RESULT_* bits */
                          bool dual_src_blend,
                          bool alpha_to_coverage,
                          uint8_t &out_is_int8,

@@ -1328,8 +1328,11 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
 
       uint8_t color_is_int8 = 0, color_is_int10 = 0;
       const uint32_t spi_col_fmt =
-          build_color_format_masks(opts.color_formats, pipe.io_link.fs_dual_src_blend,
+          build_color_format_masks(opts.color_formats, fs_nir->info.outputs_written,
+                                   pipe.io_link.fs_dual_src_blend,
                                    pipe.io_link.fs_alpha_to_coverage, color_is_int8, color_is_int10);
+      pipe.io_link.spi_shader_col_format = spi_col_fmt;
+      pipe.io_link.cb_shader_mask = ac_get_cb_shader_mask(spi_col_fmt);
 
       ac_nir_lower_ps_late_options late_opts = {};
       late_opts.gfx_level = rad_info->gfx_level;
@@ -1408,7 +1411,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
          GmPsEpilogOptions ep_opts;
          ep_opts.family = rad_info->family;
          ep_opts.color_formats = opts.color_formats;
-         ep_opts.colors_written_mask = colors_written_mask ? colors_written_mask : 0x1u;
+         ep_opts.colors_written_mask = colors_written_mask;
          ep_opts.dual_src_blend = pipe.io_link.fs_dual_src_blend;
          ep_opts.alpha_to_coverage = pipe.io_link.fs_alpha_to_coverage;
          ep_opts.alpha_to_one = opts.alpha_to_one;
