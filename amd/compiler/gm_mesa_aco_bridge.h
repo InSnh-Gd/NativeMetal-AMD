@@ -96,6 +96,8 @@ static constexpr uint32_t kGmGfx12MaxInlineBuffers = 6u;
 static constexpr uint32_t kGmGfx12MaxUserSgprs = 16u;
 static constexpr uint32_t kGmStageTableGridSizeOffset = 400u;
 static constexpr uint32_t kGmStageTableTier2HeapCountOffset = 412u;
+/* s3[31:16] holds the Tier-2 heap size in this unit, so 16 bits reach 1M descriptors. */
+static constexpr uint32_t kGmTier2HeapCountUnit = 16u;
 static constexpr uint32_t kGmStageTableNumWorkgroupsOffset = 416u;
 static constexpr uint32_t kGmStageTableLocalSizeOffset = 432u;
 static constexpr uint32_t kGmStageTableTotalBytes = 448u;
@@ -122,6 +124,9 @@ struct gm_gfx12_compute_args {
    bool uses_tg_size_sgpr = false;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
+   /* Memory reached through pointers or resource IDs loaded from memory. */
+   bool reads_memory_pointers = false;
+   bool writes_memory_pointers = false;
 };
 
 /*
@@ -196,6 +201,9 @@ struct gm_aco_compiled_shader {
    bool uses_tg_size_sgpr = false;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
+   /* Memory reached through pointers or resource IDs loaded from memory. */
+   bool reads_memory_pointers = false;
+   bool writes_memory_pointers = false;
    /* Software partial_threadgroups reflection metadata (never hardware PARTIAL_TG_EN) */
    bool uses_grid_tiles = false;
    bool has_partial_tg_guard = false;
