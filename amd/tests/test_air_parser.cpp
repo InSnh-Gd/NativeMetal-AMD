@@ -186,7 +186,8 @@ struct SynthMtlbFnSpec {
 };
 
 std::vector<uint8_t> build_synthetic_mtlb(uint16_t ver_maj, uint16_t ver_min,
-                                          const std::vector<SynthMtlbFnSpec> &specs) {
+                                          const std::vector<SynthMtlbFnSpec> &specs,
+                                          const std::vector<uint8_t> &reflection = {}) {
     std::vector<uint8_t> fn_list;
     std::vector<uint8_t> bc_sec;
     for (const auto &sp : specs) {
@@ -221,6 +222,7 @@ std::vector<uint8_t> build_synthetic_mtlb(uint16_t ver_maj, uint16_t ver_min,
         put_le16(vers, 4u, 3u);
         put_le16(vers, 6u, 2u);
         append_tag(rec, "VERS", vers);
+        if (!reflection.empty()) append_tag(rec, "RFLT", std::vector<uint8_t>(8u, 0u));
 
         rec.push_back('E'); rec.push_back('N'); rec.push_back('D'); rec.push_back('T');
         put_le32(rec, 0u, static_cast<uint32_t>(rec.size()));
@@ -229,9 +231,11 @@ std::vector<uint8_t> build_synthetic_mtlb(uint16_t ver_maj, uint16_t ver_min,
 
     const size_t fn_sec_off = 88u;
     const size_t fn_sec_len = fn_list.size();
-    const size_t bc_sec_off = fn_sec_off + 4u + fn_sec_len;
+    const size_t ext_off = fn_sec_off + 4u + fn_sec_len;
+    const size_t bc_sec_off = ext_off + (reflection.empty() ? 0u : 6u + 16u + 4u);
     const size_t bc_sec_len = bc_sec.size();
-    const size_t total_size = bc_sec_off + bc_sec_len;
+    const size_t refl_off = bc_sec_off + bc_sec_len;
+    const size_t total_size = refl_off + reflection.size();
 
     std::vector<uint8_t> buf(total_size, 0u);
     buf[0] = 'M'; buf[1] = 'T'; buf[2] = 'L'; buf[3] = 'B';
@@ -256,6 +260,15 @@ std::vector<uint8_t> build_synthetic_mtlb(uint16_t ver_maj, uint16_t ver_min,
     }
     if (!bc_sec.empty()) {
         std::memcpy(buf.data() + bc_sec_off, bc_sec.data(), bc_sec.size());
+    }
+    if (!reflection.empty()) {
+        std::vector<uint8_t> ext, range(16u, 0u);
+        put_le64(range, 0u, refl_off);
+        put_le64(range, 8u, reflection.size());
+        append_tag(ext, "RLST", range);
+        ext.insert(ext.end(), {'E', 'N', 'D', 'T'});
+        std::memcpy(buf.data() + ext_off, ext.data(), ext.size());
+        std::memcpy(buf.data() + refl_off, reflection.data(), reflection.size());
     }
     return buf;
 }
@@ -557,6 +570,25 @@ void test_mtlb_valid_and_fat32() {
     assert(arch.version_major == 2 && arch.version_minor == 8);
     assert(arch.find_function("new_fn") != nullptr);
     assert(arch.find_function("old_fn") == nullptr);
+    // 5. Reflection record: size, "RBUF", payload size, 4 bytes of padding, AIRR flatbuffer
+    assert(arch.functions[0].reflection_ptr == nullptr);
+    std::vector<uint8_t> record(12u + 4u + 24u, 0u);
+    put_le32(record, 0u, static_cast<uint32_t>(record.size()));
+    std::memcpy(record.data() + 4u, "RBUF", 4u);
+    put_le32(record, 8u, 28u);
+    std::memcpy(record.data() + 20u, "AIRR", 4u);
+    const std::vector<SynthMtlbFnSpec> spec = {{"vec_add_kernel", 2, wrapped, true, false}};
+    auto with_refl = build_synthetic_mtlb(2, 8, spec, record);
+    assert(parse_mtlb(with_refl.data(), with_refl.size(), true, arch, err));
+    fn = arch.find_function("vec_add_kernel");
+    assert(fn && fn->has_bitcode && fn->reflection_size == 24u);
+    assert(fn->reflection_ptr == with_refl.data() + with_refl.size() - 24u);
+
+    // A payload larger than its record is dropped without failing the library.
+    put_le32(record, 8u, 29u);
+    with_refl = build_synthetic_mtlb(2, 8, spec, record);
+    assert(parse_mtlb(with_refl.data(), with_refl.size(), true, arch, err));
+    assert(arch.functions[0].has_bitcode && arch.functions[0].reflection_ptr == nullptr);
     std::printf("[PASS] test_mtlb_valid_and_fat32\n");
 }
 

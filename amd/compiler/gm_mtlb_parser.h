@@ -23,6 +23,9 @@ struct MtlbFunctionEntry {
     size_t wrapper_size = 0;
     const uint8_t *bitcode_ptr = nullptr;
     size_t bitcode_size = 0;
+    // AIRR flatbuffer describing the arguments; null when the library carries none.
+    const uint8_t *reflection_ptr = nullptr;
+    size_t reflection_size = 0;
 };
 
 struct MtlbArchive {
