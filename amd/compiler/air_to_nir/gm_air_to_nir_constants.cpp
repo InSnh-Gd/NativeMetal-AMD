@@ -19,6 +19,8 @@ void decode_air_sampler_state(uint64_t raw0, uint64_t raw1, GmAirInlineSamplerIn
     out.lod_min = detail::fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
     out.lod_max = detail::fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
     out.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+    out.reduction_mode = static_cast<uint32_t>((raw0 >> 58) & 0x3u); /* average, minimum, maximum */
+    out.lod_bias = detail::fp16_bits_to_float32(static_cast<uint16_t>(raw1 & 0xFFFFu));
     out.raw_state[0] = raw0;
     out.raw_state[1] = raw1;
 }

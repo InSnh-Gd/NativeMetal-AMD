@@ -697,6 +697,8 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 
    ac_nir_lower_tex_coords_options tex_coord_opts = {};
    tex_coord_opts.lower_array_layer_round_even = !rad_info->compiler_info.conformant_trunc_coord;
+   tex_coord_opts.fix_derivs_in_divergent_cf = nir->info.stage == MESA_SHADER_FRAGMENT;
+   tex_coord_opts.max_wqm_vgprs = 64;
    NIR_PASS(_, nir, ac_nir_lower_tex_coords, &tex_coord_opts);
 
    ac_nir_lower_image_tex_options img_tex_opts = {};

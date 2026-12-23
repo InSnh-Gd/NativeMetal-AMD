@@ -1096,6 +1096,10 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     }
                     mark_compact_slot_used(arg.location_index);
                     record_binding(GM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
+                    /* A shader that fills an argument buffer stores 64-bit addresses and resource IDs
+                     * like any other data, and must read back what it wrote. */
+                    if (opts_.tier2_argbuf && arg.address_space == 1u && (av.ptr.access & GM_AIR_ACCESS_WRITE))
+                        av.ptr.kind = PtrKind::DeviceBuffer;
                 }
                 break;
             }
