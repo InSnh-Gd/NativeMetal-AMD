@@ -142,6 +142,8 @@ struct PointerRef {
     uint32_t fc_index = 0;
     uint32_t shared_base = 0;
     nir_def *dyn_shared_base = nullptr;
+    nir_variable *shared_var = nullptr;
+    uint32_t shared_elem_bytes = 0;
     nir_variable *local_var = nullptr;
     uint32_t local_elem_tid = 0;
     uint32_t local_elem_stride = 4;
@@ -554,7 +556,7 @@ inline bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
                    a.metal_index == b.metal_index;
         case PtrKind::ThreadgroupBuffer:
             return a.shared_base == b.shared_base && a.dyn_shared_base == b.dyn_shared_base &&
-                   a.metal_index == b.metal_index;
+                   a.shared_var == b.shared_var && a.metal_index == b.metal_index;
         case PtrKind::FuncConstGlobal:
             return a.fc_index == b.fc_index;
         case PtrKind::FunctionRef:
@@ -1375,6 +1377,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     };
 
     nir_variable *materialize_cmat8_quad0_load(const AirVal &v, enum glsl_cmat_use use);
+    void emit_cmat8_zero_staging_slot(bool at_entry);
 
     bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth);
 

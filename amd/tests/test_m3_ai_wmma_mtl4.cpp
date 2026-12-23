@@ -183,13 +183,34 @@ test_air_kernels_for_family(enum radeon_family family,
          }
          return cnt;
       };
-      /* Loop-accumulated 4-accumulator WMMA GEMM must emit >= 4 v_wmma_f32_16x16x16_f16. */
+      /* Loop-accumulated 4-accumulator WMMA GEMM must emit >= 4 v_wmma_f32_16x16x16_f16,
+       * ZERO cross-wave s_barrier, and vectorized global_load_b32 with hoisted staging zero-init. */
       const auto *sge = find_entry(entries, "gemm_fp16_sg_loop_kernel");
       CHECK(sge != nullptr, "gemm_fp16_sg_loop_kernel");
       auto sgr = compile_air_kernel(family, mod, *sge, true);
       CHECK(sgr.ok && sgr.wave_size == 32, "gemm_fp16_sg_loop_kernel wave32 ok");
       CHECK(count_substr(sgr.disasm, "v_wmma_f32_16x16x16_f16") >= 4u,
             "gemm_fp16_sg_loop_kernel must emit >= 4 v_wmma_f32_16x16x16_f16");
+      CHECK(sgr.disasm.find("s_barrier") == std::string::npos,
+            "gemm_fp16_sg_loop_kernel must emit ZERO workgroup s_barrier");
+      CHECK(sgr.disasm.find("global_load_b32") != std::string::npos ||
+                sgr.disasm.find("global_load_dword") != std::string::npos,
+            "gemm_fp16_sg_loop_kernel must use vectorized 32-bit global_load for row-major fp16 tiles");
+      CHECK(sgr.disasm.find("global_load_u16") == std::string::npos &&
+                sgr.disasm.find("global_load_ushort") == std::string::npos,
+            "gemm_fp16_sg_loop_kernel must NOT fall back to scalar 16-bit global_load");
+      ++g_pass;
+
+      /* simdgroup_store followed by simdgroup_load must re-zero staging padding quadrants. */
+      const auto *stl = find_entry(entries, "simd_matrix_8x8_store_then_load_kernel");
+      CHECK(stl != nullptr, "simd_matrix_8x8_store_then_load_kernel");
+      auto stlr = compile_air_kernel(family, mod, *stl, true);
+      const size_t stl_w128 = count_substr(stlr.disasm, "ds_store_b128") +
+                              count_substr(stlr.disasm, "ds_write_b128");
+      CHECK(stlr.ok && stlr.wave_size == 32 &&
+                count_substr(stlr.disasm, "v_wmma_f32_16x16x16_f16") >= 2u &&
+                stl_w128 >= 4u,
+            "simd_matrix_8x8_store_then_load_kernel must re-zero staging slot after store");
       ++g_pass;
 
       /* Real Apple AIR 3-<2 x i64> (bounds, strides, origin) ABI regression check:
@@ -217,25 +238,85 @@ test_air_kernels_for_family(enum radeon_family family,
             "non-cmat incoming into simdgroup_matrix PHI must fail closed");
       ++g_pass;
 
+      /* Regression: cmat + promoted pure static threadgroup array in same shader
+       * must lower explicit shared types before nir_lower_explicit_io without crashing
+       * or double-counting LDS when shared-to-subgroup is skipped. */
+      const auto *ctge = find_entry(entries, "cmat_with_promoted_tg_kernel");
+      CHECK(ctge != nullptr, "cmat_with_promoted_tg_kernel");
+      auto ctgr = compile_air_kernel(family, mod, *ctge, true);
+      CHECK(ctgr.ok && ctgr.wave_size == 32 && ctgr.config.lds_size == 8320 &&
+                ctgr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
+            "cmat_with_promoted_tg_kernel must compile cleanly to Wave32 WMMA with 8320B LDS");
+      setenv("GARNET_NO_SHARED_TO_SUBGROUP", "1", 1);
+      auto ctgr_nos2s = compile_air_kernel(family, mod, *ctge, true);
+      unsetenv("GARNET_NO_SHARED_TO_SUBGROUP");
+      CHECK(ctgr_nos2s.ok && ctgr_nos2s.config.lds_size == 8320,
+            "cmat_with_promoted_tg_kernel must not double-count LDS with NO_SHARED_TO_SUBGROUP");
+      std::printf("  [PASS] [%s] cmat_with_promoted_tg_kernel (wave=%u vgpr=%u lds=%u code_dw=%zu)\n",
+                  fam_name, ctgr.wave_size, ctgr.config.num_vgprs, ctgr.config.lds_size, ctgr.code.size());
+      ++g_pass;
+
+      /* P0 #3 regression: mixed f32 + f16 simdgroup_load must zero-fill around f32 load
+       * (entry + before f32 load + after f32 load + after store => >= 6 ds_write_b128). */
+      const auto *mxe = find_entry(entries, "simd_matrix_8x8_mixed_f32_f16_kernel");
+      CHECK(mxe != nullptr, "simd_matrix_8x8_mixed_f32_f16_kernel");
+      auto mxr = compile_air_kernel(family, mod, *mxe, true);
+      CHECK(mxr.ok && mxr.wave_size == 32 &&
+                mxr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
+            "simd_matrix_8x8_mixed_f32_f16_kernel must compile cleanly to Wave32 WMMA");
+      const size_t mx_z128 =
+          count_substr(mxr.disasm, "ds_store_b128") + count_substr(mxr.disasm, "ds_write_b128");
+      CHECK(mx_z128 >= 6u,
+            "mixed f32+f16 simdgroup_load must emit staging zero-fill around f32 load");
+      std::printf("  [PASS] [%s] simd_matrix_8x8_mixed_f32_f16_kernel (wave=%u ds_w128=%zu code_dw=%zu)\n",
+                  fam_name, mxr.wave_size, mx_z128, mxr.code.size());
+      ++g_pass;
+
+      /* P1 #5 regression: unaligned gep i8 and type-punned <2 x half> load on [64 x float]
+       * TG arrays must cleanly fall back to raw shared_base without NIR validation failure. */
+      const auto *tpe = find_entry(entries, "tg_unaligned_gep_and_punned_load_kernel");
+      CHECK(tpe != nullptr, "tg_unaligned_gep_and_punned_load_kernel");
+      auto tpr = compile_air_kernel(family, mod, *tpe, true);
+      CHECK(tpr.ok && !tpr.code.empty() && tpr.config.lds_size >= 512u,
+            "tg_unaligned_gep_and_punned_load_kernel must fall back cleanly to raw LDS");
+      std::printf("  [PASS] [%s] tg_unaligned_gep_and_punned_load_kernel (wave=%u lds=%u code_dw=%zu)\n",
+                  fam_name, tpr.wave_size, tpr.config.lds_size, tpr.code.size());
+      ++g_pass;
+
       /* Tiled FP32 GEMM (for k = 0..15 over LDS): inner loop must unroll by default,
-       * respect GARNET_NO_LOOP_UNROLL=1 kill-switch, keep default Wave64, and honor GARNET_CS_WAVE_SIZE=32. */
+       * promote As via nir_opt_shared_vars_to_subgroup (DPP row_share / reduced LDS),
+       * respect GARNET_NO_SHARED_TO_SUBGROUP=1 and GARNET_NO_LOOP_UNROLL=1 kill-switches,
+       * keep default Wave64, and honor GARNET_CS_WAVE_SIZE=32. */
       const auto *ge = find_entry(entries, "gemm_fp32_tiled_kernel");
       CHECK(ge != nullptr, "gemm_fp32_tiled_kernel");
       unsetenv("GARNET_NO_LOOP_UNROLL");
+      unsetenv("GARNET_NO_SHARED_TO_SUBGROUP");
       unsetenv("GARNET_CS_WAVE_SIZE");
       auto gr_unroll = compile_air_kernel(family, mod, *ge, true);
       CHECK(gr_unroll.ok && !gr_unroll.code.empty(), "gemm_fp32_tiled_kernel unrolled compile ok");
       CHECK(gr_unroll.wave_size == 64, "gemm_fp32_tiled_kernel default must stay Wave64");
       const size_t fma_unroll =
           count_substr(gr_unroll.disasm, "v_fmac_f32") + count_substr(gr_unroll.disasm, "v_fma_f32");
-      const size_t ds128_unroll = count_substr(gr_unroll.disasm, "ds_load_b128") +
-                                  count_substr(gr_unroll.disasm, "ds_read_b128");
-      std::printf("  [INFO] [%s] gemm_fp32_tiled_kernel unrolled (wave=%u vgpr=%u sgpr=%u lds=%u code_dw=%zu fma=%zu ds128=%zu)\n",
+      const size_t dpp_cnt = count_substr(gr_unroll.disasm, "row_share:") +
+                             count_substr(gr_unroll.disasm, "dpp16_ctrl:") +
+                             count_substr(gr_unroll.disasm, "dpp8:");
+      std::printf("  [INFO] [%s] gemm_fp32_tiled_kernel s2s+unroll (wave=%u vgpr=%u sgpr=%u lds=%u code_dw=%zu fma=%zu dpp=%zu)\n",
                   fam_name, gr_unroll.wave_size, gr_unroll.config.num_vgprs, gr_unroll.config.num_sgprs,
-                  gr_unroll.config.lds_size, gr_unroll.code.size(), fma_unroll, ds128_unroll);
+                  gr_unroll.config.lds_size, gr_unroll.code.size(), fma_unroll, dpp_cnt);
       /* k=0 folds 0.0 + a*b to v_mul_f32, leaving 15 FMAs for k=1..15. */
       CHECK(fma_unroll >= 15u, "gemm_fp32_tiled_kernel inner k=0..15 loop must unroll (>=15 FMAs)");
-      CHECK(ds128_unroll >= 4u, "gemm_fp32_tiled_kernel unrolled LDS loads must coalesce to ds_load_b128");
+      CHECK(dpp_cnt > 0u && gr_unroll.config.lds_size <= 1024u,
+            "gemm_fp32_tiled_kernel must fold As via nir_opt_shared_vars_to_subgroup (DPP + <=1024B LDS)");
+      ++g_pass;
+
+      setenv("GARNET_NO_SHARED_TO_SUBGROUP", "1", 1);
+      auto gr_nos2s = compile_air_kernel(family, mod, *ge, true);
+      unsetenv("GARNET_NO_SHARED_TO_SUBGROUP");
+      const size_t dpp_nos2s = count_substr(gr_nos2s.disasm, "row_share:") +
+                               count_substr(gr_nos2s.disasm, "dpp16_ctrl:") +
+                               count_substr(gr_nos2s.disasm, "dpp8:");
+      CHECK(gr_nos2s.ok && gr_nos2s.config.lds_size >= 2048u && dpp_nos2s == 0u,
+            "GARNET_NO_SHARED_TO_SUBGROUP=1 must disable shared-to-subgroup folding (lds>=2048, dpp=0)");
       ++g_pass;
 
       setenv("GARNET_CS_WAVE_SIZE", "32", 1);

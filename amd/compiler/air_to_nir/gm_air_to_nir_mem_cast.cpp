@@ -923,6 +923,55 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             return true;
         }
         if (ptr.kind == PtrKind::ThreadgroupBuffer) {
+            if (ptr.shared_var && ptr.shared_elem_bytes > 0u) {
+                auto div_elem = [&](auto &self, nir_def *x, uint32_t eb, int depth) -> nir_def * {
+                    if (eb <= 1u || !x) return x;
+                    unsigned sh = 0u;
+                    while ((1u << sh) < eb) ++sh;
+                    uint64_t cv = 0;
+                    if (eval_const_u64(x, cv) && (cv % eb) == 0ull)
+                        return nir_imm_intN_t(&b_, static_cast<int64_t>(cv / eb), x->bit_size);
+                    if (depth < 12 && nir_def_instr(x)->type == nir_instr_type_alu) {
+                        nir_alu_instr *alu = nir_def_as_alu(x);
+                        if (alu->op == nir_op_u2u32 || alu->op == nir_op_i2i32 ||
+                            alu->op == nir_op_u2u64 || alu->op == nir_op_i2i64) {
+                            nir_def *inner = self(self, alu->src[0].src.ssa, eb, depth + 1);
+                            if (inner) return (x->bit_size == 32) ? as_u32(inner) : inner;
+                        } else if (alu->op == nir_op_ishl && alu->src[0].src.ssa->num_components == 1) {
+                            uint64_t k = 0;
+                            if (eval_const_u64(alu->src[1].src.ssa, k) && k >= sh && k < 32u) {
+                                nir_def *a = alu->src[0].src.ssa;
+                                return (k == sh) ? a : nir_ishl_imm(&b_, a, static_cast<unsigned>(k - sh));
+                            }
+                        } else if (alu->op == nir_op_imul && alu->src[0].src.ssa->num_components == 1) {
+                            uint64_t c0 = 0, c1 = 0;
+                            if (eval_const_u64(alu->src[1].src.ssa, c1) && c1 > 0 && (c1 % eb) == 0ull) {
+                                nir_def *a = alu->src[0].src.ssa;
+                                return (c1 == eb) ? a : nir_imul_imm(&b_, a, static_cast<int64_t>(c1 / eb));
+                            }
+                            if (eval_const_u64(alu->src[0].src.ssa, c0) && c0 > 0 && (c0 % eb) == 0ull) {
+                                nir_def *a = alu->src[1].src.ssa;
+                                return (c0 == eb) ? a : nir_imul_imm(&b_, a, static_cast<int64_t>(c0 / eb));
+                            }
+                        } else if (alu->op == nir_op_iadd && alu->src[0].src.ssa->num_components == 1) {
+                            nir_def *d0 = self(self, alu->src[0].src.ssa, eb, depth + 1);
+                            nir_def *d1 = self(self, alu->src[1].src.ssa, eb, depth + 1);
+                            if (d0 && d1) return nir_iadd(&b_, d0, d1);
+                        }
+                    }
+                    return nullptr;
+                };
+                unsigned shift = 0u;
+                while ((1u << shift) < ptr.shared_elem_bytes) ++shift;
+                nir_def *eidx = div_elem(div_elem, off, ptr.shared_elem_bytes, 0);
+                eidx = eidx ? as_u32(eidx) : (shift ? nir_ushr_imm(&b_, off, shift) : off);
+                nir_deref_instr *d = nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.shared_var), eidx);
+                nir_def *v = nir_load_deref(&b_, d);
+                if (is_half_mem && !opts_.allow_fp16 && v->bit_size == 16) v = nir_f2f32(&b_, v);
+                else if (bs == 1 && v->bit_size != 1) v = nir_i2b(&b_, v);
+                out.ssa = v;
+                return true;
+            }
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_load_shared_indices idx{};
             idx.base = 0;
@@ -1301,6 +1350,52 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             return true;
         }
         if (ptr.kind == PtrKind::ThreadgroupBuffer) {
+            if (ptr.shared_var && ptr.shared_elem_bytes > 0u) {
+                auto div_elem = [&](auto &self, nir_def *x, uint32_t eb, int depth) -> nir_def * {
+                    if (eb <= 1u || !x) return x;
+                    unsigned sh = 0u;
+                    while ((1u << sh) < eb) ++sh;
+                    uint64_t cv = 0;
+                    if (eval_const_u64(x, cv) && (cv % eb) == 0ull)
+                        return nir_imm_intN_t(&b_, static_cast<int64_t>(cv / eb), x->bit_size);
+                    if (depth < 12 && nir_def_instr(x)->type == nir_instr_type_alu) {
+                        nir_alu_instr *alu = nir_def_as_alu(x);
+                        if (alu->op == nir_op_u2u32 || alu->op == nir_op_i2i32 ||
+                            alu->op == nir_op_u2u64 || alu->op == nir_op_i2i64) {
+                            nir_def *inner = self(self, alu->src[0].src.ssa, eb, depth + 1);
+                            if (inner) return (x->bit_size == 32) ? as_u32(inner) : inner;
+                        } else if (alu->op == nir_op_ishl && alu->src[0].src.ssa->num_components == 1) {
+                            uint64_t k = 0;
+                            if (eval_const_u64(alu->src[1].src.ssa, k) && k >= sh && k < 32u) {
+                                nir_def *a = alu->src[0].src.ssa;
+                                return (k == sh) ? a : nir_ishl_imm(&b_, a, static_cast<unsigned>(k - sh));
+                            }
+                        } else if (alu->op == nir_op_imul && alu->src[0].src.ssa->num_components == 1) {
+                            uint64_t c0 = 0, c1 = 0;
+                            if (eval_const_u64(alu->src[1].src.ssa, c1) && c1 > 0 && (c1 % eb) == 0ull) {
+                                nir_def *a = alu->src[0].src.ssa;
+                                return (c1 == eb) ? a : nir_imul_imm(&b_, a, static_cast<int64_t>(c1 / eb));
+                            }
+                            if (eval_const_u64(alu->src[0].src.ssa, c0) && c0 > 0 && (c0 % eb) == 0ull) {
+                                nir_def *a = alu->src[1].src.ssa;
+                                return (c0 == eb) ? a : nir_imul_imm(&b_, a, static_cast<int64_t>(c0 / eb));
+                            }
+                        } else if (alu->op == nir_op_iadd && alu->src[0].src.ssa->num_components == 1) {
+                            nir_def *d0 = self(self, alu->src[0].src.ssa, eb, depth + 1);
+                            nir_def *d1 = self(self, alu->src[1].src.ssa, eb, depth + 1);
+                            if (d0 && d1) return nir_iadd(&b_, d0, d1);
+                        }
+                    }
+                    return nullptr;
+                };
+                unsigned shift = 0u;
+                while ((1u << shift) < ptr.shared_elem_bytes) ++shift;
+                nir_def *eidx = div_elem(div_elem, off, ptr.shared_elem_bytes, 0);
+                eidx = eidx ? as_u32(eidx) : (shift ? nir_ushr_imm(&b_, off, shift) : off);
+                nir_deref_instr *d = nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.shared_var), eidx);
+                nir_store_deref(&b_, d, sv, wrmask);
+                return true;
+            }
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_store_shared_indices idx{};
             idx.base = 0;

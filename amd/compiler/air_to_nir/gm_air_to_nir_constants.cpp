@@ -293,12 +293,196 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
         if (gv.addr_space == 3) {
             PointerRef pr;
             pr.kind = PtrKind::ThreadgroupBuffer;
-            pr.shared_base = b_.shader->info.shared_size;
-            const uint32_t sz = std::max(4u, cur_mod_->type_size_bytes(gv.value_type_id));
-            b_.shader->info.shared_size = (b_.shader->info.shared_size + sz + 15u) & ~15u;
             meta_.uses_shared_mem = true;
             pr.pointee_tid = gv.value_type_id;
             pr.byte_offset = nir_imm_int(&b_, 0);
+
+            /* Promote pure static 1D/multi-D threadgroup arrays (strictly GEP + typed Load/Store
+             * of matching element size, no escapes/atomics/casts) to a typed 1D nir_var_mem_shared
+             * variable so Mesa's nir_opt_shared_vars_to_subgroup can fold them into DPP row_share. */
+            uint32_t elem_tid = gv.value_type_id;
+            uint64_t total_elems = 1ull;
+            bool is_array_shape = false;
+            while (elem_tid < cur_mod_->types.size() &&
+                   cur_mod_->types[elem_tid].kind == TypeKind::Array &&
+                   cur_mod_->types[elem_tid].count > 0u) {
+                is_array_shape = true;
+                total_elems *= cur_mod_->types[elem_tid].count;
+                if (total_elems > 16384ull) break;
+                elem_tid = cur_mod_->types[elem_tid].elem_type;
+            }
+            uint32_t nc = 1u, bs = 32u;
+            bool fp = false;
+            const uint32_t elem_bytes =
+                (is_array_shape && total_elems >= 2ull && total_elems <= 16384ull &&
+                 get_vec_info(elem_tid, nc, bs, fp) && bs >= 8u && nc <= 4u)
+                    ? ((bs / 8u) * nc)
+                    : 0u;
+            const bool pow2_elem =
+                (elem_bytes == 1u || elem_bytes == 2u || elem_bytes == 4u ||
+                 elem_bytes == 8u || elem_bytes == 16u);
+            bool pure_typed_uses =
+                (pow2_elem && cur_fn_ != nullptr && dyn_tg_base_lcs_.empty() && inline_depth_ == 0u);
+            if (pure_typed_uses) {
+                /* Reject if any other function in the module references this TG global
+                 * (e.g. an inlined callee or helper that could escape/alias it). */
+                for (const auto &other_fn : cur_mod_->functions) {
+                    if (&other_fn == cur_fn_) continue;
+                    for (const auto &bb : other_fn.blocks) {
+                        for (const auto &inst : bb.insts) {
+                            for (uint32_t op : inst.operands) {
+                                if (op == val_id) {
+                                    pure_typed_uses = false;
+                                    break;
+                                }
+                            }
+                            if (!pure_typed_uses) break;
+                        }
+                        if (!pure_typed_uses) break;
+                    }
+                    if (!pure_typed_uses) break;
+                }
+            }
+            if (pure_typed_uses) {
+                auto check_elem_shape = [&](uint32_t tid) -> bool {
+                    uint32_t unc = 0u, ubs = 0u;
+                    bool ufp = false;
+                    return get_vec_info(tid, unc, ubs, ufp) &&
+                           unc == nc && ubs == bs &&
+                           cur_mod_->type_size_bytes(tid) == elem_bytes;
+                };
+                auto check_gep_strides = [&](const AirInst &gep) -> bool {
+                    if (gep.operands.size() < 2u || gep.aux_type_id >= cur_mod_->types.size())
+                        return false;
+                    uint32_t cur_tid = gep.aux_type_id;
+                    const uint32_t base_stride = cur_mod_->type_size_bytes(cur_tid);
+                    if (base_stride == 0u || (base_stride % elem_bytes) != 0u)
+                        return false;
+                    for (size_t i = 2u; i < gep.operands.size(); ++i) {
+                        if (cur_tid >= cur_mod_->types.size())
+                            return false;
+                        const AirType &ct = cur_mod_->types[cur_tid];
+                        if (ct.kind == TypeKind::Array || ct.kind == TypeKind::Vector) {
+                            cur_tid = ct.elem_type;
+                            const uint32_t st = cur_mod_->type_size_bytes(cur_tid);
+                            if (st == 0u || (st % elem_bytes) != 0u)
+                                return false;
+                        } else if (ct.kind == TypeKind::Struct) {
+                            const AirConstant *fc =
+                                cur_mod_->lookup_constant(cur_fn_, gep.operands[i]);
+                            if (!fc || fc->kind != ValueKind::ConstInt ||
+                                fc->int_val >= ct.fields.size())
+                                return false;
+                            const uint32_t foff =
+                                cur_mod_->struct_field_offset(cur_tid, static_cast<size_t>(fc->int_val));
+                            if ((foff % elem_bytes) != 0u)
+                                return false;
+                            cur_tid = ct.fields[static_cast<size_t>(fc->int_val)];
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                std::unordered_set<uint32_t> tracked_ptrs;
+                tracked_ptrs.insert(val_id);
+                bool grown = true;
+                while (grown && pure_typed_uses) {
+                    grown = false;
+                    for (const auto &bb : cur_fn_->blocks) {
+                        for (const auto &inst : bb.insts) {
+                            bool uses_tracked = false;
+                            for (uint32_t op : inst.operands) {
+                                if (tracked_ptrs.count(op)) {
+                                    uses_tracked = true;
+                                    break;
+                                }
+                            }
+                            if (!uses_tracked) continue;
+                            if (inst.kind == InstKind::Gep) {
+                                if (inst.operands.empty() || !tracked_ptrs.count(inst.operands[0]) ||
+                                    !check_gep_strides(inst)) {
+                                    pure_typed_uses = false;
+                                    break;
+                                }
+                                if (inst.value_id != 0u && tracked_ptrs.insert(inst.value_id).second) {
+                                    grown = true;
+                                }
+                            } else if (inst.kind == InstKind::Load) {
+                                if (!check_elem_shape(inst.type_id)) {
+                                    pure_typed_uses = false;
+                                    break;
+                                }
+                            } else if (inst.kind == InstKind::Store) {
+                                /* AirInst::Store operand order is [ptr, val]. */
+                                if (inst.operands.size() < 2u ||
+                                    !tracked_ptrs.count(inst.operands[0]) ||
+                                    tracked_ptrs.count(inst.operands[1])) {
+                                    pure_typed_uses = false;
+                                    break;
+                                }
+                                uint32_t vtid = 0u;
+                                bool found_vtid = false;
+                                if (const AirInst *vi = cur_fn_->get_inst(inst.operands[1])) {
+                                    vtid = vi->type_id;
+                                    found_vtid = true;
+                                } else if (const AirConstant *vc = cur_mod_->lookup_constant(cur_fn_, inst.operands[1])) {
+                                    vtid = vc->type_id;
+                                    found_vtid = true;
+                                } else {
+                                    for (size_t ai = 0; ai < cur_fn_->arg_value_ids.size(); ++ai) {
+                                        if (cur_fn_->arg_value_ids[ai] == inst.operands[1] &&
+                                            ai < cur_fn_->arg_type_ids.size()) {
+                                            vtid = cur_fn_->arg_type_ids[ai];
+                                            found_vtid = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!found_vtid || !check_elem_shape(vtid)) {
+                                    pure_typed_uses = false;
+                                    break;
+                                }
+                            } else {
+                                pure_typed_uses = false;
+                                break;
+                            }
+                        }
+                        if (!pure_typed_uses) break;
+                    }
+                }
+                /* Reject if any ConstExprGep/ConstExprCast in module or function references a tracked ptr. */
+                auto has_const_expr_ref = [&](const std::vector<AirConstant> &consts) -> bool {
+                    for (const auto &c : consts) {
+                        if (c.kind != ValueKind::ConstExprGep && c.kind != ValueKind::ConstExprCast)
+                            continue;
+                        for (uint32_t e : c.elems) {
+                            if (tracked_ptrs.count(e))
+                                return true;
+                        }
+                    }
+                    return false;
+                };
+                if (pure_typed_uses &&
+                    (has_const_expr_ref(cur_mod_->constants) ||
+                     has_const_expr_ref(cur_fn_->local_constants))) {
+                    pure_typed_uses = false;
+                }
+            }
+
+            if (pure_typed_uses) {
+                const glsl_type *arr_ty =
+                    glsl_array_type(glsl_type_for(elem_tid), static_cast<unsigned>(total_elems), 0);
+                nir_variable *svar = nir_variable_create(
+                    b_.shader, nir_var_mem_shared, arr_ty,
+                    gv.name.empty() ? "tg_arr" : gv.name.c_str());
+                pr.shared_var = svar;
+                pr.shared_elem_bytes = elem_bytes;
+            } else {
+                pr.shared_base = b_.shader->info.shared_size;
+                const uint32_t sz = std::max(4u, cur_mod_->type_size_bytes(gv.value_type_id));
+                b_.shader->info.shared_size = (b_.shader->info.shared_size + sz + 15u) & ~15u;
+            }
             const_global_ptrs_[gkey] = pr;
             return pr;
         }

@@ -197,6 +197,115 @@ icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *ou
    return false;
 }
 
+/* Cross-BB hoisted GEPs (e.g. metalfe `As[ty][tx]` in a loop preheader) spill their
+ * byte offset across blocks before nir_lower_vars_to_ssa, leaving `ushr(byte_off, log2_eb)`
+ * as the shared deref_array index. Push exact power-of-two right-shifts through
+ * iadd/ior/ishl/imul/const BEFORE nir_opt_algebraic turns ushr(ishl(x, sh), sh) into iand,
+ * so nir_opt_shared_vars_to_subgroup's parse_mul_add_chain sees a clean mul-add chain. */
+void
+fold_shared_deref_ushr_indices(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder db = nir_builder_create(impl);
+      auto is_disjoint_ior_pair = [](nir_def *a, nir_def *b) -> bool {
+         auto check = [](nir_def *shifted, nir_def *other) -> bool {
+            if (nir_def_instr(shifted)->type != nir_instr_type_alu)
+               return false;
+            nir_alu_instr *salu = nir_def_as_alu(shifted);
+            if (salu->op != nir_op_ishl)
+               return false;
+            nir_scalar sc = nir_scalar_resolved(salu->src[1].src.ssa, 0);
+            if (!nir_scalar_is_const(sc))
+               return false;
+            const uint32_t s = static_cast<uint32_t>(nir_scalar_as_uint(sc));
+            if (s == 0u || s >= 32u)
+               return false;
+            nir_scalar oc = nir_scalar_resolved(other, 0);
+            return nir_scalar_is_const(oc) && nir_scalar_as_uint(oc) < (1ull << s);
+         };
+         return check(a, b) || check(b, a);
+      };
+      auto try_rshift = [&](auto &&self, nir_def *v, uint32_t sh, int depth) -> nir_def * {
+         if (!v || sh == 0u)
+            return v;
+         if (depth > 8)
+            return nullptr;
+         if (nir_def_instr(v)->type == nir_instr_type_load_const) {
+            const uint64_t cv = nir_src_as_uint(nir_src_for_ssa(v));
+            if ((cv & ((1ull << sh) - 1ull)) != 0ull)
+               return nullptr;
+            return nir_imm_intN_t(&db, cv >> sh, v->bit_size);
+         }
+         if (nir_def_instr(v)->type != nir_instr_type_alu)
+            return nullptr;
+         nir_alu_instr *alu = nir_def_as_alu(v);
+         if (alu->op == nir_op_ishl) {
+            nir_scalar sc = nir_scalar_resolved(alu->src[1].src.ssa, 0);
+            if (!nir_scalar_is_const(sc))
+               return nullptr;
+            const uint32_t s = static_cast<uint32_t>(nir_scalar_as_uint(sc));
+            if (s < sh)
+               return nullptr;
+            nir_def *lhs = nir_channel(&db, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            return (s == sh) ? lhs : nir_ishl_imm(&db, lhs, s - sh);
+         }
+         if (alu->op == nir_op_imul) {
+            for (unsigned ci = 0; ci < 2; ++ci) {
+               nir_scalar sc = nir_scalar_resolved(alu->src[ci].src.ssa, 0);
+               if (!nir_scalar_is_const(sc))
+                  continue;
+               const uint64_t k = nir_scalar_as_uint(sc);
+               if (k == 0ull || (k & ((1ull << sh) - 1ull)) != 0ull)
+                  continue;
+               nir_def *other = nir_channel(&db, alu->src[1 - ci].src.ssa, alu->src[1 - ci].swizzle[0]);
+               const uint64_t k2 = k >> sh;
+               return (k2 == 1ull) ? other : nir_imul_imm(&db, other, static_cast<uint32_t>(k2));
+            }
+            return nullptr;
+         }
+         if (alu->op == nir_op_iadd || alu->op == nir_op_ior) {
+            nir_def *a = self(self, nir_channel(&db, alu->src[0].src.ssa, alu->src[0].swizzle[0]), sh, depth + 1);
+            if (!a)
+               return nullptr;
+            nir_def *b = self(self, nir_channel(&db, alu->src[1].src.ssa, alu->src[1].swizzle[0]), sh, depth + 1);
+            if (!b)
+               return nullptr;
+            if (alu->op == nir_op_iadd || is_disjoint_ior_pair(a, b))
+               return nir_iadd(&db, a, b);
+            return nir_ior(&db, a, b);
+         }
+         return nullptr;
+      };
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type != nir_deref_type_array ||
+                !nir_deref_mode_must_be(deref, nir_var_mem_shared))
+               continue;
+            nir_def *idx = deref->arr.index.ssa;
+            if (!idx || nir_def_instr(idx)->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_def_as_alu(idx);
+            if (alu->op != nir_op_ushr)
+               continue;
+            nir_scalar sc = nir_scalar_resolved(alu->src[1].src.ssa, 0);
+            if (!nir_scalar_is_const(sc))
+               continue;
+            const uint32_t sh = static_cast<uint32_t>(nir_scalar_as_uint(sc));
+            if (sh == 0u || sh > 4u)
+               continue;
+            db.cursor = nir_before_instr(instr);
+            nir_def *src0 = nir_channel(&db, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            if (nir_def *folded = try_rshift(try_rshift, src0, sh, 0)) {
+               nir_src_rewrite(&deref->arr.index, folded);
+            }
+         }
+      }
+   }
+}
+
 } // namespace
 
 gm_aco_compiled_shader
@@ -252,6 +361,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    const unsigned wave_size = gm_mesa_choose_compute_wave_size(
        nir, rad_info, opts.requires_simdgroup_32,
        opts.gfx12_cs_divergent_wave32, opts.gfx12_cs_private_stack_opt);
+   nir->info.min_subgroup_size = wave_size;
+   nir->info.max_subgroup_size = wave_size;
 
    /* 4. Lower cooperative matrices if present (shared hoisted pass + LDS explicit IO). */
    if (nir->info.cs.has_cooperative_matrix) {
@@ -260,8 +371,11 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+               glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, nullptr);
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
@@ -280,6 +394,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dead_cf);
       NIR_PASS(_, nir, nir_opt_dce);
+      fold_shared_deref_ushr_indices(nir);
    } else {
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
@@ -296,6 +411,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dead_cf);
       NIR_PASS(_, nir, nir_opt_dce);
+      fold_shared_deref_ushr_indices(nir);
    }
 
    /* 5. Standard compute NIR lowering & optimization passes before ACO isel. */
@@ -373,38 +489,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    idiv_opts.allow_fp16 = true;
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
 
-   if (opts.dynamic_workgroup_size && opts.stage_table_va_arg.used) {
-      if (!gm_mesa_lower_dynamic_workgroup_size(nir, args, opts.stage_table_va_arg)) {
-         result.error = "gm_mesa_lower_dynamic_workgroup_size failed";
-         return result;
-      }
-      result.has_partial_tg_guard = true;
-      result.uses_stage_table = true;
-      nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-dynamic-wg");
-   }
-
-   const unsigned wg_size =
-       nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
-   const ac_nir_lower_intrinsics_to_args_options args_opts = {
-       .gfx_level = rad_info->gfx_level,
-       .has_ls_vgpr_init_bug = false,
-       .hw_stage = AC_HW_COMPUTE_SHADER,
-       .wave_size = wave_size,
-       .workgroup_size = wg_size ? wg_size : 1024,
-       .use_llvm = false,
-       .load_grid_size_from_user_sgpr = false,
-   };
-   NIR_PASS(_, nir, ac_nir_lower_intrinsics_to_args, args, &args_opts);
-
-   NIR_PASS(_, nir, nir_opt_dce);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_opt_cse);
-   NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
-   NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
-
    /* Bounded NIR loop optimization & unrolling (matches RADV max_unroll_iterations=32)
-    * BEFORE load/store vectorization and GFX12 ds_read_b128 coalescing.
+    * BEFORE shared-to-subgroup DPP folding, ac_nir_lower_intrinsics_to_args,
+    * load/store vectorization, and GFX12 ds_read_b128 coalescing.
     * Skip hand-tuned internal meta shaders (which manage their own VGPR/unroll budgets).
     * Triage kill-switch: GARNET_NO_LOOP_UNROLL=1 disables loop unrolling. */
    const char *no_unroll_env = std::getenv("GARNET_NO_LOOP_UNROLL");
@@ -444,6 +531,140 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       }
       NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
    }
+
+   /* Promote typed nir_var_mem_shared arrays to subgroup shuffles (DPP row_share) when
+    * workgroup_size is statically known (matches RADV radv_shader.c:858-875).
+    * Triage kill-switch: GARNET_NO_SHARED_TO_SUBGROUP=1. */
+   bool has_typed_shared_vars = false;
+   nir_foreach_variable_with_modes (v, nir, nir_var_mem_shared) {
+      (void)v;
+      has_typed_shared_vars = true;
+      break;
+   }
+   if (has_typed_shared_vars) {
+      const char *no_s2s_env = std::getenv("GARNET_NO_SHARED_TO_SUBGROUP");
+      const bool allow_s2s = !(no_s2s_env && std::strcmp(no_s2s_env, "1") == 0);
+      if (allow_s2s && !opts.dynamic_workgroup_size &&
+          !nir->info.workgroup_size_variable && nir->info.workgroup_size[0] > 0) {
+         fold_shared_deref_ushr_indices(nir);
+         nir_opt_shared_vars_to_subgroup_options s2s_opts = {};
+         s2s_opts.optimize_constant_access_to_uniform = true;
+         s2s_opts.optimize_divergent_access_to_shuffle = true;
+         s2s_opts.linear_workgroup_ids = true;
+         s2s_opts.ballot_num_components = 1;
+         s2s_opts.ballot_size = wave_size;
+         bool s2s_progress = false;
+         NIR_PASS(s2s_progress, nir, nir_opt_shared_vars_to_subgroup, &s2s_opts);
+         if (s2s_progress) {
+            NIR_PASS(_, nir, nir_opt_dead_write_vars);
+            NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, nullptr);
+            /* Fold intra-row shuffle(val, (lane & ~15) | k) into nir_masked_swizzle_amd
+             * so ACO emits zero-cycle inline GFX12 DPP row_share:0..15 on v_fmac_f32
+             * instead of ds_bpermute_b32 (matches radv_nir_opt_tid_function.c:441-442). */
+            nir_foreach_function_impl (impl, nir) {
+               nir_builder sb = nir_builder_create(impl);
+               const uint32_t wave_mask = wave_size - 1u;
+               const uint32_t hi_bits = wave_mask & ~0x1Fu;
+               auto match_lane_and = [&](nir_def *d, uint32_t &out_and5) -> bool {
+                  if (!d || nir_def_instr(d)->type != nir_instr_type_alu)
+                     return false;
+                  nir_alu_instr *alu = nir_def_as_alu(d);
+                  if (alu->op != nir_op_iand)
+                     return false;
+                  nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, 0);
+                  nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, 0);
+                  if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+                     std::swap(s0, s1);
+                  if (!nir_scalar_is_const(s1) || !nir_scalar_is_intrinsic(s0) ||
+                      nir_scalar_intrinsic_op(s0) != nir_intrinsic_load_subgroup_invocation)
+                     return false;
+                  const uint32_t m = static_cast<uint32_t>(nir_scalar_as_uint(s1));
+                  if ((m & hi_bits) != hi_bits)
+                     return false;
+                  out_and5 = m & 0x1Fu;
+                  return true;
+               };
+               nir_foreach_block (block, impl) {
+                  nir_foreach_instr_safe (instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic != nir_intrinsic_shuffle ||
+                         intr->def.bit_size != 32 || intr->def.num_components != 1)
+                        continue;
+                     nir_def *idx = intr->src[1].ssa;
+                     uint32_t and5 = 0u, xor5 = 0u;
+                     bool matched = match_lane_and(idx, and5);
+                     if (!matched && nir_def_instr(idx)->type == nir_instr_type_alu) {
+                        nir_alu_instr *alu = nir_def_as_alu(idx);
+                        if (alu->op == nir_op_ior || alu->op == nir_op_ixor || alu->op == nir_op_iadd) {
+                           nir_def *a = alu->src[0].src.ssa;
+                           nir_def *b = alu->src[1].src.ssa;
+                           nir_scalar sa = nir_scalar_resolved(a, 0);
+                           nir_scalar sb_s = nir_scalar_resolved(b, 0);
+                           if (nir_scalar_is_const(sa) && !nir_scalar_is_const(sb_s)) {
+                              std::swap(a, b);
+                              std::swap(sa, sb_s);
+                           }
+                           if (nir_scalar_is_const(sb_s) && match_lane_and(a, and5)) {
+                              const uint32_t k = static_cast<uint32_t>(nir_scalar_as_uint(sb_s));
+                              if (k <= 0x1Fu && ((alu->op == nir_op_ixor) || (k & and5) == 0u)) {
+                                 xor5 = k;
+                                 matched = true;
+                              }
+                           }
+                        }
+                     }
+                     if (!matched)
+                        continue;
+                     sb.cursor = nir_before_instr(instr);
+                     nir_def *swz = nir_masked_swizzle_amd(
+                         &sb, intr->src[0].ssa, (xor5 << 10u) | and5, .fetch_inactive = true);
+                     nir_def_rewrite_uses(&intr->def, swz);
+                     nir_instr_remove(instr);
+                  }
+               }
+            }
+            NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
+            NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+         }
+      }
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, nullptr);
+   }
+
+   if (opts.dynamic_workgroup_size && opts.stage_table_va_arg.used) {
+      if (!gm_mesa_lower_dynamic_workgroup_size(nir, args, opts.stage_table_va_arg)) {
+         result.error = "gm_mesa_lower_dynamic_workgroup_size failed";
+         return result;
+      }
+      result.has_partial_tg_guard = true;
+      result.uses_stage_table = true;
+      nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-dynamic-wg");
+   }
+
+   const unsigned wg_size =
+       nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   const ac_nir_lower_intrinsics_to_args_options args_opts = {
+       .gfx_level = rad_info->gfx_level,
+       .has_ls_vgpr_init_bug = false,
+       .hw_stage = AC_HW_COMPUTE_SHADER,
+       .wave_size = wave_size,
+       .workgroup_size = wg_size ? wg_size : 1024,
+       .use_llvm = false,
+       .load_grid_size_from_user_sgpr = false,
+   };
+   NIR_PASS(_, nir, ac_nir_lower_intrinsics_to_args, args, &args_opts);
+
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
