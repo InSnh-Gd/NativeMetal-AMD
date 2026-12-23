@@ -891,17 +891,21 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 const bool is_tile = (entry_.stage == AirStage::Tile);
                 const bool is_compute = (entry_.stage == AirStage::Compute);
                 const bool explicit_layout = (arg.type_name.find("layout_explicit") != std::string::npos);
+                const bool implicit_layout = (arg.type_name.find("layout_implicit") != std::string::npos);
+                const uint32_t eff_stride =
+                    arg.type_size ? arg.type_size
+                                  : (implicit_layout ? arg.type_align : 0u);
                 if ((!is_compute && !is_tile) || !opts_.bindless || imageblock_stride_ ||
-                    !arg.type_size || arg.type_size > 32768 || arg.address_space > 4 ||
-                    (is_compute && !explicit_layout)) {
+                    !eff_stride || eff_stride > 32768 || arg.address_space > 4 ||
+                    (is_compute && !explicit_layout && !implicit_layout)) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
                 }
-                imageblock_stride_ = arg.type_size;
-                meta_.imageblock_stride = arg.type_size;
+                imageblock_stride_ = eff_stride;
+                meta_.imageblock_stride = eff_stride;
                 uses_buffer_va_table_ = true;
                 meta_.uses_bindless = true;
                 meta_.uses_shared_mem = true;
-                // air.imageblock_data / read / write address this LDS imageblock.
+                // air.imageblock_data / read / write / implicit load+store address this LDS imageblock.
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::ThreadgroupBuffer;
                 av.ptr.address_space = 4;

@@ -174,13 +174,121 @@ struct FunctionRunResult {
     std::string disasm_snippet;
 };
 
+static std::string strip_vis_fn_suffix(const std::string &name) {
+    static constexpr const char kSuffix[] = ".MTL_VISIBLE_FN_REF";
+    const size_t slen = sizeof(kSuffix) - 1u;
+    if (name.size() > slen && name.compare(name.size() - slen, slen, kSuffix) == 0) {
+        return name.substr(0, name.size() - slen);
+    }
+    return name;
+}
+
+static std::shared_ptr<gm::air::AirModule> make_synthetic_stub_module(
+    const gm::air::AirModule &host_mod,
+    const std::string &fn_name,
+    uint32_t ret_tid,
+    const std::vector<uint32_t> &arg_tids) {
+    auto stub = std::make_shared<gm::air::AirModule>();
+    stub->types = host_mod.types;
+    stub->data_layout = host_mod.data_layout;
+    stub->target_triple = host_mod.target_triple;
+    stub->values.emplace_back(); // reserve index 0
+
+    gm::air::AirFunction sf;
+    sf.name = fn_name;
+    sf.is_declaration = false;
+    sf.arg_type_ids = arg_tids;
+    for (size_t i = 0; i < arg_tids.size(); ++i) {
+        const uint32_t vid = static_cast<uint32_t>(stub->values.size());
+        gm::air::AirValueRef vr;
+        vr.kind = gm::air::ValueKind::Argument;
+        vr.index = static_cast<uint32_t>(i);
+        vr.type_id = arg_tids[i];
+        stub->values.push_back(vr);
+        sf.arg_value_ids.push_back(vid);
+    }
+    gm::air::AirBasicBlock bb;
+    gm::air::AirInst ret;
+    ret.kind = gm::air::InstKind::Ret;
+    const bool is_void = (ret_tid >= stub->types.size() ||
+                          stub->types[ret_tid].kind == gm::air::TypeKind::Void);
+    if (!is_void) {
+        gm::air::AirConstant z;
+        z.kind = gm::air::ValueKind::ConstNull;
+        z.type_id = ret_tid;
+        stub->constants.push_back(z);
+        const uint32_t z_vid = static_cast<uint32_t>(stub->values.size());
+        gm::air::AirValueRef vr;
+        vr.kind = gm::air::ValueKind::ConstNull;
+        vr.index = 0u;
+        vr.type_id = ret_tid;
+        stub->values.push_back(vr);
+        ret.operands.push_back(z_vid);
+        ret.type_id = ret_tid;
+    }
+    bb.insts.push_back(ret);
+    sf.blocks.push_back(std::move(bb));
+    stub->functions.push_back(std::move(sf));
+    return stub;
+}
+
+static void populate_synthetic_bindings(
+    const gm::air::AirModule &mod,
+    const gm::air::AirEntryPointMeta &entry,
+    gm::air::GmAirLoweringOptions &lopts,
+    std::vector<std::shared_ptr<gm::air::AirModule>> &keep_alive) {
+    for (const auto &cf : mod.functions) {
+        if (!cf.is_declaration) continue;
+        const std::string base = strip_vis_fn_suffix(cf.name);
+        if (base == cf.name) continue;
+        uint32_t ret_tid = 0u;
+        if (cf.func_type_id < mod.types.size()) {
+            ret_tid = mod.types[cf.func_type_id].elem_type;
+        }
+        auto stub = make_synthetic_stub_module(mod, base, ret_tid, cf.arg_type_ids);
+        keep_alive.push_back(stub);
+        gm::air::GmAirLinkedFunctionTarget tgt;
+        tgt.module = stub;
+        tgt.entry_name = base;
+        lopts.linked_functions[base] = tgt;
+        lopts.linked_functions[cf.name] = tgt;
+    }
+
+    const gm::air::AirFunction *efn = mod.find_function_by_name(entry.func_name);
+    if (!efn) return;
+    uint32_t vft_ret_tid = 0u;
+    bool found_vft_call = false;
+    for (const auto &bb : efn->blocks) {
+        for (const auto &ins : bb.insts) {
+            if (ins.kind == gm::air::InstKind::Call && !mod.lookup_function(ins.callee_val_id)) {
+                vft_ret_tid = ins.type_id;
+                found_vft_call = true;
+                break;
+            }
+        }
+        if (found_vft_call) break;
+    }
+    for (const auto &arg : entry.inputs) {
+        if (arg.kind != gm::air::AirArgKind::VisibleFunctionTable) continue;
+        if (lopts.visible_function_tables.count(arg.location_index)) continue;
+        const std::string stub_name = "__corpus_synth_vft_loc" + std::to_string(arg.location_index);
+        auto stub = make_synthetic_stub_module(mod, stub_name, vft_ret_tid, {});
+        keep_alive.push_back(stub);
+        gm::air::GmAirLinkedFunctionTarget tgt;
+        tgt.module = stub;
+        tgt.entry_name = stub_name;
+        lopts.visible_function_tables[arg.location_index].push_back(tgt);
+    }
+}
+
 static FunctionRunResult run_single_function_inproc(
     const gm::air::MtlbFunctionEntry &fn,
     enum radeon_family family,
     const struct radeon_info &rad_info,
     const nir_shader_compiler_options &nir_opts,
     const uint32_t workgroup_size[3],
-    bool record_asm) {
+    bool record_asm,
+    bool synth_bindings = false) {
     FunctionRunResult res;
     std::string err;
 
@@ -240,6 +348,11 @@ static FunctionRunResult run_single_function_inproc(
             std::memset(b.data, 0, sizeof(b.data));
             lopts.func_constants[fc.index] = b;
         }
+    }
+
+    std::vector<std::shared_ptr<gm::air::AirModule>> synth_mods;
+    if (synth_bindings) {
+        populate_synthetic_bindings(mod, *entry, lopts, synth_mods);
     }
 
     gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(comp_opts, mod, *entry, lopts);
@@ -325,10 +438,11 @@ static FunctionRunResult run_single_function_isolated(
     const struct radeon_info &rad_info,
     const nir_shader_compiler_options &nir_opts,
     const uint32_t workgroup_size[3],
-    bool record_asm) {
+    bool record_asm,
+    bool synth_bindings = false) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm);
+        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
     }
     std::fflush(stdout);
     std::fflush(stderr);
@@ -336,12 +450,12 @@ static FunctionRunResult run_single_function_isolated(
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
-        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm);
+        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
     }
     if (pid == 0) {
         close(pipefd[0]);
         FunctionRunResult r =
-            run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm);
+            run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
         // Serialize compact result
         uint32_t flags = (r.compiled ? 1u : 0u) | (r.unsupported ? 2u : 0u) | (r.failed ? 4u : 0u) |
                          (r.has_cfg_pc ? 8u : 0u) | (r.has_wmma_mnemonic ? 16u : 0u);
@@ -525,7 +639,8 @@ static int run_framework_sweep(const fs::path &fw_dir,
                                unsigned shard_idx,
                                unsigned shard_cnt,
                                bool isolate,
-                               bool verbose) {
+                               bool verbose,
+                               bool synth_bindings) {
     struct radeon_info rad_info = {};
     nir_shader_compiler_options nir_opts = {};
     if (!gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad_info, &nir_opts)) {
@@ -614,8 +729,8 @@ static int run_framework_sweep(const fs::path &fw_dir,
 
             const uint32_t default_wg[3] = {64, 1, 1};
             FunctionRunResult r = isolate
-                ? run_single_function_isolated(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false)
-                : run_single_function_inproc(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false);
+                ? run_single_function_isolated(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false, synth_bindings)
+                : run_single_function_inproc(fn, CHIP_GFX1200, rad_info, nir_opts, default_wg, false, synth_bindings);
 
             if (verbose && r.unsupported)
                 std::printf("  UNSUP %s %s::%s -> %s\n", fn.type == 2 ? "kernel" : "vs/fs",
@@ -737,6 +852,7 @@ int main(int argc, char **argv) {
     unsigned shard_cnt = 1;
     bool isolate = false;
     bool verbose = false;
+    bool synth_bindings = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--msl") == 0 && i + 1 < argc) {
@@ -759,6 +875,8 @@ int main(int argc, char **argv) {
             isolate = true;
         } else if (std::strcmp(argv[i], "--verbose") == 0) {
             verbose = true;
+        } else if (std::strcmp(argv[i], "--synth-bindings") == 0) {
+            synth_bindings = true;
         }
     }
 
@@ -783,7 +901,7 @@ int main(int argc, char **argv) {
             rc = 1;
     }
     if (!fw_dir.empty()) {
-        if (run_framework_sweep(fw_dir, filter, max_fns_per_file, shard_idx, shard_cnt, isolate, verbose) != 0)
+        if (run_framework_sweep(fw_dir, filter, max_fns_per_file, shard_idx, shard_cnt, isolate, verbose, synth_bindings) != 0)
             rc = 1;
     }
 

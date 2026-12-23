@@ -623,6 +623,82 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
         return true;
     }
 
+    // Implicit-layout imageblock load:
+    //   air.load.implicit_imageblock.*(i32 color_index, <2 x iN> xy, i32 slice, iM sample)
+    if (starts_with(name, "air.load.implicit_imageblock.")) {
+        if (!imageblock_stride_) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "implicit imageblock load without imageblock layout");
+        }
+        auto is_zero_arg = [&](unsigned idx) -> bool {
+            uint64_t v = 0;
+            return idx < args.size() && args[idx].ssa && eval_const_u64(args[idx].ssa, v) && v == 0u;
+        };
+        if (args.size() != 4u || !is_zero_arg(0u) || !is_zero_arg(2u) || !is_zero_arg(3u) ||
+            !args[1].ssa || args[1].ssa->num_components != 2u) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "unsupported implicit imageblock load arguments: " + name);
+        }
+        uint32_t nc = 4, bs = 16;
+        bool fp = true;
+        if (!get_vec_info(inst.type_id, nc, bs, fp) || nc == 0u ||
+            nc * std::max(1u, bs / 8u) > imageblock_stride_) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "implicit imageblock load exceeds pixel stride: " + name);
+        }
+        nir_def *xy = nir_u2u32(&b_, args[1].ssa);
+        nir_def *w = imageblock_parameter(0);
+        nir_def *h = imageblock_parameter(1);
+        nir_def *base = imageblock_parameter(2);
+        nir_def *x = nir_umin(&b_, nir_channel(&b_, xy, 0), nir_iadd_imm(&b_, w, -1));
+        nir_def *y = nir_umin(&b_, nir_channel(&b_, xy, 1), nir_iadd_imm(&b_, h, -1));
+        nir_def *addr = nir_iadd(&b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)),
+                                                         imageblock_stride_));
+        struct _nir_load_shared_indices load{};
+        load.align_mul = std::max(2u, bs / 8u);
+        out.ssa = _nir_build_load_shared(&b_, nc, bs, addr, load);
+        handled = true;
+        return true;
+    }
+
+    // Implicit-layout imageblock store:
+    //   air.store.implicit_imageblock.*(val, i32 color_index, <2 x iN> xy, i32 slice, iM sample)
+    if (starts_with(name, "air.store.implicit_imageblock.")) {
+        if (!imageblock_stride_) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "implicit imageblock store without imageblock layout");
+        }
+        auto is_zero_arg = [&](unsigned idx) -> bool {
+            uint64_t v = 0;
+            return idx < args.size() && args[idx].ssa && eval_const_u64(args[idx].ssa, v) && v == 0u;
+        };
+        if (args.size() != 5u || !args[0].ssa || !is_zero_arg(1u) || !is_zero_arg(3u) ||
+            !is_zero_arg(4u) || !args[2].ssa || args[2].ssa->num_components != 2u) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "unsupported implicit imageblock store arguments: " + name);
+        }
+        nir_def *val = args[0].ssa;
+        if (val->num_components == 0u ||
+            val->num_components * std::max(1u, val->bit_size / 8u) > imageblock_stride_) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "implicit imageblock store exceeds pixel stride: " + name);
+        }
+        nir_def *xy = nir_u2u32(&b_, args[2].ssa);
+        nir_def *w = imageblock_parameter(0);
+        nir_def *h = imageblock_parameter(1);
+        nir_def *base = imageblock_parameter(2);
+        nir_def *x = nir_umin(&b_, nir_channel(&b_, xy, 0), nir_iadd_imm(&b_, w, -1));
+        nir_def *y = nir_umin(&b_, nir_channel(&b_, xy, 1), nir_iadd_imm(&b_, h, -1));
+        nir_def *addr = nir_iadd(&b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)),
+                                                         imageblock_stride_));
+        struct _nir_store_shared_indices st{};
+        st.write_mask = BITFIELD_MASK(val->num_components);
+        st.align_mul = std::max(2u, val->bit_size / 8u);
+        _nir_build_store_shared(&b_, val, addr, st);
+        handled = true;
+        return true;
+    }
+
     return true;
 }
 

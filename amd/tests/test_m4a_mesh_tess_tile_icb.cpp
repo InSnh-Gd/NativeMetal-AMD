@@ -408,6 +408,40 @@ int main(int argc, char **argv) {
                     ralloc_free(tile_out.nir);
                 }
             }
+
+            /* 5b. Compute implicit-layout imageblock (half4, stride from arg_type_align_size=8) */
+            const AirEntryPointMeta *imp_ep = find_entry(mod, "compute_implicit_imageblock_rw");
+            check(imp_ep && imp_ep->stage == AirStage::Compute,
+                  (std::string("metadata compute implicit imageblock ") + ftag).c_str());
+            if (imp_ep) {
+                GmAirLoweringOptions lopts;
+                lopts.bindless = true;
+                auto imp_out = lower_air_to_nir(copts, mod, *imp_ep, lopts);
+                check(imp_out.status == GM_AIR_OK && imp_out.nir &&
+                          imp_out.meta.imageblock_stride == 8u && imp_out.meta.uses_shared_mem,
+                      (std::string("lower compute implicit imageblock ") + ftag).c_str(),
+                      imp_out.error_detail);
+                if (imp_out.nir) {
+                    nir_validate_shader(imp_out.nir, "test_m4a: compute_implicit_imageblock");
+                    gm_aco_compute_compile_options aco_opts;
+                    aco_opts.family = fam;
+                    auto compiled = gm_mesa_compile_compute_nir_gfx12(imp_out.nir, &rad_info, aco_opts);
+                    check(compiled.ok && !compiled.code.empty(),
+                          (std::string("ACO compile compute implicit imageblock ") + ftag).c_str(),
+                          compiled.error);
+                    ralloc_free(imp_out.nir);
+                }
+            }
+            const AirEntryPointMeta *imp_bad = find_entry(mod, "compute_implicit_imageblock_bad_slice");
+            if (imp_bad) {
+                GmAirLoweringOptions lopts;
+                lopts.bindless = true;
+                auto bad_out = lower_air_to_nir(copts, mod, *imp_bad, lopts);
+                check(bad_out.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !bad_out.nir,
+                      (std::string("reject implicit imageblock non-zero slice ") + ftag).c_str(),
+                      bad_out.error_detail);
+                if (bad_out.nir) ralloc_free(bad_out.nir);
+            }
         }
 
         /* 6. Class A nir_builder GPU ICB Expanders ("icb_expand_compute", "icb_expand_draw") */

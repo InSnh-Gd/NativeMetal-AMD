@@ -19,6 +19,8 @@ declare i32 @air.get_imageblock_num_samples() local_unnamed_addr
 declare ptr addrspace(4) @air.imageblock_data(<2 x i32>, i32, i32) local_unnamed_addr
 declare <4 x float> @air.imageblock_read.v4f32(ptr addrspace(4), <2 x i32>) local_unnamed_addr
 declare void @air.imageblock_write.v4f32(ptr addrspace(4), <4 x float>, <2 x i32>) local_unnamed_addr
+declare <4 x half> @air.load.implicit_imageblock.v4f16(i32, <2 x i16>, i32, i16) local_unnamed_addr
+declare void @air.store.implicit_imageblock.v4f16(<4 x half>, i32, <2 x i16>, i32, i16) local_unnamed_addr
 
 %struct.vs_out = type { <4 x float>, <4 x float> }
 
@@ -130,8 +132,31 @@ entry:
   ret <4 x float> %in_col
 }
 
+; 8. Compute implicit-layout imageblock (!air.kernel, half4, align=8, sz=0)
+define void @compute_implicit_imageblock_rw(ptr addrspace(4) %imgblk, <2 x i16> %tpos, ptr addrspace(1) writeonly %out_buf) local_unnamed_addr {
+entry:
+  %c = call <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %tpos, i32 0, i16 0)
+  %scaled = fmul <4 x half> %c, <half 2.0, half 2.0, half 2.0, half 2.0>
+  call void @air.store.implicit_imageblock.v4f16(<4 x half> %scaled, i32 0, <2 x i16> %tpos, i32 0, i16 0)
+  %c0 = extractelement <4 x half> %scaled, i32 0
+  %f0 = fpext half %c0 to float
+  store float %f0, ptr addrspace(1) %out_buf, align 4
+  ret void
+}
+
+; 9. Negative: non-zero implicit imageblock slice must fail closed
+define void @compute_implicit_imageblock_bad_slice(ptr addrspace(4) %imgblk, <2 x i16> %tpos, ptr addrspace(1) writeonly %out_buf) local_unnamed_addr {
+entry:
+  %c = call <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %tpos, i32 1, i16 0)
+  %c0 = extractelement <4 x half> %c, i32 0
+  %f0 = fpext half %c0 to float
+  store float %f0, ptr addrspace(1) %out_buf, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
+!air.kernel = !{!80, !90}
 !air.object = !{!10}
 !air.mesh = !{!20, !30}
 !air.vertex = !{!40, !50}
@@ -204,3 +229,14 @@ entry:
 !72 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !73 = !{!74}
 !74 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.perspective", !"air.arg_type_name", !"float4"}
+
+; Compute implicit-layout imageblock entries (sz omitted -> inferred from arg_type_align_size=8)
+!80 = !{ptr @compute_implicit_imageblock_rw, !81, !82, !86}
+!81 = !{}
+!82 = !{!83, !84, !85}
+!83 = !{i32 0, !"air.imageblock", !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<ColorData, layout_implicit>"}
+!84 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2"}
+!85 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}
+!86 = !{!"air.reqd_workgroup_size", i32 16, i32 16, i32 1}
+
+!90 = !{ptr @compute_implicit_imageblock_bad_slice, !81, !82, !86}
