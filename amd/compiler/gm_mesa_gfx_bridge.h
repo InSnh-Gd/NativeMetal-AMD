@@ -583,4 +583,32 @@ gm_aco_compiled_shader gm_nir_meta_occlusion_resolve_gfx12(
     enum radeon_family family,
     const GmOcclusionResolveOptions &opts = {});
 
+/*
+ * Pure nir_builder compute meta-shader transposing Metal instance descriptors
+ * (Default min stride 64B / UserID min stride 68B) into 64B GFX12/RADV
+ * Bvh8VkInstance records (bit-for-bit identical to pack_metal_instances_to_vk):
+ *   slot 0 (SSBO ro): Metal MTLAccelerationStructure{,UserID}InstanceDescriptor[]
+ *   slot 1 (SSBO wo): 64B row-major Bvh8VkInstance[]
+ *                     (+0..47 mat3x4, +48 id|mask, +52 sbt|flags, +56..63 blas_va)
+ *   slot 2 (SSBO ro): uint64_t blas_va_table[] (writes 0ull when index >= blas_count)
+ *   slot 3 (UBO  ro, 32B): GmRtInstanceTransposeParams
+ * workgroup_size = (64, 1, 1), 0 LDS, 0 scratch.
+ */
+struct GmRtInstanceTransposeParams {
+   uint32_t instance_count = 0u;
+   uint32_t src_stride = 64u;
+   uint32_t desc_type = 0u;        /* 0 = Default (min stride 64), 1 = UserID (min stride 68) */
+   uint32_t blas_count = 0u;
+   uint64_t src_byte_offset = 0ull;
+   uint32_t reserved0 = 0u;
+   uint32_t reserved1 = 0u;
+};
+static_assert(sizeof(GmRtInstanceTransposeParams) == 32u,
+              "GmRtInstanceTransposeParams must be exactly 32 bytes");
+
+gm_aco_compiled_shader gm_nir_meta_rt_instance_transpose_gfx12(
+    enum radeon_family family,
+    bool record_asm = true,
+    bool record_ir = false);
+
 #endif /* GM_MESA_GFX_BRIDGE_H */

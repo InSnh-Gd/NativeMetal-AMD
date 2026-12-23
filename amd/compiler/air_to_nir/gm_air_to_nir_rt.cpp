@@ -852,15 +852,18 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                     &b_, 1, 32, &rq->def, .committed = true,
                     .ray_query_value = nir_ray_query_value_intersection_t);
 
+                nir_def *geom_idx = nir_rq_load(
+                    &b_, 1, 32, &rq->def, .committed = false,
+                    .ray_query_value = nir_ray_query_value_intersection_geometry_index);
                 nir_def *sc_hit = nullptr;
                 nir_def *sc_t = nullptr;
                 nir_def *sc_u = nullptr;
                 if (is_curve) {
-                    emit_rt_sidecar_curve_intersect(sidecar_va, prim_id, cand_ro, cand_rd,
+                    emit_rt_sidecar_curve_intersect(sidecar_va, geom_idx, prim_id, cand_ro, cand_rd,
                                                     cand_tmin, cur_tmax, sc_hit, sc_t, sc_u);
                 } else {
                     nir_def *mt = nir_load_var(&b_, rq_ref.rq_motion_time_var);
-                    emit_rt_sidecar_motion_intersect(sidecar_va, prim_id, cand_ro, cand_rd,
+                    emit_rt_sidecar_motion_intersect(sidecar_va, geom_idx, prim_id, cand_ro, cand_rd,
                                                      cand_tmin, cur_tmax, mt, sc_hit, sc_t);
                 }
 

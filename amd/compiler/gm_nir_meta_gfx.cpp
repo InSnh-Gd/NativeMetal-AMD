@@ -366,3 +366,130 @@ gm_nir_meta_occlusion_resolve_gfx12(enum radeon_family family,
    ralloc_free(b.shader);
    return res;
 }
+
+gm_aco_compiled_shader
+gm_nir_meta_rt_instance_transpose_gfx12(enum radeon_family family,
+                                        bool record_asm,
+                                        bool record_ir)
+{
+   gm_aco_compiled_shader err;
+   struct radeon_info rad_info = {};
+   nir_shader_compiler_options nir_opts = {};
+   if (!gm_mesa_init_gfx12_target(family, &rad_info, &nir_opts)) {
+      err.error = "gm_nir_meta_rt_instance_transpose_gfx12: unsupported GFX12 family";
+      return err;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                  "gm_meta_rt_instance_transpose");
+   b.shader->info.internal = true;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 3;
+   b.shader->info.num_ubos = 1;
+
+   nir_def *src_buf = make_stage_res_handle(b, 0u);
+   nir_def *dst_buf = make_stage_res_handle(b, 1u);
+   nir_def *blas_buf = make_stage_res_handle(b, 2u);
+   nir_def *prm_buf = make_stage_res_handle(b, 3u);
+
+   struct _nir_load_ubo_indices pidx = {};
+   pidx.align_mul = 16;
+   pidx.range = 32;
+   nir_def *p0 = _nir_build_load_ubo(&b, 4, 32, prm_buf, nir_imm_int(&b, 0), pidx);
+   nir_def *p1 = _nir_build_load_ubo(&b, 4, 32, prm_buf, nir_imm_int(&b, 16), pidx);
+
+   nir_def *instance_count = nir_channel(&b, p0, 0);
+   nir_def *src_stride = nir_channel(&b, p0, 1);
+   nir_def *desc_type = nir_channel(&b, p0, 2);
+   nir_def *blas_count = nir_channel(&b, p0, 3);
+   nir_def *src_off_lo = nir_channel(&b, p1, 0);
+   nir_def *src_off_hi = nir_channel(&b, p1, 1);
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *is_user_id = nir_ieq_imm(&b, desc_type, 1);
+   nir_def *min_stride = nir_bcsel(&b, is_user_id, nir_imm_int(&b, 68), nir_imm_int(&b, 64));
+
+   nir_def *hdr_ok = nir_iand(
+       &b,
+       nir_iand(&b, nir_ult(&b, tid, instance_count), nir_ule_imm(&b, desc_type, 1)),
+       nir_iand(&b, nir_uge(&b, src_stride, min_stride),
+                nir_ieq_imm(&b, nir_iand_imm(&b, nir_ior(&b, src_stride, src_off_lo), 3), 0)));
+   nir_def *src_off64 = nir_iadd(&b, nir_u2u64(&b, src_off_lo),
+                                 nir_imul(&b, nir_u2u64(&b, tid), nir_u2u64(&b, src_stride)));
+   nir_def *end_ok = nir_iand(
+       &b, nir_ieq_imm(&b, src_off_hi, 0),
+       nir_uge(&b, nir_imm_int64(&b, 0x100000000ull),
+               nir_iadd(&b, src_off64, nir_u2u64(&b, min_stride))));
+
+   nir_if *in_bounds = nir_push_if(&b, nir_iand(&b, hdr_ok, end_ok));
+   {
+      nir_def *src_off = nir_u2u32(&b, src_off64);
+      struct _nir_load_ssbo_indices sidx = {};
+      sidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+      sidx.align_mul = 4;
+      nir_def *c0 = _nir_build_load_ssbo(&b, 4, 32, src_buf, src_off, sidx);
+      nir_def *c1 = _nir_build_load_ssbo(&b, 4, 32, src_buf, nir_iadd_imm(&b, src_off, 16), sidx);
+      nir_def *c2 = _nir_build_load_ssbo(&b, 4, 32, src_buf, nir_iadd_imm(&b, src_off, 32), sidx);
+      nir_def *meta = _nir_build_load_ssbo(&b, 4, 32, src_buf, nir_iadd_imm(&b, src_off, 48), sidx);
+
+      /* Column-major packed_float4x3 (cols[0..3][0..2]) -> row-major mat3x4. */
+      nir_def *row0 = nir_vec4(&b, nir_channel(&b, c0, 0), nir_channel(&b, c0, 3),
+                               nir_channel(&b, c1, 2), nir_channel(&b, c2, 1));
+      nir_def *row1 = nir_vec4(&b, nir_channel(&b, c0, 1), nir_channel(&b, c1, 0),
+                               nir_channel(&b, c1, 3), nir_channel(&b, c2, 2));
+      nir_def *row2 = nir_vec4(&b, nir_channel(&b, c0, 2), nir_channel(&b, c1, 1),
+                               nir_channel(&b, c2, 0), nir_channel(&b, c2, 3));
+
+      nir_def *options = nir_channel(&b, meta, 0);
+      nir_def *mask = nir_channel(&b, meta, 1);
+      nir_def *ift_off = nir_channel(&b, meta, 2);
+      nir_def *blas_idx = nir_channel(&b, meta, 3);
+
+      nir_def *uid = tid;
+      nir_if *if_uid = nir_push_if(&b, is_user_id);
+      nir_def *uid_mem = _nir_build_load_ssbo(&b, 1, 32, src_buf,
+                                              nir_iadd_imm(&b, src_off, 64), sidx);
+      nir_pop_if(&b, if_uid);
+      uid = nir_if_phi(&b, uid_mem, tid);
+
+      /* Metal options bits [0..3] map 1:1 to kVkInst{CullDisable,FlipFacing,ForceOpaque,ForceNonOpaque}. */
+      nir_def *vk_flags = nir_iand_imm(&b, options, 0xFu);
+      nir_def *custom_and_mask = nir_ior(&b, nir_iand_imm(&b, uid, 0xFFFFFFu),
+                                         nir_ishl_imm(&b, nir_iand_imm(&b, mask, 0xFFu), 24));
+      nir_def *sbt_and_flags = nir_ior(&b, nir_iand_imm(&b, ift_off, 0xFFFFFFu),
+                                       nir_ishl_imm(&b, vk_flags, 24));
+
+      nir_def *zero2 = nir_imm_zero(&b, 2, 32);
+      nir_if *if_blas = nir_push_if(&b, nir_ult(&b, blas_idx, blas_count));
+      struct _nir_load_ssbo_indices bidx = {};
+      bidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
+      bidx.align_mul = 8;
+      nir_def *blas_va = _nir_build_load_ssbo(&b, 2, 32, blas_buf,
+                                              nir_ishl_imm(&b, blas_idx, 3), bidx);
+      nir_pop_if(&b, if_blas);
+      blas_va = nir_if_phi(&b, blas_va, zero2);
+
+      nir_def *tail = nir_vec4(&b, custom_and_mask, sbt_and_flags,
+                               nir_channel(&b, blas_va, 0), nir_channel(&b, blas_va, 1));
+
+      nir_def *dst_off = nir_ishl_imm(&b, tid, 6);
+      struct _nir_store_ssbo_indices didx = {};
+      didx.write_mask = 0xFu;
+      didx.align_mul = 16;
+      _nir_build_store_ssbo(&b, row0, dst_buf, dst_off, didx);
+      _nir_build_store_ssbo(&b, row1, dst_buf, nir_iadd_imm(&b, dst_off, 16), didx);
+      _nir_build_store_ssbo(&b, row2, dst_buf, nir_iadd_imm(&b, dst_off, 32), didx);
+      _nir_build_store_ssbo(&b, tail, dst_buf, nir_iadd_imm(&b, dst_off, 48), didx);
+   }
+   nir_pop_if(&b, in_bounds);
+
+   gm_aco_compute_compile_options copts;
+   copts.family = family;
+   copts.record_asm = record_asm;
+   copts.record_ir = record_ir;
+   gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+   ralloc_free(b.shader);
+   return res;
+}

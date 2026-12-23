@@ -748,6 +748,18 @@ test_meta_gfx_shaders(enum radeon_family family)
       GM_CHECK(!cs.ok, "occlusion resolve must reject rb_count > 32");
    }
 
+   /* Wave G3.1 RT Private instanceDescriptorBuffer GPU transpose meta-shader */
+   {
+      gm_aco_compiled_shader cs = gm_nir_meta_rt_instance_transpose_gfx12(family);
+      GM_CHECK(cs.ok && !cs.code.empty(), cs.error.c_str());
+      GM_CHECK(contains(cs.disasm, "global_load") && contains(cs.disasm, "global_store"),
+               "RT instance transpose must emit global_load and global_store");
+      GM_CHECK(cs.config.scratch_bytes_per_wave == 0u && cs.config.lds_size == 0u,
+               "RT instance transpose must use zero scratch and zero LDS");
+      gm_aco_compiled_shader bad = gm_nir_meta_rt_instance_transpose_gfx12(CHIP_NAVI21);
+      GM_CHECK(!bad.ok, "RT instance transpose must reject non-GFX12 family");
+   }
+
    /* P1 Vertex Amplification [[amplification_id]] lowering from Stage Table offset 464 */
    {
       struct radeon_info rad = {};

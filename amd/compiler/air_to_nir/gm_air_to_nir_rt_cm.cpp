@@ -180,9 +180,42 @@ void test_curve_cap_disk(nir_builder *b,
     nir_pop_if(b, nif);
 }
 
+/* Resolve optional 'RTDT' v1 multi-geometry sidecar directory header to the
+ * per-geometry sub-sidecar VA. Non-'RTDT' buffers pass through unchanged. */
+nir_def *resolve_rt_sidecar_dir_va(nir_builder *b, nir_def *sidecar_va, nir_def *geom_idx) {
+    nir_def *zero64 = nir_imm_int64(b, 0);
+    nir_if *if_nz = nir_push_if(b, nir_ine_imm(b, sidecar_va, 0));
+    nir_def *magic = load_g_u32_imm(b, sidecar_va, 0u);
+    nir_if *if_dir = nir_push_if(
+        b, nir_ieq_imm(b, magic, static_cast<int>(kGmNativeRtSidecarDirMagic)));
+    nir_def *dir_va = zero64;
+    if (geom_idx) {
+        nir_def *ver = load_g_u32_imm(b, sidecar_va, 4u);
+        nir_def *geom_count = load_g_u32_imm(b, sidecar_va, 8u);
+        nir_def *hdr_ok = nir_iand(b, nir_ieq_imm(b, ver, 1), nir_ult(b, geom_idx, geom_count));
+        nir_if *if_ok = nir_push_if(b, hdr_ok);
+        nir_def *table_off = nir_iadd_imm(b, nir_imul_imm(b, nir_u2u64(b, geom_idx), 8),
+                                          static_cast<int64_t>(kGmNativeRtSidecarDirHeaderBytes));
+        nir_def *sub_off = load_g_u64_imm(b, nir_iadd(b, sidecar_va, table_off), 0u);
+        nir_def *min_off = nir_iadd_imm(b, nir_imul_imm(b, nir_u2u64(b, geom_count), 8),
+                                        static_cast<int64_t>(kGmNativeRtSidecarDirHeaderBytes));
+        nir_def *max_off = nir_isub(b, nir_imm_int64(b, ~0ull), sidecar_va);
+        nir_def *off_ok = nir_iand(b, nir_uge(b, sub_off, min_off), nir_uge(b, max_off, sub_off));
+        nir_def *cand_va = nir_bcsel(b, off_ok, nir_iadd(b, sidecar_va, sub_off), zero64);
+        nir_pop_if(b, if_ok);
+        dir_va = nir_if_phi(b, cand_va, zero64);
+    }
+    nir_push_else(b, if_dir);
+    nir_pop_if(b, if_dir);
+    nir_def *resolved = nir_if_phi(b, dir_va, sidecar_va);
+    nir_pop_if(b, if_nz);
+    return nir_if_phi(b, resolved, zero64);
+}
+
 } // namespace
 
 void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
+                                                      nir_def *geom_idx,
                                                       nir_def *prim_id,
                                                       nir_def *ro,
                                                       nir_def *rd,
@@ -191,6 +224,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                                                       nir_def *&out_hit,
                                                       nir_def *&out_t,
                                                       nir_def *&out_u) {
+    sidecar_va = resolve_rt_sidecar_dir_va(&b_, sidecar_va, geom_idx);
     /* Exact 'RTCV' 48B header + 80B rdna4rt_curve_seg_gpu_t layout (garnet_rt_curves.h). */
     nir_variable *hit_var = create_temp_var(glsl_bool_type(), "rt04_cv_hit");
     nir_variable *best_s_var = create_temp_var(glsl_float_type(), "rt04_cv_best_s");
@@ -481,6 +515,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
 }
 
 void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
+                                                       nir_def *geom_idx,
                                                        nir_def *prim_id,
                                                        nir_def *ro,
                                                        nir_def *rd,
@@ -489,6 +524,7 @@ void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
                                                        nir_def *motion_time,
                                                        nir_def *&out_hit,
                                                        nir_def *&out_t) {
+    sidecar_va = resolve_rt_sidecar_dir_va(&b_, sidecar_va, geom_idx);
     /* Exact 'RTMG' 48B header + 36B tri / 24B AABB strides (garnet_rt_motion.h). */
     nir_variable *hit_var = create_temp_var(glsl_bool_type(), "rt04_mt_hit");
     nir_variable *best_t_var = create_temp_var(glsl_float_type(), "rt04_mt_best_t");

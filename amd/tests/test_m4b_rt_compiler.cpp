@@ -610,6 +610,8 @@ int main(int argc, char **argv) {
                 GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_curve_sc, copts_rt);
 
                 bool saw_rtcv_magic = false;
+                bool saw_rtdt_magic = false;
+                bool saw_geom_idx = false;
                 bool saw_seg_stride_80 = false;
                 bool saw_gen = false;
                 bool saw_curve_cmp = false; /* fge(u, 0.5) from inlined ift_curve_filter */
@@ -621,12 +623,19 @@ int main(int argc, char **argv) {
                                     auto *intr = nir_instr_as_intrinsic(instr);
                                     if (intr->intrinsic == nir_intrinsic_rq_generate_intersection)
                                         saw_gen = true;
+                                    if (intr->intrinsic == nir_intrinsic_rq_load &&
+                                        nir_intrinsic_ray_query_value(intr) ==
+                                            nir_ray_query_value_intersection_geometry_index)
+                                        saw_geom_idx = true;
                                 } else if (instr->type == nir_instr_type_load_const) {
                                     auto *lc = nir_instr_as_load_const(instr);
                                     if (lc->def.num_components == 1) {
                                         if (lc->def.bit_size == 32 &&
                                             lc->value[0].u32 == kGmNativeRtCurveMetaMagic)
                                             saw_rtcv_magic = true;
+                                        if (lc->def.bit_size == 32 &&
+                                            lc->value[0].u32 == kGmNativeRtSidecarDirMagic)
+                                            saw_rtdt_magic = true;
                                         if ((lc->def.bit_size == 32 && lc->value[0].u32 == kGmNativeRtCurveSegGpuBytes) ||
                                             (lc->def.bit_size == 64 && lc->value[0].u64 == kGmNativeRtCurveSegGpuBytes))
                                             saw_seg_stride_80 = true;
@@ -641,10 +650,12 @@ int main(int argc, char **argv) {
                 }
                 const uint32_t gloads = nout.nir ? count_global_loads(nout.nir) : 0u;
                 check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
-                          saw_rtcv_magic && saw_seg_stride_80 && saw_gen && saw_curve_cmp &&
+                          saw_rtcv_magic && saw_rtdt_magic && saw_geom_idx &&
+                          saw_seg_stride_80 && saw_gen && saw_curve_cmp &&
                           gloads >= 6u && nout.meta.rt_uses_curve && nout.meta.rt_uses_ift,
-                      (std::string(fam_tag) + ": RT04 curve sidecar NIR ('RTCV', 80B seg, curve_parameter IFT)").c_str(),
-                      "rtcv=" + std::to_string(saw_rtcv_magic) + " s80=" + std::to_string(saw_seg_stride_80) +
+                      (std::string(fam_tag) + ": RT04 curve sidecar NIR ('RTDT'+'RTCV', 80B seg, curve_parameter IFT)").c_str(),
+                      "rtcv=" + std::to_string(saw_rtcv_magic) + " rtdt=" + std::to_string(saw_rtdt_magic) +
+                          " gidx=" + std::to_string(saw_geom_idx) + " s80=" + std::to_string(saw_seg_stride_80) +
                           " gen=" + std::to_string(saw_gen) + " cmp=" + std::to_string(saw_curve_cmp) +
                           " gloads=" + std::to_string(gloads) + " err=" + nout.error_detail);
                 if (nout.nir) {
@@ -664,6 +675,8 @@ int main(int argc, char **argv) {
                 GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_motion_sc, mopts_rt);
 
                 bool saw_rtmg_magic = false;
+                bool saw_rtdt_magic = false;
+                bool saw_geom_idx = false;
                 bool saw_tri_stride_36 = false;
                 bool saw_aabb_stride_24 = false;
                 bool saw_gen = false;
@@ -694,6 +707,10 @@ int main(int argc, char **argv) {
                                     auto *intr = nir_instr_as_intrinsic(instr);
                                     if (intr->intrinsic == nir_intrinsic_rq_generate_intersection)
                                         saw_gen = true;
+                                    if (intr->intrinsic == nir_intrinsic_rq_load &&
+                                        nir_intrinsic_ray_query_value(intr) ==
+                                            nir_ray_query_value_intersection_geometry_index)
+                                        saw_geom_idx = true;
                                     if (intr->intrinsic == nir_intrinsic_load_global) {
                                         ++gload_count;
                                         if (def_feeds_fmin_fmax_or_cmp(&intr->def))
@@ -711,6 +728,8 @@ int main(int argc, char **argv) {
                                     if (lc->def.bit_size == 32 && lc->def.num_components == 1) {
                                         if (lc->value[0].u32 == kGmNativeRtMotionGeomMagic)
                                             saw_rtmg_magic = true;
+                                        if (lc->value[0].u32 == kGmNativeRtSidecarDirMagic)
+                                            saw_rtdt_magic = true;
                                         if (lc->value[0].u32 == kGmNativeRtMotionTriStrideBytes)
                                             saw_tri_stride_36 = true;
                                         if (lc->value[0].u32 == kGmNativeRtMotionAabbStrideBytes)
@@ -720,12 +739,14 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    check(nout.status == GM_AIR_OK && saw_rtmg_magic && saw_tri_stride_36 &&
+                    check(nout.status == GM_AIR_OK && saw_rtmg_magic && saw_rtdt_magic &&
+                              saw_geom_idx && saw_tri_stride_36 &&
                               saw_aabb_stride_24 && saw_gen && saw_motion_eval_floor &&
                               saw_time_buf_to_motion_eval && gload_count >= 6u &&
                               nout.meta.rt_uses_motion,
-                          (std::string(fam_tag) + ": RT04 motion sidecar NIR ('RTMG', 36B/24B strides, live motion_time_eval)").c_str(),
-                          "rtmg=" + std::to_string(saw_rtmg_magic) + " s36=" + std::to_string(saw_tri_stride_36) +
+                          (std::string(fam_tag) + ": RT04 motion sidecar NIR ('RTDT'+'RTMG', 36B/24B strides, live motion_time_eval)").c_str(),
+                          "rtmg=" + std::to_string(saw_rtmg_magic) + " rtdt=" + std::to_string(saw_rtdt_magic) +
+                              " gidx=" + std::to_string(saw_geom_idx) + " s36=" + std::to_string(saw_tri_stride_36) +
                               " s24=" + std::to_string(saw_aabb_stride_24) + " gen=" + std::to_string(saw_gen) +
                               " flr=" + std::to_string(saw_motion_eval_floor) +
                               " mt=" + std::to_string(saw_time_buf_to_motion_eval) +

@@ -1291,6 +1291,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *load_stage_table_slot_va(uint32_t slot);
     nir_def *load_vft_remap_target_id(uint32_t loc, nir_def *slot_idx);
     void emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
+                                         nir_def *geom_idx,
                                          nir_def *prim_id,
                                          nir_def *ro,
                                          nir_def *rd,
@@ -1300,6 +1301,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                                          nir_def *&out_t,
                                          nir_def *&out_u);
     void emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
+                                          nir_def *geom_idx,
                                           nir_def *prim_id,
                                           nir_def *ro,
                                           nir_def *rd,
