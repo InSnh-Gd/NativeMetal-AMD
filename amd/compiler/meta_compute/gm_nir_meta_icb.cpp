@@ -15,7 +15,6 @@ constexpr uint32_t kIcbComputeSlotBytes         = 384u;
 constexpr uint32_t kIcbDrawSlotBytes            = 640u;
 constexpr uint32_t kIcbComputePsoBytes          = 64u;
 constexpr uint32_t kIcbRenderPsoBytes           = 192u;
-constexpr uint32_t kIcbStageTableStrideBytes    = 512u;
 constexpr uint32_t kIcbComputeSlotPm4Dw         = 56u;
 constexpr uint32_t kIcbDrawSlotPm4Dw            = 384u;
 constexpr uint32_t kIcbMaxStateDw               = 304u;
@@ -512,6 +511,10 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
    nir_def *num_se = meta_load_ssbo_u32(b, p, 112u);
    nir_def *num_cu = meta_load_ssbo_u32(b, p, 116u);
    nir_def *heap_value = meta_load_ssbo_u64(b, p, 128u);
+   nir_def *stage_stride = meta_load_ssbo_u32(b, p, 120u);
+   /* One {u64 va, u32 bytes, u32 0} entry per pipeline: the stage table that holds its
+    * texture and sampler descriptors. Zero when no pipeline needs one. */
+   nir_def *tmpl_table_va = meta_load_ssbo_u64(b, p, 136u);
 
    nir_def *use_ind = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagUseIndirectRange), 0);
    nir_def *inherit_pipe = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagInheritPipe), 0);
@@ -724,12 +727,27 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                /* COMPUTE_USER_DATA_0..N (2 + n_sgprs dw) */
                nir_def *auto_stage = nir_bcsel(
                    &b, nir_ine_imm(&b, out_stage_va, 0),
-                   nir_iadd(&b, out_stage_va, nir_imul_imm(&b, nir_u2u64(&b, k), kIcbStageTableStrideBytes)),
+                   nir_iadd(&b, out_stage_va, nir_imul(&b, nir_u2u64(&b, k), nir_u2u64(&b, stage_stride))),
                    zero_page_va);
                nir_def *eff_stage = nir_bcsel(&b, nir_ine_imm(&b, s_stage, 0), s_stage, auto_stage);
                nir_if *stage_fill_if = nir_push_if(
                    &b, nir_iand(&b, nir_ine_imm(&b, out_stage_va, 0), nir_ieq_imm(&b, s_stage, 0)));
                {
+                  nir_if *has_tmpl = nir_push_if(&b, nir_ine_imm(&b, tmpl_table_va, 0));
+                  {
+                     nir_def *entry = nir_iadd(
+                         &b, tmpl_table_va, nir_ishl_imm(&b, nir_u2u64(&b, eff_pso), 4));
+                     nir_def *tmpl_va = load64(b, entry, 0);
+                     nir_def *tmpl_bytes = load32(b, entry, 8);
+                     nir_if *own = nir_push_if(
+                         &b, nir_iand(&b, nir_ine_imm(&b, tmpl_va, 0),
+                                      nir_uge(&b, stage_stride, tmpl_bytes)));
+                     {
+                        emit_copy_dwords(b, auto_stage, tmpl_va, nir_ushr_imm(&b, tmpl_bytes, 2));
+                     }
+                     nir_pop_if(&b, own);
+                  }
+                  nir_pop_if(&b, has_tmpl);
                   emit_auto_stage_table_fill(b, auto_stage, nir_iadd_imm(&b, s_va, 88),
                                              inherit_bufs, parent_bufs, parent_buf_cnt,
                                              zero_page_va, grid_x, grid_y, grid_z, dx, dy, dz,
