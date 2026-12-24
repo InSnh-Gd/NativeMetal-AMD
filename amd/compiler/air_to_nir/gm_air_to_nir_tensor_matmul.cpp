@@ -12,16 +12,11 @@
 
 namespace gm::air::detail {
 
-namespace {
-
-constexpr char kPrefix[] = "__tensorops_impl_matmul2d_op_";
-
-enum OperandIndex : unsigned { kLeft, kRight, kDestination };
-
 TensorElem elem_from_token(const std::string &t) {
     static constexpr std::pair<const char *, TensorElem> names[] = {
-        {"f32", TensorElem::F32}, {"f16", TensorElem::F16}, {"b16", TensorElem::BF16}, {"i8", TensorElem::I8},
+        {"f32", TensorElem::F32}, {"f16", TensorElem::F16}, {"b16", TensorElem::BF16}, {"bf", TensorElem::BF16}, {"i8", TensorElem::I8},
         {"ui8", TensorElem::U8},  {"i32", TensorElem::I32}, {"i4", TensorElem::I4},    {"ui4", TensorElem::U4},
+        {"fp8e4m3", TensorElem::FP8E4M3}, {"fp8e5m2", TensorElem::FP8E5M2},
     };
     for (const auto &[text, elem] : names)
         if (t == text) return elem;
@@ -34,6 +29,8 @@ TensorElem elem_from_datatype(uint64_t code) {
     case 0x10000020u: return TensorElem::F32;
     case 0x10000010u: return TensorElem::F16;
     case 0x90000010u: return TensorElem::BF16;
+    case 0x10000008u: return TensorElem::FP8E4M3;
+    case 0x90000008u: return TensorElem::FP8E5M2;
     case 0x20000004u: return TensorElem::I4;
     case 0x20000008u: return TensorElem::I8;
     case 0x20000020u: return TensorElem::I32;
@@ -51,6 +48,12 @@ bool space_from_token(const std::string &t, TensorSpace &space) {
     else return false;
     return true;
 }
+
+namespace {
+
+constexpr char kPrefix[] = "__tensorops_impl_matmul2d_op_";
+
+enum OperandIndex : unsigned { kLeft, kRight, kDestination };
 
 bool is_int(TensorElem e) {
     return e == TensorElem::I8 || e == TensorElem::U8 || e == TensorElem::I4 || e == TensorElem::U4 ||
@@ -145,9 +148,10 @@ bool fold_cooperative_size(const std::string &callee, const std::function<bool(s
 
 /* ---- operands ---- */
 
-bool TensorOpsLowering::trace_descriptor(uint32_t value_id, MatmulDesc &desc) {
+// The words of a constant that `value_id` points at, directly or through one whole local copy.
+bool TensorOpsLowering::constant_object(AirToNirLowerer &l, const AirFunction &fn, uint32_t value_id,
+                                        uint32_t min_bytes, uint32_t max_bytes, std::vector<uint32_t> &words) {
     const auto &mod = *l.cur_mod_;
-    const auto &fn = *l.cur_fn_;
     auto strip = [&](uint32_t id) {
         for (int depth = 0; depth < 8; ++depth) {
             const AirInst *i = fn.get_inst(id);
@@ -162,7 +166,7 @@ bool TensorOpsLowering::trace_descriptor(uint32_t value_id, MatmulDesc &desc) {
     const uint32_t root = strip(value_id);
     uint32_t source = root;
     if (const AirInst *i = fn.get_inst(root)) {
-        if (i->kind != InstKind::Alloca) return unsupported("operation descriptor is not a constant");
+        if (i->kind != InstKind::Alloca) return false;
         source = UINT32_MAX;
         for (const auto &bb : fn.blocks) {
             for (const auto &u : bb.insts) {
@@ -172,14 +176,13 @@ bool TensorOpsLowering::trace_descriptor(uint32_t value_id, MatmulDesc &desc) {
                         if (g->kind != InstKind::Gep) break;
                         base = strip(g->operands[0]);
                     }
-                    if (base == root) return unsupported("operation descriptor is not a constant");
+                    if (base == root) return false;
                 }
                 if (u.kind != InstKind::Call || u.operands.size() < 3) continue;
                 const AirFunction *callee = mod.lookup_function(u.callee_val_id);
                 if (!callee || !starts_with(callee->name, "llvm.memcpy") || strip(u.operands[0]) != root) continue;
                 const uint32_t from = strip(u.operands[1]);
-                if (source != UINT32_MAX && source != from)
-                    return unsupported("operation descriptor is not a constant");
+                if (source != UINT32_MAX && source != from) return false;
                 source = from;
             }
         }
@@ -187,10 +190,17 @@ bool TensorOpsLowering::trace_descriptor(uint32_t value_id, MatmulDesc &desc) {
     const AirGlobalVar *g = source == UINT32_MAX ? nullptr : mod.lookup_global(source);
     const AirConstant *init = g && g->is_const && g->init_val_id ? mod.lookup_constant(nullptr, g->init_val_id - 1u)
                                                                  : nullptr;
-    if (!init || mod.type_size_bytes(g->value_type_id) != 20u)
+    const uint32_t bytes = init ? mod.type_size_bytes(g->value_type_id) : 0;
+    if (!init || bytes < min_bytes || bytes > max_bytes) return false;
+    words.assign((bytes + 3u) / 4u, 0);
+    l.flatten_const_to_words(*init, words, 0);
+    return true;
+}
+
+bool TensorOpsLowering::trace_descriptor(uint32_t value_id, MatmulDesc &desc) {
+    std::vector<uint32_t> w;
+    if (!constant_object(l, *l.cur_fn_, value_id, 20, 20, w))
         return unsupported("operation descriptor is not a constant");
-    std::vector<uint32_t> w(5, 0);
-    l.flatten_const_to_words(*init, w, 0);
     const uint32_t fields[7] = {w[0], w[1], w[2], w[3] & 255u, (w[3] >> 8) & 255u, (w[3] >> 16) & 255u, w[4]};
     return make_desc(fields, desc) || unsupported("tile size or mode");
 }
@@ -207,7 +217,7 @@ bool TensorOpsLowering::inline_descriptor(size_t first, MatmulDesc &desc) {
 
 bool TensorOpsLowering::thread_count(size_t index, uint32_t &threads) {
     uint64_t v = 0;
-    if (index >= inst.operands.size() || !fold_alloca_count(*l.cur_mod_, *l.cur_fn_, inst.operands[index], v) ||
+    if (index >= inst.operands.size() || !fold_alloca_count(l, *l.cur_fn_, inst.operands[index], v) ||
         (v != 1 && (v % 32 || !v || v > 1024)))
         return unsupported("execution scope");
     threads = static_cast<uint32_t>(v);
@@ -235,7 +245,6 @@ bool TensorOpsLowering::operand_view(size_t index, uint32_t kind, TensorSpace sp
     if (!args[index].is_ptr) return unsupported("tensor operand");
     const PointerRef &object = args[index].ptr;
     if (kind == 2u) { // tensor_inline
-        if (tensor_elem_bits(elem) < 8) return unsupported("packed inline tensor");
         return private_view(object, rank, elem, space, 4, view);
     }
     if (kind > 1u || space != TensorSpace::Device) return unsupported("tensor operand");
@@ -295,6 +304,7 @@ static nir_def *element_offset(nir_builder &b, const TensorView &view, nir_def *
     for (uint32_t d = 0; d < view.rank; ++d) {
         nir_def *at = view.origin[d] ? nir_iadd(&b, view.origin[d], coords[d]) : coords[d];
         if (packed && d == 0) {
+            at = nir_iadd(&b, at, nir_u2u32(&b, view.odd));
             *nibble = nir_iand_imm(&b, at, 1);
             offset = nir_iadd(&b, offset, nir_u2u64(&b, nir_ushr_imm(&b, at, 1)));
         } else {
@@ -348,6 +358,15 @@ nir_def *TensorOpsLowering::to_f32(nir_def *raw, TensorElem e) {
     case TensorElem::BF16: return nir_bf2f(&b, raw);
     case TensorElem::I8: case TensorElem::I4: return nir_i2f32(&b, raw);
     case TensorElem::U8: case TensorElem::U4: return nir_u2f32(&b, raw);
+    case TensorElem::FP8E5M2: return nir_f2f32(&b, nir_ishl_imm(&b, nir_u2u16(&b, raw), 8)); // the high half of FP16
+    case TensorElem::FP8E4M3: {
+        // No infinities or NaNs: 0x7f is 480.
+        nir_def *w = nir_u2u32(&b, raw), *low = nir_iand_imm(&b, w, 7);
+        nir_def *normal = nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, w, 127), 20), 120u << 23);
+        nir_def *magnitude = nir_bcsel(&b, nir_ieq_imm(&b, nir_iand_imm(&b, w, 0x78), 0),
+                                       nir_fmul_imm(&b, nir_u2f32(&b, low), 1.0 / 512.0), normal);
+        return nir_ior(&b, magnitude, nir_ishl_imm(&b, nir_iand_imm(&b, w, 128), 24));
+    }
     default: return raw;
     }
 }
@@ -509,7 +528,7 @@ void TensorOpsLowering::load_block(const Operand &o, bool left, nir_def *row, ni
 
 void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, const Operand &right,
                                   const Operand &dest, const MatmulTile &tile, nir_def *k_end,
-                                  enum glsl_base_type elem, unsigned sign) {
+                                  const enum glsl_base_type *elem, unsigned sign) {
     l.b_.shader->info.cs.has_cooperative_matrix = true;
     const bool integer = dest.elem == TensorElem::I32;
     const unsigned dest_bytes = tensor_elem_bits(dest.elem) / 8;
@@ -538,8 +557,8 @@ void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, cons
             const uint32_t rows = std::min(4u, tile.block_rows - base_row);
             const uint32_t cols = std::min(4u, tile.block_cols - base_col);
             nir_variable *a[4], *c[4], *acc[4][4];
-            for (uint32_t i = 0; i < rows; ++i) a[i] = matrix(elem, GLSL_CMAT_USE_A, "mm_left");
-            for (uint32_t j = 0; j < cols; ++j) c[j] = matrix(elem, GLSL_CMAT_USE_B, "mm_right");
+            for (uint32_t i = 0; i < rows; ++i) a[i] = matrix(elem[0], GLSL_CMAT_USE_A, "mm_left");
+            for (uint32_t j = 0; j < cols; ++j) c[j] = matrix(elem[1], GLSL_CMAT_USE_B, "mm_right");
             auto place = [&](uint32_t i, uint32_t j, unsigned e, nir_def *&row, nir_def *&col) {
                 const uint32_t slot = ((base_row + i) * tile.block_cols + base_col + j) * 8 + e;
                 slot_position(tile, nir_imm_int(&b, slot), row, col);
@@ -572,10 +591,10 @@ void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, cons
             // Cooperative operands belong to one simdgroup, so their blocks are the tile's blocks.
             for (uint32_t i = 0; i < rows; ++i)
                 load_block(left, true, nir_iadd_imm(&b, first_row, (base_row + i) * 16), k, k_end,
-                           nir_iadd_imm(&b, k_block, (base_row + i) * k_blocks), elem, a[i]);
+                           nir_iadd_imm(&b, k_block, (base_row + i) * k_blocks), elem[0], a[i]);
             for (uint32_t j = 0; j < cols; ++j)
                 load_block(right, false, k, nir_iadd_imm(&b, first_col, (base_col + j) * 16), k_end,
-                           nir_iadd_imm(&b, nir_imul_imm(&b, k_block, div_up(d.n, 16)), base_col + j), elem, c[j]);
+                           nir_iadd_imm(&b, nir_imul_imm(&b, k_block, div_up(d.n, 16)), base_col + j), elem[1], c[j]);
             for (uint32_t i = 0; i < rows; ++i) {
                 for (uint32_t j = 0; j < cols; ++j) {
                     nir_def *m = deref(acc[i][j]);
@@ -605,8 +624,9 @@ void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, cons
     }
 }
 
-// run[_single_thread|_cooperative]_<left>_<right>_<destination>(desc, {object[, kind]}..., [threads])
-bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, bool cooperative) {
+// run[_single_thread|_cooperative]_<left>_<right>_<destination>[_v2](desc, {object[, kind]}..., [threads])
+// The later form also passes the static extents of every tensor and the scale factors of the inputs.
+bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, bool cooperative, bool scales) {
     Operand operands[3];
     MatmulDesc desc;
     if (args.empty() || !trace_descriptor(inst.operands[0], desc)) return l.status_ == GM_AIR_OK && unsupported("form");
@@ -628,7 +648,8 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
         if (!o.raw) text = token();
         o.elem = elem_from_token(text);
         if (o.elem == TensorElem::None || (o.raw && !cooperative)) return unsupported("operand type");
-        if (arg + (o.raw ? 1 : 2) > args.size()) return unsupported("form");
+        const size_t length = o.raw ? 1 : !scales ? 2 : i == kDestination ? 4 : 7;
+        if (arg + length > args.size()) return unsupported("form");
         if (o.raw) {
             if (i != kDestination && !desc.k) return unsupported("cooperative operand with a dynamic inner dimension");
             if (!args[arg].is_ptr || !private_object(args[arg].ptr, o.raw_var, o.raw_off)) return unsupported("cooperative tensor");
@@ -639,40 +660,53 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
             uint64_t kind = 0;
             if (!constant(arg + 1, kind)) return unsupported("tensor operand");
             if (!operand_view(arg, static_cast<uint32_t>(kind), space, o.elem, 2, o.view)) return false;
-            arg += 2;
+            uint64_t none[3] = {};
+            for (unsigned s = 0; s < 3 && length == 7; ++s)
+                if (!constant(arg + 2 + s, none[s]) || none[s]) return unsupported("scale factors");
+            // Static extents repeat what the tensor itself says.
+            arg += length;
         }
         o.swap = (i == kLeft && desc.transpose_left) || (i == kRight && desc.transpose_right);
     }
-    if (!signature.empty()) return unsupported("form");
+    if (!signature.empty() || args.size() != arg + (single_thread ? 0 : 1)) return unsupported("form");
     const auto &[left, right, dest] = operands;
     const bool integer = dest.elem == TensorElem::I32;
     if (integer != (is_int(left.elem) && is_int(right.elem)) || (!integer && is_int(dest.elem)))
         return unsupported("operand types");
 
     // Which matrix element type both operands widen to exactly.
-    enum glsl_base_type elem = GLSL_TYPE_ERROR;
+    enum glsl_base_type elem[2] = {GLSL_TYPE_ERROR, GLSL_TYPE_ERROR};
     unsigned sign = 0;
     auto widens = [&](TensorElem to) {
-        auto ok = [&](TensorElem e) { return e == to || (is_int(e) && tensor_elem_bits(e) <= 8); };
+        auto ok = [&](TensorElem e) { return e == to || (is_int(e) && tensor_elem_bits(e) <= 8) ||
+                                                   (to == TensorElem::F16 && tensor_elem_bits(e) == 8); };
         return ok(left.elem) && ok(right.elem);
     };
     if (integer) {
         auto small = [](TensorElem e) { return tensor_elem_bits(e) <= 8; };
         const bool left_signed = left.elem == TensorElem::I8 || left.elem == TensorElem::I4;
         const bool right_signed = right.elem == TensorElem::I8 || right.elem == TensorElem::I4;
-        if (small(left.elem) && small(right.elem) && left_signed == right_signed) {
-            elem = left_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
-            sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED | (left_signed ? NIR_CMAT_A_SIGNED | NIR_CMAT_B_SIGNED : 0);
+        if (small(left.elem) && small(right.elem)) {
+            elem[0] = left_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
+            elem[1] = right_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
+            sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED | (left_signed ? NIR_CMAT_A_SIGNED : 0) |
+                   (right_signed ? NIR_CMAT_B_SIGNED : 0);
         }
     } else if (widens(TensorElem::F16)) {
-        elem = GLSL_TYPE_FLOAT16;
+        elem[0] = elem[1] = GLSL_TYPE_FLOAT16;
     } else if (widens(TensorElem::BF16)) {
-        elem = GLSL_TYPE_BFLOAT16;
+        elem[0] = elem[1] = GLSL_TYPE_BFLOAT16;
     }
     const MatmulTile tile = tile_of(desc, kDestination, threads);
-    const bool wmma = tile.simdgroups && elem != GLSL_TYPE_ERROR && l.entry_.stage == AirStage::Compute;
-    if (any_raw_input && !wmma && tile.simdgroups) return unsupported("cooperative operand types");
-    if (any_raw_input && tile.simdgroups > 1) return unsupported("cooperative operands need one simdgroup");
+    const bool wmma = tile.simdgroups && elem[0] != GLSL_TYPE_ERROR && l.entry_.stage == AirStage::Compute;
+    nir_if *whole = nullptr;
+    if (any_raw_input && tile.simdgroups > 1) {
+        // A barrier that some of its threads never reach would hang.
+        whole = nir_push_if(&b, nir_ieq_imm(&b, nir_load_num_subgroups(&b), tile.simdgroups));
+        for (unsigned i : {kLeft, kRight})
+            if (operands[i].raw && !share_operand(operands[i], threads)) return false;
+        share_barrier();
+    }
 
     nir_def *valid = nir_imm_true(&b);
     for (const Operand &o : operands) {
@@ -692,8 +726,13 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
     }
     nir_if *run = nir_push_if(&b, valid);
     if (wmma) emit_wmma(desc, left, right, dest, tile, k_end, elem, sign);
+    else if (tile.simdgroups) emit_shared(desc, left, right, dest, tile, k_end);
     else emit_scalar(desc, left, right, dest, tile, k_end);
     nir_pop_if(&b, run);
+    if (whole) {
+        share_barrier(); // the next product may reuse the memory
+        nir_pop_if(&b, whole);
+    }
     return true;
 }
 
@@ -866,7 +905,7 @@ bool TensorOpsLowering::lower_cooperative_copy() {
     const size_t types = query ? 16 : 17;
     if (!constant(types + which, to_type) || !constant(types + 5, from_type)) return unsupported("element type");
     const TensorElem elem = elem_from_datatype(from_type);
-    const bool compatible = threads == 32 && to.k && source.rows == dest.rows && source.cols == dest.cols &&
+    const bool compatible = threads >= 32 && to.k && source.rows == dest.rows && source.cols == dest.cols &&
                             to_type == from_type && tensor_elem_bits(elem) >= 8 && !to.transpose_left && !to.transpose_right;
     if (query) {
         out.ssa = nir_imm_bool(&b, compatible);
@@ -1098,9 +1137,12 @@ bool TensorOpsLowering::lower_matmul(bool &handled) {
         b.shader->info.max_subgroup_size = 32;
         b.shader->info.api_subgroup_size = 32;
     }
-    if (single_thread) return lower_run(op.substr(std::strlen("run_single_thread_")), true, false);
-    if (starts_with(op, "run_cooperative_")) return lower_run(op.substr(std::strlen("run_cooperative_")), false, true);
-    if (starts_with(op, "run_")) return lower_run(op.substr(std::strlen("run_")), false, false);
+    const bool scales = starts_with(op, "run_") && op.size() > 3 && op.compare(op.size() - 3, 3, "_v2") == 0;
+    if (scales) op.resize(op.size() - 3);
+    if (single_thread) return lower_run(op.substr(std::strlen("run_single_thread_")), true, false, scales);
+    if (starts_with(op, "run_cooperative_"))
+        return lower_run(op.substr(std::strlen("run_cooperative_")), false, true, scales);
+    if (starts_with(op, "run_")) return lower_run(op.substr(std::strlen("run_")), false, false, scales);
     if (starts_with(op, "cooperative_")) return lower_cooperative(op.substr(std::strlen("cooperative_")));
     return unsupported("operation");
 }

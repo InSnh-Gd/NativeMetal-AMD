@@ -14,17 +14,21 @@
 namespace gm::air::detail {
 
 // Element codes: 0..8 are the ones Apple's frontend passes to the typed tensor intrinsics.
-enum class TensorElem : uint8_t { F32, F16, BF16, I8, U8, I16, U16, I32, U32, I4, U4, None };
+enum class TensorElem : uint8_t { F32, F16, BF16, I8, U8, I16, U16, I32, U32, I4, U4, FP8E4M3, FP8E5M2, None };
 
 unsigned tensor_elem_bits(TensorElem e);
+TensorElem elem_from_token(const std::string &text); // operand types in operation names
+TensorElem elem_from_datatype(uint64_t code);        // __tensor_ops_datatype of the framework headers
 
 enum class TensorSpace : uint8_t { Device, Threadgroup, Thread };
+bool space_from_token(const std::string &text, TensorSpace &space);
 
 struct TensorView {
     TensorSpace space = TensorSpace::Device;
     TensorElem elem = TensorElem::None;
     uint32_t rank = 0;
-    nir_def *elem_bytes = nullptr; // 64-bit; constant when the element type is known
+    nir_def *elem_bytes = nullptr; // 64-bit, 0 for packed 4-bit; constant when the element type is known
+    nir_def *odd = nullptr;        // 64-bit 0 or 1: elements in front of a packed view in its first byte
     nir_def *base = nullptr;       // 64-bit address, or 32-bit byte offset into shared/private memory
     nir_def *valid = nullptr;      // false: null, wrong rank or wrong element size
     nir_variable *thread_var = nullptr;
@@ -54,6 +58,15 @@ struct MatmulDesc {
     bool transpose_left = false, transpose_right = false, accumulate = false;
 };
 
+// mpp::tensor_ops::convolution2d_descriptor. Sizes are innermost first; -1 follows the tensors.
+struct ConvDesc {
+    int32_t dest[4] = {}, source[4] = {}, kernel[2] = {}, stride[2] = {}, dilation[2] = {};
+    bool accumulate = false;
+
+    bool parse(const std::vector<uint32_t> &words);
+    uint32_t elements() const; // of the result; 0 when dynamic or too large
+};
+
 // Folds __tensorops_impl_*_data_size, the storage size of a cooperative tensor.
 bool fold_cooperative_size(const std::string &callee, const std::function<bool(size_t, uint64_t &)> &operand,
                            uint64_t &result);
@@ -69,10 +82,9 @@ struct TensorOpsLowering {
     bool lower(bool &handled);
 
     // Folds the size operand of a shader-allocated tensor.
-    static bool fold_alloca_count(const AirModule &mod, const AirFunction &fn, uint32_t value_id,
+    static bool fold_alloca_count(AirToNirLowerer &l, const AirFunction &fn, uint32_t value_id,
                                   uint64_t &result, int depth = 0);
 
-private:
     struct Operand {
         TensorElem elem = TensorElem::None;
         TensorView view;
@@ -82,6 +94,9 @@ private:
         MatmulTile raw_tile;
         bool swap = false; // logical (row, column) is Metal (innermost, outer)
     };
+
+private:
+    struct Line;
 
     bool unsupported(const std::string &why);
     bool constant(size_t index, uint64_t &value);
@@ -100,18 +115,28 @@ private:
     bool write_private(const PointerRef &p, uint32_t rank, nir_def *code, unsigned index_bytes,
                        nir_def *address, nir_def *present, nir_def *const *extents,
                        nir_def *const *strides);
+    nir_def *axis_offset(const TensorView &view, unsigned dim, nir_def *at);
     PointerRef element_pointer(const TensorView &view, nir_def *const *coords, uint32_t pointee);
 
     bool lower_view_intrinsic(bool &handled);
-    bool maybe_packed(const PointerRef &p) const;
     bool lower_init();
     bool lower_slice();
     bool lower_query(bool is_extent);
     bool lower_data_pointer();
     bool lower_vector_access(bool is_store);
+    bool lower_element_access(bool is_store);
+
+    bool lower_convolution(bool &handled);
+    bool lower_convolution_run(std::string signature, bool cooperative, const ConvDesc &d);
+    bool lower_convolution_transfer(const std::string &op, bool is_load, const ConvDesc &d);
+    static bool fold_convolution_size(AirToNirLowerer &l, const AirFunction &fn, const AirInst &call,
+                                      const std::string &callee, int depth, uint64_t &result);
+    static bool constant_object(AirToNirLowerer &l, const AirFunction &fn, uint32_t value_id, uint32_t min_bytes,
+                                uint32_t max_bytes, std::vector<uint32_t> &words);
+    nir_def *scope_thread(uint32_t threads);
 
     bool lower_matmul(bool &handled);
-    bool lower_run(std::string signature, bool single_thread, bool cooperative);
+    bool lower_run(std::string signature, bool single_thread, bool cooperative, bool scales);
     bool lower_cooperative(const std::string &op);
     bool lower_cooperative_copy();
     bool lower_reduction_tensor(const std::string &op);
@@ -138,7 +163,12 @@ private:
     void emit_scalar(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
                      const MatmulTile &tile, nir_def *k_end);
     void emit_wmma(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
-                   const MatmulTile &tile, nir_def *k_end, enum glsl_base_type elem, unsigned sign);
+                   const MatmulTile &tile, nir_def *k_end, const enum glsl_base_type *elem, unsigned sign);
+    void emit_shared(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
+                     const MatmulTile &tile, nir_def *k_end);
+    nir_def *raw_element(const Operand &o, bool left, nir_def *row, nir_def *col);
+    bool share_operand(Operand &o, uint32_t threads);
+    void share_barrier();
     void load_block(const Operand &o, bool left, nir_def *row, nir_def *col, nir_def *k_end,
                     nir_def *raw_block, enum glsl_base_type elem, nir_variable *var);
 };

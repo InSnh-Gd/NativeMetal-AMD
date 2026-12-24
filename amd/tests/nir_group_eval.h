@@ -31,12 +31,20 @@ public:
           slot_va_(std::move(slot_va)) {
         nir_index_ssa_defs(impl_);
         for (unsigned d = 0; d < 3; ++d) size_[d] = nir->info.workgroup_size[d];
+        // Graphics stages run one wave of vertices, or of the pixels of an 8x4 rectangle.
+        if (nir->info.stage != MESA_SHADER_COMPUTE) size_[0] = 8, size_[1] = 4, size_[2] = 1;
         lanes_ = size_[0] * size_[1] * size_[2];
         shared_.assign(65536, 0xcd);
     }
 
     std::string error;
     size_t global_loads = 0, matrix_loads = 0, matrix_muls = 0;
+
+    // Output `slot` of one thread of a graphics stage.
+    std::array<nir_const_value, 4> output(unsigned slot, unsigned lane) const {
+        const auto it = outputs_.find({slot, lane});
+        return it == outputs_.end() ? std::array<nir_const_value, 4>{} : it->second;
+    }
 
     bool run(uint32_t gx, uint32_t gy = 0, uint32_t gz = 0) {
         group_[0] = gx;
@@ -325,6 +333,7 @@ private:
                 if (ad.use != GLSL_CMAT_USE_A || bd.use != GLSL_CMAT_USE_B || cd.use != GLSL_CMAT_USE_ACCUMULATOR)
                     return fail("matrix use");
                 const auto at = static_cast<enum glsl_base_type>(ad.element_type);
+                const auto bt = static_cast<enum glsl_base_type>(bd.element_type);
                 double a[16][16], b[16][16];
                 for (unsigned w = 0; w < kWave; ++w) {
                     const nir_const_value *ap = storage(place(in->src[1].ssa, wave + w), wave + w, 8);
@@ -334,7 +343,7 @@ private:
                         cell(true, w, i, row, col);
                         a[row][col] = to_double(ap[i], at);
                         cell(false, w, i, row, col);
-                        b[row][col] = to_double(bp[i], at);
+                        b[row][col] = to_double(bp[i], bt);
                     }
                 }
                 const nir_const_value *cp = storage(place(in->src[3].ssa, l), l, 8);
@@ -466,6 +475,28 @@ private:
                     if (nir_intrinsic_write_mask(in) & (1u << c)) p[c] = def(in->src[1].ssa, l)[c];
                 break;
             }
+            case nir_intrinsic_load_vertex_id: out[0].u32 = l; break;
+            case nir_intrinsic_load_frag_coord:
+                out[0].f32 = float(id[0]) + 0.5f;
+                out[1].f32 = float(id[1]) + 0.5f;
+                out[3].f32 = 1.0f;
+                break;
+            case nir_intrinsic_store_output:
+                for (unsigned c = 0; c < in->src[0].ssa->num_components; ++c)
+                    outputs_[{nir_intrinsic_io_semantics(in).location, l}][nir_intrinsic_component(in) + c] = def(in->src[0].ssa, l)[c];
+                break;
+            case nir_intrinsic_global_atomic: {
+                const uint64_t va = scalar(in->src[0], l);
+                uint8_t *p = va % 4 ? nullptr : mem_.at(va, 4);
+                if (!p || in->def.bit_size != 32) return fail("atomic");
+                const uint32_t value = uint32_t(scalar(in->src[1], l));
+                std::memcpy(&out[0].u32, p, 4);
+                const nir_atomic_op op = nir_intrinsic_atomic_op(in);
+                if (op != nir_atomic_op_iand && op != nir_atomic_op_ior) return fail("atomic operation");
+                const uint32_t next = op == nir_atomic_op_iand ? out[0].u32 & value : out[0].u32 | value;
+                std::memcpy(p, &next, 4);
+                break;
+            }
             case nir_intrinsic_shuffle: {
                 const uint64_t from = scalar(in->src[1], l);
                 if (from >= kWave || !m[wave + from]) return fail("shuffle from an inactive thread");
@@ -511,6 +542,7 @@ private:
     uint32_t size_[3] = {1, 1, 1}, group_[3] = {0, 0, 0};
     unsigned lanes_ = 0;
     std::vector<uint8_t> shared_;
+    std::map<std::pair<unsigned, unsigned>, std::array<nir_const_value, 4>> outputs_;
     std::vector<Value> defs_;
     std::vector<Place> derefs_;
     std::vector<nir_block *> pred_;

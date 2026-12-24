@@ -45,7 +45,7 @@ fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
 fixtures/air_section1_intrinsics.bc: fixtures/air_section1_intrinsics.ll
 	$(LLVM_AS) $< -o $@
 
-TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc ops.bc fused_mlp.bc)
+TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc ops.bc fused_mlp.bc forms.bc access.bc)
 
 fixtures/air_tensor_%.bc: fixtures/air_tensor_%.ll
 	$(LLVM_AS) $< -o $@

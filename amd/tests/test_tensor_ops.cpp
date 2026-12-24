@@ -20,16 +20,18 @@ namespace {
 using gm_test::HostMemory;
 using gm_test::NirGroupEval;
 
-enum class El { F32, F16, BF16, I8, U8, I32, I4, U4 };
+enum class El { F32, F16, BF16, I8, U8, I32, I4, U4, E4M3, E5M2 };
 
 unsigned el_bits(El e) {
     switch (e) {
     case El::F32: case El::I32: return 32;
     case El::F16: case El::BF16: return 16;
-    case El::I8: case El::U8: return 8;
+    case El::I8: case El::U8: case El::E4M3: case El::E5M2: return 8;
     default: return 4;
     }
 }
+
+double decode(El e, uint32_t w);
 
 uint32_t encode(El e, double v) {
     if (e == El::F16) return _mesa_float_to_half(float(v));
@@ -40,6 +42,12 @@ uint32_t encode(El e, double v) {
         if (e == El::F32) return w;
         const uint32_t up = (w & 0xffffu) > 0x8000u || ((w & 0xffffu) == 0x8000u && (w & 0x10000u));
         return (w >> 16) + up;
+    }
+    if (e == El::E5M2) return _mesa_float_to_half(float(v)) >> 8;
+    if (e == El::E4M3) {
+        for (uint32_t w = 0; w < 256; ++w)
+            if (decode(e, w) == v) return w;
+        return 0;
     }
     return uint32_t(int32_t(v));
 }
@@ -58,6 +66,12 @@ double decode(El e, uint32_t w) {
     case El::I32: return int32_t(w);
     case El::I4: return int32_t(w << 28) >> 28;
     case El::U4: return w & 15u;
+    case El::E5M2: return _mesa_half_to_float(uint16_t(w << 8));
+    case El::E4M3: {
+        const int exponent = (w >> 3) & 15, fraction = w & 7;
+        const double magnitude = exponent ? std::ldexp(8 + fraction, exponent - 10) : std::ldexp(fraction, -9);
+        return w & 128u ? -magnitude : magnitude;
+    }
     }
     return 0;
 }
@@ -160,8 +174,10 @@ struct Suite {
             copts.nir_options = &nir_options;
             gm::air::GmAirLoweringOptions lopts;
             lopts.bindless = lopts.tier2_argbuf = true;
-            lopts.local_size_override[0] = threads;
-            lopts.local_size_override[1] = lopts.local_size_override[2] = 1;
+            if (entry.stage == gm::air::AirStage::Compute) {
+                lopts.local_size_override[0] = threads;
+                lopts.local_size_override[1] = lopts.local_size_override[2] = 1;
+            }
             auto lowered = gm::air::lower_air_to_nir(copts, mod, entry, lopts);
             if (!check(lowered.nir != nullptr, std::string(name) + ": " + lowered.error_detail)) return false;
             std::vector<uint8_t> table(256, 0);
@@ -173,6 +189,7 @@ struct Suite {
                         return check(false, std::string(name) + " group " + std::to_string(x) + "," +
                                                 std::to_string(y) + ": " + eval.error);
             if (inspect) inspect(eval);
+            if (entry.stage != gm::air::AirStage::Compute) return true;
             gm_aco_compute_compile_options aco;
             aco.family = info.family;
             const auto shader = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &info, aco);
@@ -371,8 +388,6 @@ void test_views(Suite &s) {
         const int32_t expected[4] = {10, 6, 1, 16};
         s.check(!std::memcmp(four.at(sizes, 16), expected, 16), "packed tensor queries");
     }
-    s.reject("packed_get", "packed element");
-    s.reject("frag_mm", "only readable in compute functions");
 
     HostMemory inl;
     Tensor t(inl, El::F16, {32, 3});
@@ -537,10 +552,259 @@ void test_fused_mlp(Suite &s) {
     }
 }
 
+// Cooperative operands of every kind of product, and runs that carry extents and scale factors.
+void test_operand_forms(Suite &s) {
+    struct Form {
+        const char *name;
+        El a, b, c;
+        uint32_t m, n, k, threads;
+        bool tb, accumulate, matrix;
+    };
+    for (const Form &f : {
+             Form{"cin_f32", El::F32, El::F32, El::F32, 40, 24, 32, 32, false, false, false},
+             {"cin_f32x4", El::F32, El::F32, El::F32, 64, 64, 48, 128, true, false, false},
+             {"cin_h4", El::F16, El::F16, El::F32, 64, 48, 32, 128, false, false, true},
+             {"cin_left", El::F16, El::F32, El::F32, 32, 32, 32, 64, false, false, false},
+             {"cin_right", El::BF16, El::F16, El::F16, 32, 40, 32, 32, false, true, false},
+             {"cin_i8", El::I8, El::U8, El::I32, 32, 32, 32, 64, false, false, true},
+             {"v2_h", El::F16, El::F16, El::F32, 32, 32, 0, 32, false, false, true},
+             {"v2_e4m3", El::E4M3, El::E4M3, El::F32, 32, 32, 32, 32, false, false, true},
+             {"v2_e5m2", El::E5M2, El::E5M2, El::F32, 32, 32, 32, 64, false, false, true},
+         }) {
+        for (uint32_t cut : {0u, 5u}) { // tensors that fill the tile, and smaller ones
+            HostMemory mem;
+            const uint32_t m = f.m - cut, n = f.n - cut, k = (f.k ? f.k : 32) - cut;
+            Tensor a(mem, f.a, {k, m}, {1, k + cut + 1}), c(mem, f.c, {n, m}, {1, n + cut});
+            Tensor b = f.tb ? Tensor(mem, f.b, {k, n}, {1, k + cut}) : Tensor(mem, f.b, {n, k}, {1, n + cut});
+            a.fill(2);
+            b.fill(6);
+            c.fill(3);
+            std::vector<double> want;
+            for (uint32_t y = 0; y < m; ++y)
+                for (uint32_t x = 0; x < n; ++x) {
+                    double v = f.accumulate ? c.get({x, y}) : 0;
+                    for (uint32_t i = 0; i < k; ++i) v += a.get({i, y}) * (f.tb ? b.get({i, x}) : b.get({x, i}));
+                    want.push_back(v);
+                }
+            const std::string label = std::string(f.name) + (cut ? " with smaller tensors" : "");
+            if (!s.run(f.name, f.threads, 1, 1, mem, {a.desc, b.desc, c.desc}, [&](const NirGroupEval &e) {
+                    s.check((e.matrix_muls != 0) == f.matrix, label + ": matrix instructions");
+                }))
+                continue;
+            size_t wrong = 0;
+            for (uint32_t y = 0; y < m; ++y)
+                for (uint32_t x = 0; x < n; ++x)
+                    if (c.get({x, y}) != want[size_t(y) * n + x] && !wrong++)
+                        std::fprintf(stderr, "%s: [%u,%u] is %g, expected %g\n", label.c_str(), x, y, c.get({x, y}),
+                                     want[size_t(y) * n + x]);
+            s.check(!wrong, label + ": " + std::to_string(wrong) + " wrong elements");
+        }
+    }
+    // Every finite 8-bit float value, times one.
+    for (El e : {El::E4M3, El::E5M2}) {
+        HostMemory mem;
+        Tensor a(mem, e, {32, 32}), b(mem, e, {32, 32}), c(mem, El::F32, {32, 32});
+        for (uint32_t y = 0; y < 32; ++y)
+            for (uint32_t x = 0; x < 32; ++x) {
+                const uint32_t code = y * 8 + x;
+                const bool finite = e == El::E4M3 || (code & 0x7cu) != 0x7cu;
+                *a.cell({x, y}) = uint8_t(x < 8 && finite ? code : 0);
+                b.set({x, y}, x == y);
+            }
+        const bool e4 = e == El::E4M3;
+        if (!s.run(e4 ? "v2_e4m3" : "v2_e5m2", e4 ? 32 : 64, 1, 1, mem, {a.desc, b.desc, c.desc})) continue;
+        bool ok = true;
+        for (uint32_t y = 0; y < 32; ++y)
+            for (uint32_t x = 0; x < 32; ++x) ok &= c.get({x, y}) == a.get({x, y});
+        s.check(ok, e4 ? "all e4m3 values" : "all e5m2 values");
+    }
+}
+
+void test_later_forms(Suite &s) {
+    HostMemory mem;
+    Tensor f(mem, El::F32, {4, 3}, {1, 6}), i(mem, El::I4, {6, 3}, {1, 16}), u(mem, El::U4, {6, 3}, {1, 16});
+    f.fill(1);
+    i.fill(1);
+    u.fill(2);
+    const uint64_t data = Tensor::next_va(), o = Tensor::next_va();
+    uint32_t words[14], result[9] = {};
+    for (uint32_t w = 0; w < 14; ++w) words[w] = 100 + w;
+    mem.add(data, words, sizeof(words));
+    mem.add(o, result, sizeof(result));
+    const double f21 = f.get({2, 1}), i21 = i.get({2, 1}), u31 = u.get({3, 1});
+    if (!s.run("later", 1, 1, 1, mem, {f.desc, i.desc, u.desc, data, o})) return;
+    std::memcpy(result, mem.at(o, sizeof(result)), sizeof(result));
+    s.check(result[0] == 4 && result[1] == 107 && result[2] == 3 && result[3] == 4 && result[4] == 6, "queries of the later version");
+    s.check(decode(El::F32, result[5]) == f21 && int32_t(result[6]) == int32_t(i21) && result[7] == uint32_t(u31) && !result[8],
+            "direct reads");
+    s.check(f.get({3, 1}) == 6 && i.get({3, 1}) == -3 && i.get({2, 1}) == i21, "direct writes");
+}
+
+void test_convolution(Suite &s) {
+    struct Case {
+        const char *name;
+        El a, w, c;
+        uint32_t dst[4], src[4], kernel[2];
+        int stride[2], dilation[2], offset[2];
+        uint32_t threads;
+        bool accumulate, edited;
+    };
+    for (const Case &v : {
+             Case{"cv_f32", El::F32, El::F32, El::F32, {3, 5, 4, 2}, {2, 9, 7, 2}, {3, 2}, {2, 1}, {1, 2}, {-1, -1}, 32, false, false},
+             {"cv_dyn", El::F16, El::F16, El::F16, {5, 6, 5, 2}, {3, 6, 5, 2}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 64, false, false},
+             {"cv_i8", El::I8, El::U8, El::I32, {4, 4, 4, 1}, {3, 6, 6, 1}, {3, 3}, {1, 1}, {1, 1}, {0, 0}, 1, true, false},
+             {"cv_coop", El::BF16, El::BF16, El::F32, {4, 5, 5, 1}, {3, 5, 5, 1}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 32, true, true},
+         }) {
+        HostMemory mem;
+        auto make = [&](El e, std::vector<uint32_t> ext, uint32_t seed) {
+            Tensor t(mem, e, ext);
+            for (uint32_t d = 0; d < ext[3]; ++d)
+                for (uint32_t c = 0; c < ext[2]; ++c)
+                    for (uint32_t b = 0; b < ext[1]; ++b)
+                        for (uint32_t a = 0; a < ext[0]; ++a)
+                            t.set({a, b, c, d}, int((a * 5 + b * 3 + c * 7 + d + a * b + seed) % 9) - (e == El::U8 ? 0 : 4));
+            return t;
+        };
+        Tensor a = make(v.a, {v.src[0], v.src[1], v.src[2], v.src[3]}, 1);
+        Tensor w = make(v.w, {v.dst[0], v.src[0], v.kernel[0], v.kernel[1]}, 2);
+        Tensor c = make(v.c, {v.dst[0], v.dst[1], v.dst[2], v.dst[3]}, 3);
+        std::vector<double> want;
+        for (uint32_t n = 0; n < v.dst[3]; ++n)
+            for (uint32_t y = 0; y < v.dst[2]; ++y)
+                for (uint32_t x = 0; x < v.dst[1]; ++x)
+                    for (uint32_t o = 0; o < v.dst[0]; ++o) {
+                        double sum = v.accumulate ? c.get({o, x, y, n}) : 0;
+                        for (uint32_t ky = 0; ky < v.kernel[1]; ++ky)
+                            for (uint32_t kx = 0; kx < v.kernel[0]; ++kx) {
+                                const int sx = int(x) * v.stride[0] + v.offset[0] + int(kx) * v.dilation[0];
+                                const int sy = int(y) * v.stride[1] + v.offset[1] + int(ky) * v.dilation[1];
+                                if (sx < 0 || sy < 0 || sx >= int(v.src[1]) || sy >= int(v.src[2])) continue;
+                                for (uint32_t i = 0; i < v.src[0]; ++i)
+                                    sum += a.get({i, uint32_t(sx), uint32_t(sy), n}) * w.get({o, i, kx, ky});
+                            }
+                        want.push_back(sum + (v.edited ? o + 100 * x : 0));
+                    }
+        if (!s.run(v.name, v.threads, 1, 1, mem, {a.desc, w.desc, c.desc})) continue;
+        size_t at = 0, wrong = 0;
+        for (uint32_t n = 0; n < v.dst[3]; ++n)
+            for (uint32_t y = 0; y < v.dst[2]; ++y)
+                for (uint32_t x = 0; x < v.dst[1]; ++x)
+                    for (uint32_t o = 0; o < v.dst[0]; ++o, ++at)
+                        if (c.get({o, x, y, n}) != want[at] && !wrong++)
+                            std::fprintf(stderr, "%s: [%u,%u,%u,%u] is %g, expected %g\n", v.name, o, x, y, n,
+                                         c.get({o, x, y, n}), want[at]);
+        s.check(!wrong, std::string(v.name) + ": " + std::to_string(wrong) + " wrong elements");
+    }
+}
+
+// Packed tensors are read and written by the byte, two elements at a time.
+void test_packed_access(Suite &s) {
+    HostMemory mem;
+    Tensor q(mem, El::I4, {16, 3}, {1, 24}), u(mem, El::U4, {16, 3}, {1, 16});
+    q.fill(1);
+    u.fill(2);
+    const uint64_t o = Tensor::next_va();
+    const std::vector<uint8_t> zeros(3 * 16 * 24, 0);
+    mem.add(o, zeros.data(), zeros.size());
+    auto byte = [](Tensor &t, uint32_t x, uint32_t y) -> uint32_t { return x < t.extent[0] && y < t.extent[1] ? *t.cell({x, y}) : 0; };
+    if (s.run("i4acc", 32, 1, 1, mem, {q.desc, u.desc, o})) {
+        bool ok = true;
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint32_t got[6];
+            std::memcpy(got, mem.at(o + i * 24, 24), 24);
+            uint32_t four = 0;
+            for (uint32_t e = 0; e < 4; ++e) four |= byte(q, i * 2 + 2 * e, 0) << (8 * e);
+            ok &= got[0] == byte(q, i * 2, 0) && got[1] == byte(q, i * 2 + 2, 1) && got[2] == four &&
+                  got[3] == byte(u, i * 2, 0) && got[4] == 16 && got[5] == 14;
+        }
+        s.check(ok, "packed reads");
+    }
+    if (s.run("i4wr", 32, 1, 1, mem, {q.desc, u.desc})) {
+        bool ok = true;
+        for (uint32_t x = 0; x < 16; x += 4)
+            ok &= byte(q, x, 0) == ((x * 3) & 255) && byte(q, x + 2, 0) == x && byte(u, x, 0) == x && byte(u, x + 2, 0) == 0;
+        s.check(ok, "packed writes");
+    }
+    HostMemory inl;
+    std::vector<uint8_t> data(512);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 7);
+    const uint64_t d = Tensor::next_va();
+    inl.add(d, data.data(), data.size());
+    Tensor b(inl, El::F32, {4, 4}), r(inl, El::F32, {32, 1});
+    if (s.run("i4inl", 32, 1, 1, inl, {d, b.desc, r.desc})) {
+        bool ok = true;
+        for (uint32_t i = 0; i < 32; ++i) ok &= r.get({i, 0}) == double(data[32 + i]) + 0xcd + 64;
+        s.check(ok, "packed inline tensors");
+    }
+}
+
+// Bound tensors, tensors of an argument buffer and single-thread products in graphics stages.
+void test_graphics(Suite &ops, Suite &s) {
+    HostMemory mem;
+    Tensor a(mem, El::F16, {16, 8}, {1, 18}), w(mem, El::F32, {8, 4}), b(mem, El::F16, {16, 16});
+    a.fill(1);
+    b.fill(2);
+    const float k = 0.25f;
+    const uint64_t kva = Tensor::next_va(), table = Tensor::next_va(), fields[2] = {a.desc, w.desc};
+    mem.add(kva, &k, sizeof(k));
+    mem.add(table, fields, sizeof(fields));
+    auto pixels = [&](const char *what, const NirGroupEval &e, bool half, const std::function<void(uint32_t, uint32_t, double *)> &want) {
+        bool ok = true;
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 8; ++x) {
+                const auto got = e.output(FRAG_RESULT_DATA0, y * 8 + x);
+                double expect[4];
+                want(x, y, expect);
+                for (int c = 0; c < 4; ++c)
+                    ok &= decode(half ? El::F16 : El::F32, half ? got[c].u16 : got[c].u32) == expect[c];
+            }
+        s.check(ok, what);
+    };
+    if (s.run("frag", 32, 1, 1, mem, {a.desc, w.desc, kva}, [&](const NirGroupEval &e) {
+            pixels("tensor reads in a fragment", e, false, [&](uint32_t x, uint32_t y, double *v) {
+                v[0] = a.get({x, y}), v[1] = 15, v[2] = 18, v[3] = k;
+            });
+        })) {
+        bool ok = true;
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 8; ++x) ok &= w.get({x, y}) == a.get({x + 1, y});
+        s.check(ok, "tensor writes in a fragment");
+    }
+    if (s.run("frag_ab", 32, 1, 1, mem, {table}, [&](const NirGroupEval &e) {
+            pixels("argument buffer tensors in a fragment", e, false, [&](uint32_t x, uint32_t y, double *v) {
+                v[0] = v[1] = v[2] = v[3] = x < 8 ? a.get({y, x}) : 0;
+            });
+        })) {
+        bool ok = true;
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 8; ++x) ok &= w.get({x, y}) == a.get({x, y});
+        s.check(ok, "argument buffer tensor writes in a fragment");
+    }
+    HostMemory verts;
+    Tensor p(verts, El::F16, {2, 32});
+    p.fill(4);
+    s.run("vert", 32, 1, 1, verts, {p.desc}, [&](const NirGroupEval &e) {
+        bool ok = true;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const auto pos = e.output(VARYING_SLOT_POS, i), v = e.output(VARYING_SLOT_VAR0, i);
+            ok &= pos[0].f32 == p.get({0, i}) && pos[1].f32 == p.get({1, i}) && pos[3].f32 == 1 && v[0].f32 == 2;
+        }
+        s.check(ok, "tensor reads in a vertex function");
+    });
+    ops.run("frag_mm", 32, 1, 1, mem, {a.desc, b.desc}, [&](const NirGroupEval &e) {
+        pixels("single-thread product in a fragment", e, true, [&](uint32_t, uint32_t, double *v) {
+            for (uint32_t row = 0; row < 4; ++row) {
+                v[row] = 0;
+                for (uint32_t i = 0; i < 16; ++i) v[row] += a.get({i, row}) * b.get({0, i});
+            }
+        });
+    });
+}
+
 } // namespace
 
 void test_tensor_ops(int &pass, int &fail) {
-    Suite ops{pass, fail}, mlp{pass, fail};
+    Suite ops{pass, fail}, mlp{pass, fail}, forms{pass, fail}, access{pass, fail};
     if (ops.open("fixtures/air_tensor_ops.bc")) {
         // Exact tiles, ragged edges with a short shared axis, and rows that rule out block loads.
         for (const Product &p : kProducts)
@@ -549,6 +813,15 @@ void test_tensor_ops(int &pass, int &fail) {
         test_cooperative(ops);
         test_views(ops);
         test_combined(ops);
+    }
+    if (forms.open("fixtures/air_tensor_forms.bc")) {
+        test_operand_forms(forms);
+        test_later_forms(forms);
+        test_convolution(forms);
+    }
+    if (access.open("fixtures/air_tensor_access.bc")) {
+        test_packed_access(access);
+        test_graphics(ops, access);
     }
     if (mlp.open("fixtures/air_tensor_fused_mlp.bc")) test_fused_mlp(mlp);
 }
