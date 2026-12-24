@@ -113,7 +113,13 @@ entry:
 !air.version = !{!0}
 !air.language_version = !{!1}
 !air.vertex = !{!10}
-!air.fragment = !{!20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130}
+; A framebuffer read: the color the pipeline's attachment already holds.
+define <4 x float> @fb_fetch_fs(<4 x float> %prev) local_unnamed_addr {
+entry:
+  ret <4 x float> %prev
+}
+
+!air.fragment = !{!20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130, !140}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -189,3 +195,8 @@ entry:
 !130 = !{ptr @pull_mismatch_fs, !21, !132}
 !132 = !{!133}
 !133 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.interpolation_function", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"h"}
+
+; Framebuffer fetch
+!140 = !{ptr @fb_fetch_fs, !21, !142}
+!142 = !{!143}
+!143 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"prev"}
