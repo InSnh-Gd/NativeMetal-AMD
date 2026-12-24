@@ -482,6 +482,7 @@ test_nir_serialize_and_compile(enum radeon_family family,
    CHECK(r_direct.code == r_deser.code, "direct vs deserialized ISA mismatch!");
    CHECK(r_deser.config.lds_size <= 65536u, "compute LDS size exceeded GFX12 64 KiB cap!");
    CHECK(r_deser.config.spilled_vgprs == 0u, "unexpected VGPR spill in pure-native meta shader!");
+   CHECK(r_deser.config.scratch_bytes_per_wave == 0u, "unexpected scratch memory in pure-native meta shader!");
    if (require_wave32)
       CHECK(r_deser.wave_size == 32, "expected Wave32");
    if (expected_isa && r_deser.disasm.find(expected_isa) == std::string::npos) {
