@@ -1408,6 +1408,53 @@ test_air_icb_compute_commands(const struct radeon_info &rad_info,
    return 0;
 }
 
+/* Render command encoding: lowers, validates and compiles. */
+int
+test_air_icb_render_commands(const struct radeon_info &rad_info,
+                             const nir_shader_compiler_options &nir_opts,
+                             const char *family_name,
+                             const std::string &bc_path)
+{
+   if (bc_path.empty()) return 0;
+   std::vector<uint8_t> bc;
+   gm::air::AirModule mod;
+   std::string err;
+   if (!read_file_bytes(bc_path, bc) ||
+       !gm::air::parse_air_bitcode(bc.data(), bc.size(), mod, err) ||
+       !gm::air::parse_air_metadata(mod, err)) {
+      std::fprintf(stderr, "FAIL: render ICB fixture: %s\n", err.c_str());
+      return 1;
+   }
+   const gm::air::AirEntryPointMeta *ep = nullptr;
+   for (const auto &e : mod.entries) {
+      if (e.func_name == "icb_render_commands_kernel") { ep = &e; break; }
+   }
+   if (!ep) { std::fprintf(stderr, "FAIL: missing render ICB kernel\n"); return 1; }
+   gm::air::GmAirCompilerOptions air_copts;
+   air_copts.nir_options = &nir_opts;
+   gm::air::GmAirCompileOptions air_lopts;
+   air_lopts.bindless = true;
+   gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(air_copts, mod, *ep, air_lopts);
+   if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
+      std::fprintf(stderr, "FAIL: %s render ICB AIR lower: %s\n", family_name,
+                   lowered.error_detail.c_str());
+      return 1;
+   }
+   nir_validate_shader(lowered.nir, "test_air_icb_render_commands: nir");
+   gm_aco_compute_compile_options acopts;
+   acopts.family = rad_info.family;
+   acopts.enable_inline_buffer_sgprs = true;
+   GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &rad_info, acopts);
+   ralloc_free(lowered.nir);
+   if (!res.ok || res.code.empty()) {
+      std::fprintf(stderr, "FAIL: %s render ICB ACO compile: %s\n", family_name,
+                   res.error.c_str());
+      return 1;
+   }
+   std::printf("PASS [%s AIR ICB render commands]: code_dw=%zu\n", family_name, res.code.size());
+   return 0;
+}
+
 } // namespace
 
 int
@@ -1416,11 +1463,14 @@ main(int argc, char **argv)
    std::string bc_path;
    std::string icb_bc_path;
    std::string icb_bad_bc_path;
+   std::string icb_render_bc_path;
    for (int i = 1; i + 1 < argc; ++i) {
       if (std::strcmp(argv[i], "--bc") == 0)
          bc_path = argv[++i];
       else if (std::strcmp(argv[i], "--icb-bc") == 0)
          icb_bc_path = argv[++i];
+      else if (std::strcmp(argv[i], "--icb-render-bc") == 0)
+         icb_render_bc_path = argv[++i];
       else if (std::strcmp(argv[i], "--icb-bad-bc") == 0)
          icb_bad_bc_path = argv[++i];
    }
@@ -1444,6 +1494,8 @@ main(int argc, char **argv)
          return 1;
       if (test_air_icb_compute_commands(rad_info, nir_opts, t.name, icb_bc_path,
                                         icb_bad_bc_path) != 0)
+         return 1;
+      if (test_air_icb_render_commands(rad_info, nir_opts, t.name, icb_render_bc_path) != 0)
          return 1;
       if (test_inline_sgpr_and_kcache(rad_info, nir_opts, t.name) != 0)
          return 1;

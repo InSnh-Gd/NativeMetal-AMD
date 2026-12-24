@@ -141,6 +141,10 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
    out_fs.num_user_sgprs = fs_args.num_user_sgprs;
    out_fs.uses_stage_table = fs_args.uses_stage_table;
    out_fs.uses_tier2_heap = fs_args.uses_tier2_heap;
+   /* Buffers passed directly in user SGPRs: the encoder must know their slots. */
+   for (uint8_t i = 0; i < fs_args.num_inline_buffers; ++i)
+      out_fs.inline_buffer_slots[i] = fs_args.inline_buffer_slots[i];
+   out_fs.num_inline_buffers = fs_args.num_inline_buffers;
    return true;
 }
 
