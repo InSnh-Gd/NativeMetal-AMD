@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -53,7 +54,7 @@ public:
     bool run(uint32_t invocation) {
         invocation_ = invocation;
         defs_.assign(impl_->ssa_alloc, Value{});
-        derefs_.assign(impl_->ssa_alloc, nullptr);
+        derefs_.assign(impl_->ssa_alloc, Deref{});
         vars_.clear();
         ok_ = true;
         prev_ = nullptr;
@@ -62,6 +63,7 @@ public:
     }
 
 private:
+    using Deref = std::pair<nir_variable *, uint64_t>; /* and the element of an array */
     using Value = std::array<nir_const_value, NIR_MAX_VEC_COMPONENTS>;
 
     uint64_t scalar(const nir_src &src) const {
@@ -142,8 +144,15 @@ private:
             break;
         case nir_instr_type_deref: {
             nir_deref_instr *d = nir_instr_as_deref(instr);
-            ok_ &= d->deref_type == nir_deref_type_var;
-            derefs_[d->def.index] = d->var;
+            if (d->deref_type == nir_deref_type_var) {
+                derefs_[d->def.index] = {d->var, 0u};
+            } else if (d->deref_type == nir_deref_type_array) {
+                const Deref parent = derefs_[d->parent.ssa->index];
+                derefs_[d->def.index] = {parent.first, parent.second * 65536u + scalar(d->arr.index)};
+            } else {
+                std::printf("  nir_host_eval: no deref type %d\n", d->deref_type);
+                ok_ = false;
+            }
             break;
         }
         case nir_instr_type_alu: {
@@ -172,6 +181,7 @@ private:
             intrinsic(nir_instr_as_intrinsic(instr));
             break;
         default:
+            std::printf("  nir_host_eval: no instruction type %d\n", instr->type);
             ok_ = false;
         }
     }
@@ -220,6 +230,14 @@ private:
             load(out, mem_.at(scalar(in->src[0]), in->def.num_components * in->def.bit_size / 8u),
                  in->def);
             break;
+        case nir_intrinsic_global_atomic: {
+            uint8_t *p = mem_.at(scalar(in->src[0]), 4u);
+            ok_ &= nir_intrinsic_atomic_op(in) == nir_atomic_op_iadd && in->def.bit_size == 32u;
+            load(out, p, in->def);
+            const uint32_t sum = out[0].u32 + static_cast<uint32_t>(scalar(in->src[1]));
+            if (p) std::memcpy(p, &sum, sizeof(sum));
+            break;
+        }
         case nir_intrinsic_store_ssbo:
         case nir_intrinsic_store_global: {
             const nir_def *v = in->src[0].ssa;
@@ -247,6 +265,7 @@ private:
             vars_[derefs_[in->src[0].ssa->index]] = defs_[in->src[1].ssa->index];
             return;
         default:
+            std::printf("  nir_host_eval: no %s\n", nir_intrinsic_infos[in->intrinsic].name);
             ok_ = false;
             return;
         }
@@ -261,8 +280,8 @@ private:
     uint32_t invocation_ = 0u;
     bool ok_ = true;
     std::vector<Value> defs_;
-    std::vector<const nir_variable *> derefs_;
-    std::map<const nir_variable *, Value> vars_;
+    std::vector<Deref> derefs_;
+    std::map<Deref, Value> vars_;
 };
 
 } // namespace gm_test

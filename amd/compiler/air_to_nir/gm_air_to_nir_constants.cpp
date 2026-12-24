@@ -2,6 +2,7 @@
 // Copyright (c) 2026, UniXNU contributors
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_to_nir_internal.h"
+#include "../gm_air_log.h"
 
 namespace gm::air {
 
@@ -549,8 +550,17 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
         } else if (c.kind == ValueKind::ConstAggregate) {
             if (t.kind == TypeKind::Struct) {
                 for (size_t i = 0; i < c.elems.size() && i < t.fields.size(); ++i) {
+                    const uint32_t at = byte_off + cur_mod_->struct_field_offset(c.type_id, static_cast<uint32_t>(i));
+                    /* The strings of an os_log object. */
+                    std::string text;
+                    if (const AirGlobalVar *gv = air_constant_base(*cur_mod_, c.elems[i]);
+                        gv && module_logs() && air_string_constant(*cur_mod_, *gv, text)) {
+                        const uint64_t key = air_log_key(text.data(), text.size());
+                        write_bytes(at, &key, sizeof(key));
+                        continue;
+                    }
                     const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
-                    if (ec) flatten_const_to_words(*ec, words, byte_off + cur_mod_->struct_field_offset(c.type_id, static_cast<uint32_t>(i)));
+                    if (ec) flatten_const_to_words(*ec, words, at);
                 }
             } else {
                 const uint32_t esz = cur_mod_->type_size_bytes(t.elem_type);

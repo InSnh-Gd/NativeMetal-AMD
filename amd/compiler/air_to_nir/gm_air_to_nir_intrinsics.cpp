@@ -396,9 +396,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
             starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
-            starts_with(name, "air.alias")) {
+            starts_with(name, "air.alias") || starts_with(name, "llvm.va_start") || starts_with(name, "llvm.va_end")) {
             return true;
         }
+        if (name == "air.os_log") return lower_os_log(args);
 
         // Function constant predicates
         if (name == "air.is_function_constant_defined") {

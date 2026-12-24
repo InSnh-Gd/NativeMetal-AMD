@@ -646,6 +646,15 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
                 va64 = nir_pack_64_2x32(&b_, pair);
             }
+            /* An os_log object holds the keys of its strings. */
+            if (ptr.kind == PtrKind::ConstGlobalData && module_logs()) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                auto load_word = [&](uint32_t offset) {
+                    return nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, ptr.local_var),
+                                                                     nir_ushr_imm(&b_, nir_iadd_imm(&b_, off, offset), 2)));
+                };
+                va64 = nir_pack_64_2x32_split(&b_, load_word(0), load_word(4));
+            }
             if (va64) {
                 out.is_ptr = true;
                 out.ptr = PointerRef{};

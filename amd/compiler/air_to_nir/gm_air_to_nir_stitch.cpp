@@ -131,10 +131,15 @@ bool AirToNirLowerer::inline_call_target(const AirModule &target_mod, const AirF
             }
             sub_vals[target_fn.arg_value_ids[i]] = std::move(av);
         }
+        std::vector<AirVal> variable;
+        if (bound_args.size() > target_fn.arg_value_ids.size())
+            variable.assign(bound_args.begin() + target_fn.arg_value_ids.size(), bound_args.end());
+        va_args_.swap(variable);
         ++inline_depth_;
         AirVal sub_ret;
         const bool ok = lower_function(target_fn, sub_vals, false, sub_ret);
         --inline_depth_;
+        va_args_.swap(variable);
         cur_mod_ = saved_mod;
         cur_fn_ = saved_fn;
         cur_func_constants_ = saved_fcs;

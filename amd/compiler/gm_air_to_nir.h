@@ -139,6 +139,8 @@ inline constexpr uint32_t kGmStageTableStageInputSizeBase = 652u;
 inline constexpr uint32_t kGmStageTableStageInputStrideBase = 664u;
 /* Graphics-only slot for vertex amplification [[amplification_id]] (after NGGC viewport [448..463], before buffer lengths [512..1023]). */
 inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
+/* Address of the log buffer of the command buffer, 0 when it has none. All stages. */
+inline constexpr uint32_t kGmStageTableLogBase = 472u;
 /* Fragment stage: eight float2 sample positions of the render pass, in pixels from the top left. */
 inline constexpr uint32_t kGmStageTableSamplePositionsBase = 7168u;
 /* Fragment stage: eight 32-byte image descriptors, the color targets that [[color(n)]] inputs read. */
@@ -409,6 +411,7 @@ struct GmAirReflectionMeta {
     bool requires_simdgroup_32 = false; // Explicit Metal simdgroup=32 contract flag
     bool uses_shared_mem = false;
     bool uses_stage_table = false;
+    bool uses_log = false; /* writes to the buffer at kGmStageTableLogBase */
     bool uses_grid_size = false;
     bool uses_tier2_heap = false;
     bool uses_grid_tiles = false;

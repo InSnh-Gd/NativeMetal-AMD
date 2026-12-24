@@ -24,6 +24,7 @@ AIR_TO_NIR_SRCS := \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_tensor_products.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_tensor_conv.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_log.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt_cm.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_insts.cpp \
@@ -36,6 +37,7 @@ AIR_FRONTEND_SRCS := \
 	$(BITCODE_SRCS) \
 	$(COMPILER_DIR)/gm_air_metadata.cpp \
 	$(COMPILER_DIR)/gm_air_mpp.cpp \
+	$(COMPILER_DIR)/gm_air_log.cpp \
 	$(AIR_TO_NIR_SRCS)
 
 ACO_BRIDGE_SRCS := \

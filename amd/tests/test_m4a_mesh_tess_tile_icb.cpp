@@ -18,6 +18,7 @@
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_nir_meta_compute.h"
 #include "icb_parity_scenario.h"
+#include "gm_air_log.h"
 #include "nir_host_eval.h"
 #include "amdgfxregs.h"
 
@@ -338,6 +339,101 @@ unsigned count_intrinsic(nir_shader *s, nir_intrinsic_op op, int location = -1) 
 
 /* Runs the lowered kernel on the host: each attribute comes from its buffer at the thread's place
  * in the stage-in region, with the descriptor's format, step, index buffer and stride. */
+/* os_log: the records two threads append, with and without space, and the strings behind the keys. */
+void check_os_log(const nir_shader_compiler_options &nir_opts) {
+    std::vector<uint8_t> bc;
+    AirModule mod;
+    std::string perr;
+    check(read_file_bytes("fixtures/air_os_log.bc", bc) &&
+              parse_air_bitcode(bc.data(), bc.size(), mod, perr) && parse_air_metadata(mod, perr),
+          "os_log: load fixture", perr);
+    const AirEntryPointMeta *ep = find_entry(mod, "log_kernel");
+    check(ep != nullptr, "os_log: entry");
+    if (!ep) return;
+    std::unordered_map<uint64_t, std::string> text;
+    for (const std::string &s : air_log_strings(mod)) text[air_log_key(s.data(), s.size())] = s;
+    GmAirCompilerOptions copts;
+    copts.nir_options = &nir_opts;
+    auto out = lower_air_to_nir(copts, mod, *ep, {});
+    check(out.status == GM_AIR_OK && out.nir && out.meta.uses_log && out.meta.uses_stage_table,
+          "os_log: lower", out.error_detail);
+    if (!out.nir) return;
+
+    constexpr uint64_t kTable = 0x100000000ull, kBuf = 0x200000000ull, kLog = 0x300000000ull;
+    uint8_t table[1024] = {};
+    uint32_t result[2] = {};
+    alignas(8) uint8_t log[kGmAirLogHeaderBytes + 1024] = {};
+    std::memcpy(table, &kBuf, 8u);
+    auto run = [&](uint64_t ring, uint32_t capacity, uint32_t min_level) {
+        const uint32_t header[4] = {0u, capacity, 0u, min_level};
+        std::memset(log, 0, sizeof(log));
+        std::memcpy(log, header, sizeof(header));
+        std::memcpy(table + kGmStageTableLogBase, &ring, sizeof(ring));
+        gm_test::HostMemory mem;
+        mem.add(kTable, table, sizeof(table));
+        mem.add(kBuf, result, sizeof(result));
+        mem.add(kLog, log, sizeof(log));
+        gm_test::NirHostEval eval(out.nir, mem, nullptr, 0u);
+        eval.stage_table_va = kTable;
+        const bool ok = eval.run(0) && eval.run(1);
+        std::memcpy(result, mem.blocks[kBuf].data(), sizeof(result));
+        std::memcpy(log, mem.blocks[kLog].data(), sizeof(log));
+        return ok;
+    };
+    auto header = [&](uint32_t offset) {
+        uint32_t v = 0;
+        std::memcpy(&v, log + offset, 4u);
+        return v;
+    };
+    struct Expected {
+        uint32_t level, args;
+        uint64_t types;
+        const char *format, *subsystem;
+        uint64_t slot[4];
+    };
+    auto f32 = [](float f) { uint32_t u; std::memcpy(&u, &f, 4u); return uint64_t{u}; };
+    auto f64 = [](double d) { uint64_t u; std::memcpy(&u, &d, 8u); return u; };
+    std::vector<Expected> want;
+    for (uint32_t t = 0; t < 2u; ++t) {
+        const uint64_t f = f32(float(t));
+        want.push_back({3, 1, 0x1, "plain %u", nullptr, {t}});
+        want.push_back({4, 3, 0x361, "args %d %f %lu", "com.example.sub",
+                        {uint32_t(t - 1u), f64(t * 0.5), uint64_t{t} << 33}});
+        want.push_back({1, 4, 0x5555, "vector %v4hlf", "com.example.sub", {f, f, f, f}});
+        if (t) want.push_back({5, 2, 0x16, "half %.2f byte %hhu", "com.example.sub", {f64(0.5), 200u}});
+    }
+    auto records = [&](size_t count, uint32_t min_level) {
+        uint32_t at = 0;
+        for (const Expected &w : want) {
+            if (w.level < min_level || count == 0u) continue;
+            --count;
+            GmAirLogRecord r;
+            uint64_t slot[4] = {};
+            std::memcpy(&r, log + kGmAirLogHeaderBytes + at, sizeof(r));
+            std::memcpy(slot, log + kGmAirLogHeaderBytes + at + sizeof(r), w.args * 8u);
+            const bool named = w.subsystem != nullptr;
+            if (r.magic != kGmAirLogMagic || r.bytes != sizeof(r) + w.args * 8u || r.level != w.level ||
+                r.arg_count != w.args || r.types != w.types || text[r.format] != w.format ||
+                (named ? text[r.subsystem] != w.subsystem || text[r.category] != "cat"
+                       : r.subsystem != 0u) ||
+                std::memcmp(slot, w.slot, sizeof(slot)) != 0) {
+                std::printf("  record '%s': level %u args %u types %llx\n", w.format, r.level, r.arg_count,
+                            static_cast<unsigned long long>(r.types));
+                return false;
+            }
+            at += r.bytes;
+        }
+        return count == 0u;
+    };
+    check(run(kLog, 1024u, 1u) && records(7u, 1u) && header(kGmAirLogDropped) == 0u && result[1] == 1u,
+          "os_log: every record");
+    check(run(kLog, 1024u, 4u) && records(3u, 4u), "os_log: minimum level");
+    check(run(kLog, 1024u, 0u) && header(kGmAirLogWriteOffset) == 0u, "os_log: level off");
+    check(run(kLog, 130u, 1u) && records(2u, 1u) && header(kGmAirLogDropped) == 5u, "os_log: a full buffer drops");
+    check(run(0u, 1024u, 1u) && header(kGmAirLogWriteOffset) == 0u, "os_log: no buffer");
+    ralloc_free(out.nir);
+}
+
 void check_kernel_stage_in(const nir_shader_compiler_options &nir_opts) {
     std::vector<uint8_t> bc;
     AirModule mod;
@@ -1135,6 +1231,7 @@ int main(int argc, char **argv) {
         nir_shader_compiler_options nir_opts = {};
         if (gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts)) {
             check_kernel_stage_in(nir_opts);
+            check_os_log(nir_opts);
             check_tess_stage_in(fam, rad_info, nir_opts);
         }
         else

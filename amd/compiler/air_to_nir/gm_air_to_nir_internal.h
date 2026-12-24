@@ -1266,6 +1266,12 @@ nir_def *imageblock_parameter(unsigned field) {
     return _nir_build_load_ubo(&b_,1,32,table,nir_imm_int(&b_,static_cast<int>(kGmStageTableImageblockBase + 4u * field)),idx);
 }
 
+/* Variable arguments of the call being inlined, for os_log. */
+std::vector<AirVal> va_args_;
+bool module_logs() const { return cur_mod_->find_function_by_name("air.os_log") != nullptr; }
+nir_def *log_pointer(const AirVal &v);
+bool lower_os_log(const std::vector<AirVal> &args);
+
 bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                            const std::vector<AirVal> &args, AirVal &out);
 
