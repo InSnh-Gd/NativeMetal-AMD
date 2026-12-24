@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include "amd/common/ac_shader_util.h"
 #include "amd/common/amdgfxregs.h"
 #include "compiler/nir/nir_control_flow.h"
 

@@ -22,6 +22,7 @@
 #include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
+#include "test_ngg_cull_state.h"
 
 #include "amd/common/amdgfxregs.h"
 
@@ -1495,6 +1496,30 @@ test_link_opt_varyings_and_nggc(const struct radeon_info &rad,
    GM_CHECK(p_cull.ok && p_cull.vs.ok && p_cull.fs.ok,
             ("GARNET_NGGC=1 pipeline failed: " + p_cull.error).c_str());
    GM_CHECK(p_cull.io_link.ngg_culling_enabled, "expected ngg_culling_enabled=true under GARNET_NGGC=1");
+   GM_CHECK(p_cull.io_link.ngg_max_esverts >= 3u && p_cull.io_link.ngg_max_gsprims >= 1u &&
+                p_cull.io_link.ngg_max_out_verts >= 3u && p_cull.vs.config.lds_size > 0u &&
+                p_cull.vs.uses_stage_table,
+            "a culling pipeline reports its subgroup limits, LDS and stage table");
+
+   /* The caller turns culling on per pipeline; lines are never culled and GARNET_NGGC=0 wins. */
+   for (int variant = 0; variant < 3; ++variant) {
+      GmGfxCompileOptions vopts = opts;
+      vopts.enable_ngg_culling = true;
+      if (variant == 1)
+         vopts.num_vertices_per_primitive = 2;
+      if (variant == 2)
+         setenv("GARNET_NGGC", "0", 1);
+      nir_shader *cvs = nullptr, *cfs = nullptr;
+      make_pair(cvs, cfs);
+      GmGfxCompiledPipeline p_v = gm_mesa_compile_graphics_gfx12(cvs, cfs, &rad, vopts);
+      ralloc_free(cvs);
+      ralloc_free(cfs);
+      if (variant == 2)
+         unsetenv("GARNET_NGGC");
+      GM_CHECK(p_v.ok, ("culling variant failed: " + p_v.error).c_str());
+      GM_CHECK(p_v.io_link.ngg_culling_enabled == (variant == 0),
+               "culling follows the caller, the topology and GARNET_NGGC=0");
+   }
 
    /* 4. Convergent flat varying packed into interpolated slot keeps FLAT_SHADE=0. */
    {
@@ -1591,6 +1616,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_sample_positions_and_order(rad, nir_opts))
       return false;
    std::printf("  [PASS] sample_positions_and_order (stage-table positions, ordered pixel shaders)\n");
+   ++g_pass;
+
+   std::string cull_error;
+   GM_CHECK(gm_test::test_ngg_cull_state(nir_opts, cull_error), cull_error.c_str());
+   std::printf("  [PASS] ngg_cull_state (face, zero area, frustum, small primitives)\n");
    ++g_pass;
 
    if (!test_link_opt_varyings_and_nggc(rad, nir_opts))
