@@ -134,6 +134,8 @@ inline constexpr uint32_t kGmStageTableTotalBytes = 448u;
 inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
 /* Fragment stage: eight float2 sample positions of the render pass, in pixels from the top left. */
 inline constexpr uint32_t kGmStageTableSamplePositionsBase = 7168u;
+/* Fragment stage: eight 32-byte image descriptors, the color targets that [[color(n)]] inputs read. */
+inline constexpr uint32_t kGmStageTableColorFetchBase = 7424u;
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;

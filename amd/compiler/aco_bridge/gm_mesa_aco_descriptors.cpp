@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "gm_mesa_aco_internal.h"
+#include "../gm_air_to_nir.h"
 
 using namespace gm::aco_detail;
 
@@ -360,6 +361,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
     *   [512..1023]   : buffer byte lengths (slot * 4)
     *   [1024..5119]  : 128 x 32B T# / V# image descriptors (tex slot = 32 + idx)
     *   [5120..5631]  : 32 x 16B S# sampler descriptors (direct 160..175, inline 176..191)
+    *   [7168..7231]  : sample positions, [7424..7679] : color targets read by the fragment stage (slot 192..199)
     *   [6144..]      : Tier-1 argbuf descriptors (slot * 32 / slot * 16)
     */
    constexpr uint32_t kBufLenBase = 512u;
@@ -501,6 +503,8 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
             uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
             uint32_t off = (s >= kTexSlotBase && s < kSamplerSlotBase)
                                ? (kTexDescBase + (s - kTexSlotBase) * 32u)
+                           : (s >= gm::air::kGmFbFetchSlotBase && s < gm::air::kGmFbFetchSlotBase + 8u)
+                               ? (gm::air::kGmStageTableColorFetchBase + (s - gm::air::kGmFbFetchSlotBase) * 32u)
                                : (kExtDescBase + s * 32u);
             byte_off = nir_imm_int(&b, off);
          } else {
