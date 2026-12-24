@@ -177,6 +177,12 @@ bool AirToNirLowerer::bind_mesh_tess_tile_arg(const AirArgMeta &arg, uint32_t ti
                 return fail(GM_AIR_ERR_UNSUPPORTED_STAGE,
                             "patch control point input requires post-tessellation vertex stage");
             }
+            if (!arg.control_point_locations.empty()) {
+                /* Read through the accessor function; the argument itself is only its handle. */
+                control_point_locations_ = arg.control_point_locations;
+                av.ssa = nir_imm_int(&b_, 0);
+                return true;
+            }
             const uint32_t loc = arg.has_location_index ? arg.location_index : 0u;
             if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer) {
                 av.is_ptr = true;
@@ -299,6 +305,47 @@ bool AirToNirLowerer::lower_task_payload_store(const PointerRef &ptr,
     idx.align_mul = std::max(align, sv->bit_size / 8u);
     idx.align_offset = 0;
     _nir_build_store_task_payload(&b_, sv, off, idx);
+    return true;
+}
+
+/* patch_control_point<T>::operator[](i): T's members, per control point. */
+bool AirToNirLowerer::lower_control_point_call(const AirInst &inst,
+                                               const std::vector<AirVal> &args,
+                                               AirVal &out) {
+    const uint32_t result = inst.type_id;
+    if (b_.shader->info.stage != MESA_SHADER_TESS_EVAL || args.empty() || !args[0].ssa ||
+        result >= cur_mod_->types.size() || cur_mod_->types[result].kind != TypeKind::Struct ||
+        cur_mod_->types[result].fields.size() != control_point_locations_.size()) {
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported patch_control_point accessor");
+    }
+    nir_def *index = nir_u2u32(&b_, args[0].ssa);
+    out.is_agg = true;
+    for (size_t k = 0; k < control_point_locations_.size(); ++k) {
+        const uint32_t member = cur_mod_->types[result].fields[k];
+        const uint32_t loc = control_point_locations_[k];
+        uint32_t nc = 1, bs = 32;
+        bool fp = true;
+        if (loc >= 32u || !get_vec_info(member, nc, bs, fp) || nc > 4u || bs > 32u) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "patch_control_point member must be a scalar or vector attribute below 32");
+        }
+        struct _nir_load_per_vertex_input_indices idx{};
+        idx.base = static_cast<int>(loc);
+        idx.range = 1;
+        idx.dest_type = fp ? nir_type_float32 : nir_type_uint32;
+        idx.io_semantics.location = VARYING_SLOT_VAR0 + loc;
+        idx.io_semantics.num_slots = 1;
+        nir_def *raw = _nir_build_load_per_vertex_input(&b_, nc, 32, index, nir_imm_int(&b_, 0), idx);
+        if (bs == 16u)
+            raw = fp ? nir_f2f16(&b_, raw) : nir_u2u16(&b_, raw);
+        else if (bs == 8u)
+            raw = nir_u2u8(&b_, raw);
+        AirVal v;
+        v.type_id = member;
+        v.ssa = raw;
+        out.agg.push_back(std::move(v));
+        b_.shader->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_VAR0 + loc);
+    }
     return true;
 }
 

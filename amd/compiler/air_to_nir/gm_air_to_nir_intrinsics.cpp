@@ -269,6 +269,9 @@ bool AirToNirLowerer::lower_icb_compute_intrinsic(const std::string &name,
 bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
         out.type_id = inst.type_id;
 
+        if (name.find(".MTL_CONTROL_POINT_FN") != std::string::npos)
+            return lower_control_point_call(inst, args, out);
+
         if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
             starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_") ||
             starts_with(name,"air.load.implicit_imageblock.") ||

@@ -1275,6 +1275,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool lower_task_payload_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out);
     bool lower_task_payload_store(const PointerRef &ptr, const AirVal &val, uint32_t align);
     bool lower_patch_cp_load(const PointerRef &ptr, uint32_t res_tid, AirVal &out);
+    bool lower_control_point_call(const AirInst &inst, const std::vector<AirVal> &args, AirVal &out);
+    std::vector<uint32_t> control_point_locations_;
 
 
     bool lower_intrinsic_call(const std::string &name,
