@@ -238,51 +238,41 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
     return b.shader;
 }
 
-/* patch_control_point<T> and per-patch [[stage_in]] members: the hull shader
- * fetches them through the vertex descriptor, the post-tessellation vertex
- * function reads them back. */
-void check_tess_control_points(enum radeon_family fam, const struct radeon_info &rad_info,
-                               const nir_shader_compiler_options &nir_opts) {
+/* Post-tessellation vertex functions: patch_control_point<T> and per-patch [[stage_in]]
+ * members come from the hull shader, and so do [[instance_id]] and [[base_instance]],
+ * for which the tessellator has no register. Every function of the fixture is compiled
+ * with its fragment function; the debug build asserts on a register that was never
+ * declared. */
+unsigned count_intrinsic(nir_shader *s, nir_intrinsic_op op, int location = -1) {
+    unsigned n = 0;
+    nir_foreach_function_impl (impl, s) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == op &&
+                    (location < 0 ||
+                     nir_intrinsic_io_semantics(intr).location == static_cast<unsigned>(location)))
+                    ++n;
+            }
+        }
+    }
+    return n;
+}
+
+void check_tess_stage_in(enum radeon_family fam, const struct radeon_info &rad_info,
+                         const nir_shader_compiler_options &nir_opts) {
     std::vector<uint8_t> bc;
     AirModule mod;
     std::string perr;
-    check(read_file_bytes("fixtures/air_tess_control_points.bc", bc) &&
+    check(read_file_bytes("fixtures/air_tess_stage_in.bc", bc) &&
               parse_air_bitcode(bc.data(), bc.size(), mod, perr) && parse_air_metadata(mod, perr),
-          "control points: load fixture", perr);
-    const AirEntryPointMeta *ep = find_entry(mod, "tes");
-    check(ep && ep->is_post_tess_vertex && ep->patch_control_points == 3u,
-          "control points: metadata");
-    if (!ep) return;
+          "tess stage_in: load fixture", perr);
+    const AirEntryPointMeta *fep = find_entry(mod, "fs");
+    check(fep != nullptr, "tess stage_in: fragment entry");
+    if (!fep) return;
     GmAirCompilerOptions copts;
     copts.nir_options = &nir_opts;
-    GmAirLoweringOptions lopts;
-    auto out = lower_air_to_nir(copts, mod, *ep, lopts);
-    check(out.status == GM_AIR_OK && out.nir, "control points: lower", out.error_detail);
-    if (!out.nir) return;
-    /* [[instance_id]] has no register here: refused until lowered to the hull shader's slot. */
-    {
-        nir_shader *raw = nir_shader_clone(nullptr, out.nir);
-        GmTessCompileOptions unlowered;
-        unlowered.family = fam;
-        check(!gm_mesa_compile_tess_eval_gfx12(raw, nullptr, &rad_info, unlowered).ok,
-              "control points: unlowered instance_id is refused");
-        ralloc_free(raw);
-    }
-    const int instance_slot = gm_mesa_lower_tes_instance_id(out.nir);
-    check(instance_slot == 2, "control points: instance_id takes the next patch slot");
-    nir_shader_gather_info(out.nir, nir_shader_get_entrypoint(out.nir));
-    const uint32_t pv = static_cast<uint32_t>(out.nir->info.inputs_read >> VARYING_SLOT_VAR0);
-    const uint32_t pp = out.nir->info.patch_inputs_read;
-    check(pv == ((1u << 0) | (1u << 2)) && pp == ((1u << 1) | (1u << 2)),
-          "control points: attributes read per control point and per patch");
-
-    GmTessCompileOptions topts;
-    topts.family = fam;
-    topts.patch_control_points = 3u;
-    topts.num_tess_patches = gm_tess_patches_per_offchip_block(32u, 3u, 3u, 2u, 16384u);
-    auto pipe = gm_mesa_compile_tess_eval_gfx12(out.nir, nullptr, &rad_info, topts);
-    check(pipe.ok && pipe.vs.ok, "control points: compile post-tessellation vertex function", pipe.error);
-    ralloc_free(out.nir);
 
     GmVertexDescriptor vd;
     vd.layouts[0] = {24, false, GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT, 1};
@@ -290,38 +280,96 @@ void check_tess_control_points(enum radeon_family fam, const struct radeon_info 
     vd.layouts[2] = {16, false, GM_VERTEX_STEP_PER_INSTANCE, 2};
     vd.attributes = {{0, 0, 0, GM_VTX_FMT_FLOAT2}, {2, 0, 8, GM_VTX_FMT_FLOAT4},
                      {1, 1, 0, GM_VTX_FMT_FLOAT4}};
-    for (int variant = 0; variant < 4; ++variant) {
-        GmTessCtrlPassthroughOptions h;
-        h.patch_type = variant == 1 ? 2u : 1u;
-        h.control_point_count = variant == 1 ? 4u : 3u;
-        h.tcs_num_patches = topts.num_tess_patches;
-        h.vertex_descriptor = &vd;
-        h.per_vertex_mask = pv;
-        h.per_patch_mask = pp & ~(1u << instance_slot);
-        h.instance_id_patch_slot = instance_slot;
-        h.control_point_index_bytes = variant == 2 ? 2u : variant == 3 ? 4u : 0u;
-        h.has_patch_index_buf = variant == 3;
-        h.patch_index_bytes = 4u;
-        vd.attributes[2].buffer_index = variant >= 2 ? 2u : 1u;
-        auto hs = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h);
-        check(hs.ok && !hs.code.empty() &&
-                  hs.num_user_sgprs == GmTessCtrlUserSgprLayout::kNumUserSgprs &&
-                  hs.disasm.find("buffer_store") != std::string::npos,
-              "control points: compile fetching hull shader", hs.error);
-        h.vertex_descriptor = nullptr;
-        check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h).ok,
-              "control points: vertex descriptor is required");
+
+    for (const char *name : {"tri_in", "quad_in", "tri_ref", "quad_ref", "sys_tes"}) {
+        const std::string tag = std::string("tess stage_in: ") + name + " ";
+        const AirEntryPointMeta *ep = find_entry(mod, name);
+        check(ep && ep->is_post_tess_vertex, (tag + "metadata").c_str());
+        if (!ep) continue;
+        const bool quad = std::string(name).rfind("quad", 0) == 0;
+        GmAirLoweringOptions lopts;
+        auto out = lower_air_to_nir(copts, mod, *ep, lopts);
+        auto fs = lower_air_to_nir(copts, mod, *fep, lopts);
+        check(out.status == GM_AIR_OK && out.nir && fs.nir, (tag + "lower").c_str(), out.error_detail);
+        if (!out.nir || !fs.nir) continue;
+        nir_shader_gather_info(out.nir, nir_shader_get_entrypoint(out.nir));
+        const unsigned instance_reads = count_intrinsic(out.nir, nir_intrinsic_load_instance_id) +
+                                        count_intrinsic(out.nir, nir_intrinsic_load_base_instance);
+        check(instance_reads > 0, (tag + "reads an instance value").c_str());
+        {
+            nir_shader *raw = nir_shader_clone(nullptr, out.nir);
+            GmTessCompileOptions unlowered;
+            unlowered.family = fam;
+            check(!gm_mesa_compile_tess_eval_gfx12(raw, nullptr, &rad_info, unlowered).ok,
+                  (tag + "unlowered instance value is refused").c_str());
+            ralloc_free(raw);
+        }
+        const uint32_t user_pp = out.nir->info.patch_inputs_read;
+        const int slot = gm_mesa_lower_tes_instance_id(out.nir);
+        check(slot == static_cast<int>(util_last_bit(user_pp)),
+              (tag + "instance values take the next patch slot").c_str());
+        if (slot < 0) continue;
+        check(count_intrinsic(out.nir, nir_intrinsic_load_instance_id) == 0 &&
+                  count_intrinsic(out.nir, nir_intrinsic_load_base_instance) == 0 &&
+                  count_intrinsic(out.nir, nir_intrinsic_load_input, VARYING_SLOT_PATCH0 + slot) ==
+                      instance_reads,
+              (tag + "instance values are read from the patch slot").c_str());
+
+        const uint32_t pv = static_cast<uint32_t>(out.nir->info.inputs_read >> VARYING_SLOT_VAR0);
+        const bool stage_in = std::string(name).find("_in") != std::string::npos;
+        check(stage_in ? (pv == 5u && user_pp == 2u) : (pv == 0u && user_pp == 0u),
+              (tag + "attributes read per control point and per patch").c_str());
+
+        const uint32_t cps = quad ? 4u : 3u;
+        GmTessCompileOptions topts;
+        topts.family = fam;
+        topts.patch_control_points = stage_in ? cps : 1u;
+        topts.num_tess_patches = gm_tess_patches_per_offchip_block(
+            32u, topts.patch_control_points, util_last_bit(pv),
+            util_last_bit(out.nir->info.patch_inputs_read), 16384u);
+        auto pipe = gm_mesa_compile_tess_eval_gfx12(out.nir, fs.nir, &rad_info, topts);
+        check(pipe.ok && pipe.vs.ok && pipe.fs.ok, (tag + "compile with its fragment function").c_str(),
+              pipe.error);
+        ralloc_free(out.nir);
+        ralloc_free(fs.nir);
+
+        for (int variant = 0; variant < 3; ++variant) {
+            GmTessCtrlPassthroughOptions h;
+            h.patch_type = quad ? 2u : 1u;
+            h.control_point_count = topts.patch_control_points;
+            h.tcs_num_patches = topts.num_tess_patches;
+            h.vertex_descriptor = stage_in ? &vd : nullptr;
+            h.per_vertex_mask = pv;
+            h.per_patch_mask = user_pp;
+            h.control_point_index_bytes = variant == 1 ? 2u : variant == 2 ? 4u : 0u;
+            h.has_patch_index_buf = variant == 2;
+            h.patch_index_bytes = 4u;
+            vd.attributes[2].buffer_index = variant == 2 ? 2u : 1u;
+            auto plain = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h);
+            h.instance_id_patch_slot = slot;
+            auto hs = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h);
+            check(plain.ok && hs.ok && hs.code != plain.code &&
+                      hs.num_user_sgprs == GmTessCtrlUserSgprLayout::kNumUserSgprs &&
+                      hs.disasm.find("buffer_store") != std::string::npos,
+                  (tag + "compile the hull shader that passes the instance values").c_str(), hs.error);
+            if (stage_in) {
+                h.vertex_descriptor = nullptr;
+                check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h).ok,
+                      (tag + "vertex descriptor is required").c_str());
+            }
+        }
     }
+
     GmTessCtrlPassthroughOptions bad;
     bad.tcs_num_patches = 1u;
     bad.control_point_count = 3u;
     bad.vertex_descriptor = &vd;
     bad.per_vertex_mask = 1u << 5;
     check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
-          "control points: missing attribute is an error");
+          "tess stage_in: missing attribute is an error");
     bad.per_vertex_mask = 1u << 1; /* attribute 1 steps per patch or per instance */
     check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, bad).ok,
-          "control points: per-patch layout cannot feed a control point");
+          "tess stage_in: per-patch layout cannot feed a control point");
 }
 
 } // namespace
@@ -906,9 +954,9 @@ int main(int argc, char **argv) {
         struct radeon_info rad_info = {};
         nir_shader_compiler_options nir_opts = {};
         if (gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts))
-            check_tess_control_points(fam, rad_info, nir_opts);
+            check_tess_stage_in(fam, rad_info, nir_opts);
         else
-            check(false, "control points: target");
+            check(false, "tess stage_in: target");
     }
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
