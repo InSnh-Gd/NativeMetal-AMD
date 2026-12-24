@@ -345,6 +345,11 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                                 if (nir_def *va = materialize_buffer_va(p)) {
                                     return nir_ieq_imm(&b_, va, 0);
                                 }
+                                /* An unbound slot points at a zero page; only its length tells. */
+                                if (opts_.bindless && p.metal_index < 31u) {
+                                    nir_def *buf = make_bindless_handle(stage_desc_set(), p.desc_slot);
+                                    return nir_ieq_imm(&b_, nir_get_ssbo_size(&b_, 32, buf), 0);
+                                }
                                 return nullptr;
                             }
                             case PtrKind::LocalAlloca:
