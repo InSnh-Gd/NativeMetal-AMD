@@ -405,20 +405,14 @@ struct AirVal {
     bool is_ptr = false;
     bool is_agg = false;
     bool is_cmat = false;
-    bool cmat_deferred_load = false;
-    bool cmat_transpose = false;
     bool cmat_is_signed = false;
     uint32_t type_id = 0;
     nir_def *ssa = nullptr;
     PointerRef ptr;
     std::vector<AirVal> agg;
-    nir_variable *cmat_var = nullptr;
+    nir_def *cmat_lane = nullptr;     // simdgroup matrix: this thread's two elements ...
+    nir_variable *cmat_var = nullptr; // ... or the accumulator of a hardware product
     enum glsl_base_type cmat_elem = GLSL_TYPE_FLOAT;
-    enum glsl_cmat_use cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
-    nir_def *cmat_load_stride = nullptr;
-    nir_def *cmat_load_col_stride = nullptr;
-    nir_def *cmat_origin_x = nullptr;
-    nir_def *cmat_origin_y = nullptr;
 };
 
 struct FragInputHandleInfo {
@@ -653,6 +647,9 @@ private:
     std::string err_;
     uint32_t next_temp_id_ = 0;
     uint32_t cmat8_lds_base_ = UINT32_MAX;
+    // Thread arrays of simdgroup matrices and the size of one matrix in AIR.
+    std::unordered_map<const nir_variable *, uint32_t> matrix_arrays_;
+    mutable std::unordered_map<const AirModule *, bool> matrix_modules_;
     uint32_t inline_depth_ = 0;
     uint32_t dynamic_cf_depth_ = 0;
     bool in_static_init_ = false;
@@ -1383,19 +1380,30 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         bool has_null_state = false;
         bool cmat_is_signed = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
-        nir_variable *cmat_var = nullptr;       // nir_var_function_temp of glsl_cmat_type for simdgroup_matrix
+        nir_variable *cmat_var = nullptr;       // set for hardware products; other matrices are a vec2 in var
         enum glsl_base_type cmat_elem = GLSL_TYPE_FLOAT;
-        enum glsl_cmat_use cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
         nir_variable *global_va_var = nullptr;  // optional u64 GPU VA for PtrKind::GlobalAddr
         nir_variable *null_tex_var = nullptr;   // optional i1 for Pointer/Texture null state or Selected cond
         nir_variable *base_id_var = nullptr;    // optional u32 base selector for multi-base Pointer PHIs/spills
         PointerRef ptr_tmpl{};                  // local template for pointer fields inside nested aggregates / returns
+        std::vector<nir_variable *> tree_vars;  // conditions and addresses below the root of a Selected pointer
         std::vector<PointerRef> multi_bases;    // distinct active storage bases when base_id_var != nullptr
         std::vector<SpillSlot> agg_children;    // recursive child slots for nested Struct/Array aggregates
     };
 
-    nir_variable *materialize_cmat8_quad0_load(const AirVal &v, enum glsl_cmat_use use);
-    void emit_cmat8_zero_staging_slot(bool at_entry);
+    bool simd_matrix_elem(uint32_t type_id, enum glsl_base_type &elem) const;
+    bool is_simd_matrix_type(uint32_t type_id) const;
+    bool simd_matrix_call(const AirFunction &callee, enum glsl_base_type &elem, bool &hardware) const;
+    nir_variable *create_cmat_accumulator(enum glsl_base_type elem, enum glsl_cmat_use use, const char *label);
+    nir_def *simd_matrix_staging();
+    void clear_simd_matrix_staging();
+    nir_def *simd_matrix_lane(const AirVal &v);
+    nir_variable *simd_matrix_cmat(const AirVal &v, enum glsl_base_type elem, enum glsl_cmat_use use);
+    nir_def *simd_matrix_product(const AirVal &a, const AirVal &b, nir_def *sum);
+    nir_def *simd_matrix_memory(const std::vector<AirVal> &args, size_t pointer, nir_def *store, unsigned bits);
+    bool lower_simd_matrix(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out);
+    bool simd_matrix_array(uint32_t type_id, uint64_t &count, uint32_t &matrix_type) const;
+    nir_def *simd_matrix_array_offset(uint32_t stride, nir_def *offset, nir_def *&owned);
 
     bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth);
 

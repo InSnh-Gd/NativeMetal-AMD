@@ -10,6 +10,7 @@
 
 #include "nir_host_eval.h"
 
+#include "util/bfloat.h"
 #include "util/half_float.h"
 
 #include <cmath>
@@ -285,6 +286,29 @@ private:
         return *glsl_get_cmat_description(nir_src_as_deref(src)->type);
     }
 
+    uint8_t *matrix_memory(const nir_src &src, uint64_t at, size_t bytes) {
+        return nir_deref_mode_is(nir_src_as_deref(src), nir_var_mem_shared) ? shared(at, bytes) : mem_.at(at, bytes);
+    }
+
+    void matrix_store(nir_intrinsic_instr *in, const Mask &m) {
+        if (!whole_waves(m)) return;
+        const glsl_cmat_description &desc = matrix(in->src[1]);
+        const unsigned bytes = glsl_base_type_get_bit_size(static_cast<enum glsl_base_type>(desc.element_type)) / 8u;
+        for (unsigned l = 0; l < lanes_; ++l) {
+            if (!m[l]) continue;
+            const uint64_t va = place(in->src[0].ssa, l).va, stride = scalar(in->src[2], l);
+            const nir_const_value *from = storage(place(in->src[1].ssa, l), l, 8);
+            for (unsigned i = 0; i < 8; ++i) {
+                unsigned row, col;
+                cell(desc.use == GLSL_CMAT_USE_A, l % kWave, i, row, col);
+                if (nir_intrinsic_matrix_layout(in) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) std::swap(row, col);
+                uint8_t *p = matrix_memory(in->src[0], va + (row * stride + col) * bytes, bytes);
+                if (!p || !from) return fail("matrix store outside registered memory");
+                std::memcpy(p, &from[i], bytes);
+            }
+        }
+    }
+
     void matrix_op(nir_intrinsic_instr *in, const Mask &m) {
         if (in->intrinsic == nir_intrinsic_cmat_load || in->intrinsic == nir_intrinsic_cmat_muladd)
             if (!whole_waves(m)) return;
@@ -305,6 +329,12 @@ private:
             const auto type = static_cast<enum glsl_base_type>(desc.element_type);
             const unsigned bytes = glsl_base_type_get_bit_size(type) / 8u;
             switch (in->intrinsic) {
+            case nir_intrinsic_cmat_copy: {
+                const nir_const_value *p = storage(place(in->src[1].ssa, l), l, 8);
+                if (!p) return fail("matrix copy");
+                std::copy(p, p + 8, result[l].begin());
+                break;
+            }
             case nir_intrinsic_cmat_construct:
                 for (auto &e : result[l]) e = def(in->src[1].ssa, l)[0];
                 break;
@@ -325,7 +355,7 @@ private:
                     unsigned row, col;
                     cell(desc.use == GLSL_CMAT_USE_A, l - wave, i, row, col);
                     if (nir_intrinsic_matrix_layout(in) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) std::swap(row, col);
-                    const uint8_t *p = mem_.at(va + (row * stride + col) * bytes, bytes);
+                    const uint8_t *p = matrix_memory(in->src[1], va + (row * stride + col) * bytes, bytes);
                     if (!p) return fail("matrix load outside registered memory");
                     result[l][i] = nir_const_value{};
                     std::memcpy(&result[l][i], p, bytes);
@@ -358,6 +388,8 @@ private:
                     for (unsigned k = 0; k < 16; ++k) sum += a[row][k] * b[k][col];
                     result[l][i] = nir_const_value{};
                     if (type == GLSL_TYPE_FLOAT) result[l][i].f32 = float(sum);
+                    else if (type == GLSL_TYPE_FLOAT16) result[l][i].u16 = _mesa_float_to_half(float(sum));
+                    else if (type == GLSL_TYPE_BFLOAT16) result[l][i].u16 = _mesa_float_to_bfloat16_bits_rte(float(sum));
                     else result[l][i].i32 = int32_t(int64_t(sum));
                 }
                 break;
@@ -369,7 +401,7 @@ private:
         for (unsigned l = 0; l < lanes_; ++l) {
             if (!m[l]) continue;
             nir_const_value *p = storage(place(in->src[0].ssa, l), l, 8);
-            if (!p) return;
+            if (!p) return fail("matrix result");
             std::copy(result[l].begin(), result[l].end(), p);
         }
     }
@@ -401,6 +433,8 @@ private:
     void intrinsic(nir_intrinsic_instr *in, const Mask &m) {
         switch (in->intrinsic) {
         case nir_intrinsic_barrier: return;
+        case nir_intrinsic_cmat_store: return matrix_store(in, m);
+        case nir_intrinsic_cmat_copy:
         case nir_intrinsic_cmat_construct:
         case nir_intrinsic_cmat_extract:
         case nir_intrinsic_cmat_insert:
@@ -531,6 +565,13 @@ private:
                 const unsigned mask = nir_intrinsic_swizzle_mask(in);
                 const unsigned from = ((l % kWave & mask) | (mask >> 5 & 31)) ^ (mask >> 10 & 31);
                 if (!m[wave + from]) return fail("swizzle from an inactive thread");
+                out[0] = def(in->src[0].ssa, wave + from)[0];
+                break;
+            }
+            case nir_intrinsic_lane_permute_16_amd: {
+                const uint64_t select = scalar(in->src[1], l) | scalar(in->src[2], l) << 32;
+                const unsigned from = (l % kWave & 16) + (select >> (l % 16 * 4) & 15);
+                if (!m[wave + from]) return fail("permute from an inactive thread");
                 out[0] = def(in->src[0].ssa, wave + from)[0];
                 break;
             }

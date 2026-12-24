@@ -3,6 +3,7 @@
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_to_nir_internal.h"
 #include "gm_air_to_nir_tensor_ops.h"
+#include <utility>
 
 namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
@@ -268,6 +269,11 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
             case InstKind::BinOp: {
                 AirVal lv = get_val(fn, vals, inst.operands[0]);
                 AirVal rv = get_val(fn, vals, inst.operands[1]);
+                const bool matrix = is_simd_matrix_type(inst.type_id); // thread_elements() arithmetic
+                if (matrix) {
+                    lv.ssa = simd_matrix_lane(lv);
+                    rv.ssa = simd_matrix_lane(rv);
+                }
                 if (!lv.ssa || !rv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
                 nir_def *a = lv.ssa, *c = rv.ssa;
                 const bool bf = is_bfloat_type(inst.type_id);
@@ -305,16 +311,27 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         default: return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Int BinOp " + std::to_string(inst.opcode));
                     }
                 }
+                if (matrix) {
+                    res.is_cmat = simd_matrix_elem(inst.type_id, res.cmat_elem);
+                    res.cmat_is_signed = lv.cmat_is_signed;
+                    res.cmat_lane = std::exchange(res.ssa, nullptr);
+                }
                 vals[inst.value_id] = std::move(res);
                 return true;
             }
             case InstKind::UnOp: {
                 AirVal av = get_val(fn, vals, inst.operands[0]);
+                const bool matrix = is_simd_matrix_type(inst.type_id);
+                if (matrix) av.ssa = simd_matrix_lane(av);
                 if (!av.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "UnOp missing SSA operand");
                 if (inst.opcode == 0) {
                     res.ssa = is_bfloat_type(inst.type_id)
                                   ? nir_ixor(&b_, av.ssa, nir_imm_intN_t(&b_, 0x8000u, 16))
                                   : nir_fneg(&b_, av.ssa);
+                    if (matrix) {
+                        res.is_cmat = simd_matrix_elem(inst.type_id, res.cmat_elem);
+                        res.cmat_lane = std::exchange(res.ssa, nullptr);
+                    }
                     vals[inst.value_id] = std::move(res);
                     return true;
                 }
@@ -583,6 +600,17 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         out_v.ptr = combine_selected_ptrs(cond, tval.ptr, fval.ptr, tval.ptr.pointee_tid);
                         return true;
                     }
+                    if (tval.is_cmat || fval.is_cmat) {
+                        nir_def *t = simd_matrix_lane(tval), *f = simd_matrix_lane(fval);
+                        if (!t || !f || t->bit_size != f->bit_size)
+                            return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "Select of a matrix and another value");
+                        const AirVal &matrix = tval.is_cmat ? tval : fval;
+                        out_v.is_cmat = true;
+                        out_v.cmat_elem = matrix.cmat_elem;
+                        out_v.cmat_is_signed = matrix.cmat_is_signed;
+                        out_v.cmat_lane = nir_bcsel(&b_, cond, t, f);
+                        return true;
+                    }
                     if (tval.is_agg && fval.is_agg && tval.agg.size() == fval.agg.size()) {
                         out_v.is_agg = true;
                         out_v.agg.resize(tval.agg.size());
@@ -604,6 +632,14 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 AirVal iv = get_val(fn, vals, inst.operands[1]);
                 if (!iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
+                if (vv.is_cmat) {
+                    // Elements 2..63 belong to nobody.
+                    nir_def *lane = simd_matrix_lane(vv);
+                    if (!lane) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement of a matrix");
+                    res.ssa = nir_vector_extract(&b_, lane, nir_umin(&b_, as_u32(iv.ssa), nir_imm_int(&b_, 1)));
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
                 if (vv.is_agg && !vv.agg.empty()) {
                     if (ic && ic->kind == ValueKind::ConstInt && ic->int_val >= 0 &&
                         static_cast<size_t>(ic->int_val) < vv.agg.size()) {
@@ -644,6 +680,16 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 AirVal iv = get_val(fn, vals, inst.operands[2]);
                 if (!ev.ssa || !iv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+                if (is_simd_matrix_type(inst.type_id)) {
+                    nir_def *lane = simd_matrix_lane(vv);
+                    if (!lane || lane->bit_size != ev.ssa->bit_size)
+                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement into a matrix");
+                    res.is_cmat = simd_matrix_elem(inst.type_id, res.cmat_elem);
+                    res.cmat_is_signed = vv.cmat_is_signed;
+                    res.cmat_lane = nir_vector_insert(&b_, lane, ev.ssa, as_u32(iv.ssa));
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
                 if (vv.is_agg && !vv.agg.empty()) {
                     res.is_agg = true;
                     res.agg = vv.agg;
@@ -831,6 +877,18 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     if (count > 65536u)
                         return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "stack allocation exceeds 65536 elements");
                     alloc_count = std::max(1u, static_cast<uint32_t>(count));
+                }
+                uint64_t matrices = 0;
+                uint32_t matrix_type = 0;
+                if (simd_matrix_array(atid, matrices, matrix_type) &&
+                    matrices * cur_mod_->type_size_bytes(matrix_type) == cur_mod_->type_size_bytes(atid)) {
+                    const uint32_t stride = cur_mod_->type_size_bytes(matrix_type);
+                    const uint32_t words = static_cast<uint32_t>(matrices) * alloc_count * stride / 128;
+                    res.ptr.local_var = create_temp_var(glsl_array_type(glsl_uint_type(), words, 0), "matrix_array");
+                    res.ptr.local_elem_stride = 4;
+                    matrix_arrays_[res.ptr.local_var] = stride;
+                    vals[inst.value_id] = std::move(res);
+                    return true;
                 }
                 if (alloc_count == 1u && atid < cur_mod_->types.size()) {
                     const AirType &at = cur_mod_->types[atid];

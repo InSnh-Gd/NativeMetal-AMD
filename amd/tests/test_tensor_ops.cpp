@@ -874,6 +874,109 @@ void test_mesh_stages(Suite &s) {
     s.check(ok, "tensor writes in a mesh function");
 }
 
+// 8x8 simdgroup matrices against a plain CPU product.
+using Mat = std::array<double, 64>;
+
+Mat mat_mul(const Mat &a, const Mat &b, const Mat &c = {}) {
+    Mat d = c;
+    for (int r = 0; r < 8; ++r)
+        for (int k = 0; k < 8; ++k)
+            for (int x = 0; x < 8; ++x) d[r * 8 + x] += a[r * 8 + k] * b[k * 8 + x];
+    return d;
+}
+
+void test_simd_matrix(Suite &s, uint32_t threads) {
+    constexpr uint64_t kA = 0x100000, kB = 0x200000, kC = 0x300000, kD = 0x400000, kN = 0x500000;
+    uint32_t count = 7;      // loop count of the array kernels
+    const Mat *input = nullptr; // expected new content of a
+    const auto value = [](uint32_t which, uint32_t i) { return double(int((i * 5 + i / 8 * 3 + which * 11) % 7) - 3); };
+    const auto read = [&](uint32_t which, uint32_t first, uint32_t stride = 8, bool transpose = false) {
+        Mat m;
+        for (uint32_t r = 0; r < 8; ++r)
+            for (uint32_t c = 0; c < 8; ++c) m[r * 8 + c] = value(which, first + (transpose ? c * stride + r : r * stride + c));
+        return m;
+    };
+    const auto check = [&](const char *name, El ea, El eb, El ec, El ed, const std::vector<Mat> &want,
+                           const std::function<bool(const NirGroupEval &)> &extra = {}) {
+        HostMemory mem;
+        const auto fill = [&](uint64_t va, uint32_t which, El e, uint32_t count) {
+            std::vector<uint8_t> bytes(count * el_bits(e) / 8);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t w = encode(e, value(which, i));
+                std::memcpy(&bytes[i * el_bits(e) / 8], &w, el_bits(e) / 8);
+            }
+            mem.add(va, bytes.data(), bytes.size());
+        };
+        fill(kA, 0, ea, 256);
+        fill(kB, 1, eb, 256);
+        fill(kC, 2, ec, 64);
+        fill(kD, 3, ed, 192);
+        mem.add(kN, &count, 4);
+        const std::string what = std::string(name) + " with " + std::to_string(threads) + " threads";
+        bool fits = true;
+        if (!s.run(name, threads, 1, 1, mem, {kA, kB, kC, kD, kN},
+                   [&](const NirGroupEval &e) { fits = !extra || extra(e); }))
+            return;
+        s.check(fits, what + ": wrong kind of product");
+        std::string wrong;
+        const auto compare = [&](uint64_t va, El e, const Mat &m, const std::string &where) {
+            for (size_t i = 0; i < 64 && wrong.empty(); ++i) {
+                uint32_t w = 0;
+                std::memcpy(&w, mem.at(va + i * el_bits(e) / 8, el_bits(e) / 8), el_bits(e) / 8);
+                if (decode(e, w) != m[i])
+                    wrong = ": " + where + " element " + std::to_string(i) + " is " + std::to_string(decode(e, w)) +
+                            ", not " + std::to_string(m[i]);
+            }
+        };
+        for (size_t i = 0; i < want.size(); ++i)
+            compare(kD + i * 8 * el_bits(ed), ed, want[i], "result " + std::to_string(i));
+        if (input) compare(kA, ea, *input, "input");
+        s.check(wrong.empty(), what + wrong);
+    };
+    const bool staged = threads <= 256;
+    const auto muls = [&](size_t count) {
+        return [=](const NirGroupEval &e) { return e.matrix_muls == (staged ? count : 0); };
+    };
+    const Mat a = read(0, 0), b = read(1, 0), c = read(2, 0), d = read(3, 0);
+    check("mul_f32", El::F32, El::F32, El::F32, El::F32, {mat_mul(a, b)}, muls(0));
+    check("mul_f16", El::F16, El::F16, El::F16, El::F16, {mat_mul(a, b)}, muls(1));
+    check("mul_bf16", El::BF16, El::BF16, El::BF16, El::BF16, {mat_mul(a, b)}, muls(1));
+    check("mac_f32", El::F32, El::F32, El::F32, El::F32, {mat_mul(a, b, c)}, muls(0));
+    check("mac_mixed", El::F16, El::F32, El::F32, El::F32, {mat_mul(a, b, c)}, muls(0));
+    const Mat ab = mat_mul(a, b);
+    check("chain_f32", El::F32, El::F32, El::F32, El::F32, {mat_mul(ab, b)}, muls(0));
+    check("chain_f16", El::F16, El::F16, El::F16, El::F16, {mat_mul(ab, b)}, muls(2));
+    input = &d; // stored after a itself was overwritten
+    check("swap_f32", El::F32, El::F32, El::F32, El::F32, {a});
+    input = nullptr;
+    Mat m[4], sum{};
+    for (uint32_t i = 0; i < 4; ++i) m[i] = read(0, 64 * i);
+    for (uint32_t i = 0; i < count; ++i) sum = mat_mul(m[i & 3], b, sum);
+    check("array_f16", El::F16, El::F16, El::F16, El::F32, {sum}, muls(count));
+    count = 3; // each round multiplies the values; more would round in FP32
+    sum = {};
+    for (uint32_t i = 0; i < count; ++i) {
+        m[i * 3 & 3] = mat_mul(m[i & 3], b);
+        sum = mat_mul(m[(i + 1) & 3], b, sum);
+    }
+    check("array_f32", El::F32, El::F32, El::F32, El::F32, {sum}, muls(0));
+    Mat diagonal{}, half;
+    for (uint32_t i = 0; i < 8; ++i) diagonal[i * 9] = 2;
+    half.fill(0.5);
+    const Mat t = read(0, 16 * 1 + 3, 16, true), u = read(1, 16 * 3 + 2, 16);
+    Mat uf = mat_mul(u, half), uft;
+    for (uint32_t i = 0; i < 64; ++i) uft[i % 8 * 8 + i / 8] = uf[i];
+    check("forms_f32", El::F32, El::F32, El::F32, El::F32, {mat_mul(t, diagonal), uft, mat_mul(diagonal, u)});
+    if (threads != 32) return;
+    Mat negated = a, owned;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        const uint32_t row = (lane >> 1 & 3) | (lane >> 2 & 4), col = ((lane >> 2 & 2) | (lane & 1)) * 2;
+        negated[row * 8 + col + 1] = -negated[row * 8 + col + 1];
+        for (uint32_t e = 0; e < 2; ++e) owned[lane * 2 + e] = a[row * 8 + col + e];
+    }
+    check("elements_f32", El::F32, El::F32, El::F32, El::F32, {negated, owned});
+}
+
 void test_tensor_ops(int &pass, int &fail) {
     Suite ops{pass, fail}, mlp{pass, fail}, forms{pass, fail}, access{pass, fail}, mesh{pass, fail};
     if (mesh.open("fixtures/air_tensor_mesh.bc")) test_mesh_stages(mesh);
@@ -896,4 +999,7 @@ void test_tensor_ops(int &pass, int &fail) {
         test_graphics(ops, access);
     }
     if (mlp.open("fixtures/air_tensor_fused_mlp.bc")) test_fused_mlp(mlp);
+    Suite matrices{pass, fail};
+    if (matrices.open("fixtures/air_simd_matrix.bc"))
+        for (uint32_t threads : {32u, 128u, 512u}) test_simd_matrix(matrices, threads);
 }

@@ -49,7 +49,8 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir_mem_cast.cpp` | GEP calculation, Tier-1/Tier-2 argument-buffer pointer resolution, loads, stores, casts (including `bfloat16`), and atomics. |
 | `gm_air_to_nir_tex_img.cpp` | Texture sample/fetch/read/write/query lowering (`1D`/`2D`/`2DArray`/`3D`/`Cube`/`Buffer`) and tile imageblock ops. |
 | `gm_air_to_nir_intrinsics.cpp` | Scalar/vector math, `bfloat16` math intrinsics, bit manipulation, barriers, and subgroup/quad shuffles & reductions. |
-| `gm_air_to_nir_wmma_tensor.cpp` | `classify_entry_tensor_slots` entry-slot semantics (`DATA_VA` vs `GPU_DESCRIPTOR_272`), bounds-safe 8x8 quadrant-0 LDS `air.simdgroup_matrix_8x8_*` WMMA lowering, and `air.tensor.*` / `air.tensor_ops.*` descriptor lowering. |
+| `gm_air_to_nir_wmma_tensor.cpp` | `classify_entry_tensor_slots` entry-slot semantics (`DATA_VA` vs `GPU_DESCRIPTOR_272`) and `air.tensor.*` / `air.tensor_ops.*` descriptor lowering. |
+| `gm_air_to_nir_simd_matrix.cpp` | 8x8 simdgroup matrices: per-thread layout, hardware and software products, loads, stores and thread arrays. |
 | `gm_air_to_nir_tensor_ops.{h,cpp}` | Metal tensor views: bound and argument-buffer descriptors, sliced handles and shader-allocated inline tensors; extent, stride, element, vector and slice intrinsics; constant sizes of tensor objects on the stack. |
 | `gm_air_to_nir_tensor_matmul.cpp` | `mpp::tensor_ops::matmul2d` over those views: tile split between simdgroups, WMMA and scalar paths, cooperative tensors and their reductions. |
 | `gm_air_to_nir_tensor_products.cpp` | Products without a matrix instruction (FP32, mixed floats, wide integers), and cooperative operands that move between threads. |

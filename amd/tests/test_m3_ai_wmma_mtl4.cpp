@@ -246,13 +246,13 @@ test_air_kernels_for_family(enum radeon_family family,
       const auto *ctge = find_entry(entries, "cmat_with_promoted_tg_kernel");
       CHECK(ctge != nullptr, "cmat_with_promoted_tg_kernel");
       auto ctgr = compile_air_kernel(family, mod, *ctge, true);
-      CHECK(ctgr.ok && ctgr.wave_size == 32 && ctgr.config.lds_size == 8320 &&
+      CHECK(ctgr.ok && ctgr.wave_size == 32 && ctgr.config.lds_size == 1152 &&
                 ctgr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
-            "cmat_with_promoted_tg_kernel must compile cleanly to Wave32 WMMA with 8320B LDS");
+            "cmat_with_promoted_tg_kernel must compile cleanly to Wave32 WMMA with 1152B LDS");
       setenv("GARNET_NO_SHARED_TO_SUBGROUP", "1", 1);
       auto ctgr_nos2s = compile_air_kernel(family, mod, *ctge, true);
       unsetenv("GARNET_NO_SHARED_TO_SUBGROUP");
-      CHECK(ctgr_nos2s.ok && ctgr_nos2s.config.lds_size == 8320,
+      CHECK(ctgr_nos2s.ok && ctgr_nos2s.config.lds_size == 1152,
             "cmat_with_promoted_tg_kernel must not double-count LDS with NO_SHARED_TO_SUBGROUP");
       std::printf("  [PASS] [%s] cmat_with_promoted_tg_kernel (wave=%u vgpr=%u lds=%u code_dw=%zu)\n",
                   fam_name, ctgr.wave_size, ctgr.config.num_vgprs, ctgr.config.lds_size, ctgr.code.size());

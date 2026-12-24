@@ -273,6 +273,31 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             out.ssa = load_func_constant(ptr.fc_index, res_tid, ptr.byte_offset);
             return true;
         }
+        if (auto matrices = matrix_arrays_.find(ptr.local_var);
+            ptr.kind == PtrKind::LocalAlloca && matrices != matrix_arrays_.end()) {
+            nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+            if (is_simd_matrix_type(res_tid)) {
+                const uint32_t words = matrices->second / 128;
+                nir_def *first = nir_imul_imm(&b_, nir_udiv_imm(&b_, off, matrices->second), words), *w[2];
+                nir_deref_instr *array = nir_build_deref_var(&b_, ptr.local_var);
+                for (uint32_t i = 0; i < words; ++i)
+                    w[i] = nir_load_deref(&b_, nir_build_deref_array(&b_, array, nir_iadd_imm(&b_, first, i)));
+                out.is_cmat = simd_matrix_elem(res_tid, out.cmat_elem);
+                out.cmat_lane = words == 2 ? nir_vec2(&b_, w[0], w[1]) : nir_unpack_32_2x16(&b_, w[0]);
+                return true;
+            }
+            nir_def *owned = nullptr, *kept = simd_matrix_array_offset(matrices->second, off, owned);
+            uint32_t nc = 1, bs = 32;
+            bool fp = false, known = false;
+            if (!get_vec_info(res_tid, nc, bs, fp) || nc * bs > matrices->second / 4)
+                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched load from an array of matrices");
+            if (owned && eval_const_bool(owned, known) && !known) {
+                out = make_zero_val(res_tid);
+                return true;
+            }
+            out.ssa = load_from_word_array(ptr.local_var, kept, res_tid);
+            return true;
+        }
         if (ptr.kind == PtrKind::LocalAlloca && ptr.local_var &&
             res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer) {
             nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
@@ -1112,6 +1137,43 @@ bool AirToNirLowerer::ptr_tree_has_writable_leaf(const PointerRef &p, int depth)
 bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
+            return true;
+        }
+        const auto matrices = matrix_arrays_.find(ptr.local_var);
+        const bool to_matrices = ptr.kind == PtrKind::LocalAlloca && matrices != matrix_arrays_.end();
+        if (val.is_cmat || (to_matrices && is_simd_matrix_type(val.type_id))) {
+            nir_def *lane = simd_matrix_lane(val);
+            nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+            if (!lane) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "store of a matrix without elements");
+            if (!to_matrices) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    AirVal element;
+                    element.type_id = cur_mod_->types[val.type_id].elem_type;
+                    element.ssa = nir_channel(&b_, lane, i);
+                    PointerRef at = ptr;
+                    at.byte_offset = nir_iadd_imm(&b_, off, i * lane->bit_size / 8);
+                    if (!lower_store(at, element, lane->bit_size / 8)) return false;
+                }
+                return true;
+            }
+            const uint32_t words = matrices->second / 128;
+            if (lane->bit_size != words * 16)
+                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched store to an array of matrices");
+            nir_def *first = nir_imul_imm(&b_, nir_udiv_imm(&b_, off, matrices->second), words);
+            nir_deref_instr *array = nir_build_deref_var(&b_, ptr.local_var);
+            for (uint32_t i = 0; i < words; ++i)
+                nir_store_deref(&b_, nir_build_deref_array(&b_, array, nir_iadd_imm(&b_, first, i)),
+                                words == 2 ? nir_channel(&b_, lane, i) : nir_pack_32_2x16(&b_, lane), 0x1);
+            return true;
+        }
+        if (to_matrices && !val.is_agg) {
+            nir_def *owned = nullptr, *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+            if (!val.ssa || val.ssa->num_components * val.ssa->bit_size > matrices->second / 4)
+                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched store to an array of matrices");
+            nir_def *kept = simd_matrix_array_offset(matrices->second, off, owned);
+            nir_if *nif = owned ? nir_push_if(&b_, owned) : nullptr;
+            store_to_word_array(ptr.local_var, kept, val.ssa, val.type_id);
+            if (nif) nir_pop_if(&b_, nif);
             return true;
         }
         if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Struct) {

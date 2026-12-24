@@ -315,99 +315,44 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
             }
         };
 
-        // Pre-scan simdgroup_matrix_8x8 (cmat) values so PHI nodes and cross-BB spills
-        // allocate a single nir_var_function_temp of glsl_cmat_type instead of 64 dead scalars.
-        struct CmatPreInfo {
-            enum glsl_base_type elem = GLSL_TYPE_FLOAT;
-            bool is_signed = false;
-        };
-        auto parse_cmat_sym_elem = [](const std::string &sym, const char *prefix,
-                                      bool &out_signed) -> enum glsl_base_type {
-            out_signed = false;
-            const size_t plen = std::strlen(prefix);
-            if (sym.size() <= plen || sym.compare(0, plen, prefix) != 0)
-                return GLSL_TYPE_ERROR;
-            const std::string rest = sym.substr(plen);
-            if (starts_with(rest, "v64bf16") || starts_with(rest, "bf16")) return GLSL_TYPE_BFLOAT16;
-            if (starts_with(rest, "v64f16") || starts_with(rest, "f16")) return GLSL_TYPE_FLOAT16;
-            if (starts_with(rest, "v64f32") || starts_with(rest, "f32")) return GLSL_TYPE_FLOAT;
-            if (starts_with(rest, "v64i8") || starts_with(rest, "v64s8") ||
-                starts_with(rest, "i8") || starts_with(rest, "s8")) {
-                out_signed = true;
-                return GLSL_TYPE_INT8;
-            }
-            if (starts_with(rest, "v64u8") || starts_with(rest, "u8")) return GLSL_TYPE_UINT8;
-            if (starts_with(rest, "v64i32") || starts_with(rest, "v64s32") ||
-                starts_with(rest, "i32") || starts_with(rest, "s32")) {
-                out_signed = true;
-                return GLSL_TYPE_INT;
-            }
-            if (starts_with(rest, "v64u32") || starts_with(rest, "u32")) return GLSL_TYPE_UINT;
-            return GLSL_TYPE_ERROR;
-        };
-        std::unordered_map<uint32_t, CmatPreInfo> cmat_pre_info;
+        // Matrices that a hardware product computes, and PHIs they reach, stay in the hardware's own form.
+        std::unordered_map<uint32_t, enum glsl_base_type> matrix_values, hardware_values;
         for (uint32_t bi = 0; bi < nbb; ++bi) {
             for (const auto &inst : fn.blocks[bi].insts) {
-                if (inst.kind != InstKind::Call || inst.value_id == 0) continue;
-                const AirFunction *callee = cur_mod_->lookup_function(inst.callee_val_id);
-                if (!callee) continue;
-                const std::string &cname = callee->name;
-                static constexpr const char *kCmatPrefixes[] = {
-                    "air.simdgroup_matrix_8x8_init_filled.",
-                    "air.simdgroup_matrix_8x8_init_diagonal.",
-                    "air.simdgroup_matrix_8x8_init_diag.",
-                    "air.simdgroup_matrix_8x8_load.",
-                    "air.simdgroup_matrix_8x8_multiply_accumulate.",
-                    "air.simdgroup_matrix_8x8_multiply.",
-                };
-                for (const char *pfx : kCmatPrefixes) {
-                    bool is_signed = false;
-                    enum glsl_base_type elem = parse_cmat_sym_elem(cname, pfx, is_signed);
-                    if (elem != GLSL_TYPE_ERROR) {
-                        cmat_pre_info[inst.value_id] = {elem, is_signed};
-                        break;
-                    }
+                const AirFunction *callee = inst.kind == InstKind::Call && inst.value_id
+                                                ? cur_mod_->lookup_function(inst.callee_val_id)
+                                                : nullptr;
+                enum glsl_base_type elem = GLSL_TYPE_FLOAT;
+                bool hardware = false;
+                if (!callee || !simd_matrix_call(*callee, elem, hardware)) continue;
+                matrix_values[inst.value_id] = elem;
+                if (hardware) hardware_values[inst.value_id] = elem;
+            }
+        }
+        for (bool changed = !matrix_values.empty(); changed;) {
+            changed = false;
+            for (uint32_t bi = 0; bi < nbb; ++bi) {
+                for (const auto &inst : fn.blocks[bi].insts) {
+                    if (inst.kind != InstKind::Phi) continue;
+                    for (const auto &inc : inst.phi)
+                        for (auto *set : {&matrix_values, &hardware_values})
+                            if (auto it = set->find(inc.val_id); it != set->end())
+                                changed |= set->emplace(inst.value_id, it->second).second;
                 }
             }
         }
-        if (!cmat_pre_info.empty()) {
-            bool changed = true;
-            while (changed) {
-                changed = false;
-                for (uint32_t bi = 0; bi < nbb; ++bi) {
-                    for (const auto &inst : fn.blocks[bi].insts) {
-                        if (inst.kind != InstKind::Phi) continue;
-                        for (const auto &inc : inst.phi) {
-                            auto it = cmat_pre_info.find(inc.val_id);
-                            if (it == cmat_pre_info.end()) continue;
-                            auto pit = cmat_pre_info.find(inst.value_id);
-                            if (pit == cmat_pre_info.end()) {
-                                cmat_pre_info[inst.value_id] = it->second;
-                                changed = true;
-                            } else if (pit->second.elem != it->second.elem) {
-                                return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                            "mismatched simdgroup_matrix (cmat) element types across PHI");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        auto create_cmat_spill_slot = [&](uint32_t tid, const CmatPreInfo &ci, const char *label,
-                                          SpillSlot &out_ss) {
-            out_ss = SpillSlot{};
-            out_ss.type_id = tid;
-            out_ss.is_cmat = true;
-            out_ss.cmat_elem = ci.elem;
-            out_ss.cmat_use = GLSL_CMAT_USE_ACCUMULATOR;
-            out_ss.cmat_is_signed = ci.is_signed;
-            struct glsl_cmat_description desc{};
-            desc.element_type = ci.elem;
-            desc.scope = SCOPE_SUBGROUP;
-            desc.rows = 16;
-            desc.cols = 16;
-            desc.use = GLSL_CMAT_USE_ACCUMULATOR;
-            out_ss.cmat_var = nir_local_variable_create(b_.impl, glsl_cmat_type(&desc), label);
+        const auto create_matrix_slot = [&](uint32_t vid, uint32_t tid, SpillSlot &slot) {
+            auto it = matrix_values.find(vid);
+            if (it == matrix_values.end()) return false;
+            slot = SpillSlot{};
+            slot.type_id = tid;
+            slot.is_cmat = true;
+            slot.cmat_elem = it->second;
+            if (hardware_values.count(vid))
+                slot.cmat_var = create_cmat_accumulator(it->second, GLSL_CMAT_USE_ACCUMULATOR, "matrix_slot");
+            else
+                slot.var = create_temp_var(glsl_vector_type(it->second, 2), "matrix_slot");
+            return true;
         };
 
         // Allocate NIR temp slots for ALL PHI nodes (lowered to pure SSA by nir_lower_vars_to_ssa!).
@@ -418,9 +363,7 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
             for (const auto &inst : fn.blocks[bi].insts) {
                 if (inst.kind != InstKind::Phi) continue;
                 SpillSlot ss;
-                if (auto cit = cmat_pre_info.find(inst.value_id); cit != cmat_pre_info.end()) {
-                    create_cmat_spill_slot(inst.type_id, cit->second, "cmat_phi", ss);
-                } else {
+                if (!create_matrix_slot(inst.value_id, inst.type_id, ss)) {
                     if (!create_spill_slot(inst.type_id, "phi", ss)) {
                         return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
                                     "unsupported aggregate/value type in PHI node");
@@ -453,9 +396,7 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
             const uint32_t dt = def_tid[vid];
             if (dt < cur_mod_->types.size() && cur_mod_->types[dt].kind == TypeKind::Void) return true;
             SpillSlot ss;
-            if (auto cit = cmat_pre_info.find(vid); cit != cmat_pre_info.end()) {
-                create_cmat_spill_slot(dt, cit->second, "cmat_xbb", ss);
-            } else {
+            if (!create_matrix_slot(vid, dt, ss)) {
                 if (!create_spill_slot(dt, "xbb", ss)) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
                                 "unsupported aggregate/value type spilled across basic blocks");
@@ -620,6 +561,19 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
             return sel;
         };
 
+        // The values inside a tree of selected pointers, below its root: they were computed in another
+        // block, so the slot keeps them as well. Nodes are visited in the same order when loading.
+        const auto visit_selected = [&](auto &self, PointerRef &p, bool root, const auto &visit) -> void {
+            if (!root && p.kind == PtrKind::Selected) visit(p.sel_cond, glsl_bool_type());
+            if (!root && p.kind == PtrKind::GlobalAddr) visit(p.global_va, glsl_uint64_t_type());
+            if (p.kind != PtrKind::Selected) return;
+            for (auto *side : {&p.sel_true, &p.sel_false}) {
+                if (!*side) continue;
+                *side = std::make_shared<PointerRef>(**side); // nodes are shared with other values
+                self(self, **side, false, visit);
+            }
+        };
+
         std::function<bool(uint32_t, SpillSlot &, const AirVal &)> store_to_slot =
             [&](uint32_t vid, SpillSlot &ss, const AirVal &dv) -> bool {
             if (ss.is_ptr_offset && dv.is_ptr) {
@@ -657,69 +611,34 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                     nir_def *flag = nullptr;
                     if (dv.ptr.kind == PtrKind::Selected) {
                         flag = dv.ptr.sel_cond ? dv.ptr.sel_cond : nir_imm_false(&b_);
+                        const bool first = ss.tree_vars.empty();
+                        size_t node = 0;
+                        PointerRef tree = dv.ptr;
+                        visit_selected(visit_selected, tree, true, [&](nir_def *&value, const glsl_type *type) {
+                            if (first) ss.tree_vars.push_back(create_temp_var(type, "ptree"));
+                            if (value && node < ss.tree_vars.size() && ss.tree_vars[node]->type == type)
+                                nir_store_var(&b_, ss.tree_vars[node], value, 1);
+                            else
+                                fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "selected pointers of different shapes across blocks");
+                            ++node;
+                        });
+                        if (status_ != GM_AIR_OK) return false;
                     } else {
                         flag = eval_ptr_null_flag(eval_ptr_null_flag, dv.ptr);
                     }
                     nir_store_var(&b_, ss.null_tex_var, flag, 1);
                 }
-            } else if (dv.is_cmat || ss.is_cmat) {
-                if (dv.is_cmat) {
-                    nir_variable *src_var = dv.cmat_var;
-                    if (!src_var && dv.cmat_deferred_load) {
-                        src_var = materialize_cmat8_quad0_load(dv, GLSL_CMAT_USE_ACCUMULATOR);
-                    }
-                    if (!src_var) {
-                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                    "cannot materialize simdgroup_matrix (cmat) for PHI/basic-block slot");
-                    }
-                    if (!ss.is_cmat) {
-                        ss.is_cmat = true;
-                        ss.is_agg = false;
-                        ss.agg_children.clear();
-                        ss.var = nullptr;
-                        ss.cmat_elem = dv.cmat_elem;
-                        ss.cmat_use = static_cast<enum glsl_cmat_use>(
-                            glsl_get_cmat_description(src_var->type)->use);
-                        ss.cmat_is_signed = dv.cmat_is_signed;
-                        ss.cmat_var = nir_local_variable_create(b_.impl, src_var->type, "cmat_slot");
-                    } else if (!ss.cmat_var || ss.cmat_var->type != src_var->type ||
-                               ss.cmat_elem != dv.cmat_elem) {
-                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                    "mismatched simdgroup_matrix (cmat) descriptor across PHI/basic-block slot");
-                    }
-                    nir_deref_instr *dst_d = nir_build_deref_var(&b_, ss.cmat_var);
-                    nir_deref_instr *src_d = nir_build_deref_var(&b_, src_var);
-                    nir_cmat_copy(&b_, &dst_d->def, &src_d->def);
-                } else {
-                    /* Allow zeroinitializer / undef constant into a pre-typed cmat slot. */
-                    auto is_zero_val = [](auto &self, const AirVal &v) -> bool {
-                        if (v.is_ptr) return false;
-                        if (v.is_agg) {
-                            for (const auto &ch : v.agg) {
-                                if (!self(self, ch)) return false;
-                            }
-                            return true;
-                        }
-                        if (!v.ssa) return true;
-                        if (nir_def_instr(v.ssa)->type == nir_instr_type_undef) return true;
-                        for (unsigned c = 0; c < v.ssa->num_components; ++c) {
-                            uint64_t cv = 0;
-                            if (!eval_const_u64(v.ssa, cv, c) || cv != 0ull) return false;
-                        }
-                        return true;
-                    };
-                    if (!ss.cmat_var || !is_zero_val(is_zero_val, dv)) {
-                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
-                                    "non-cmat value stored into simdgroup_matrix (cmat) PHI/basic-block slot");
-                    }
-                    unsigned ebits = 32u;
-                    if (ss.cmat_elem == GLSL_TYPE_FLOAT16 || ss.cmat_elem == GLSL_TYPE_BFLOAT16)
-                        ebits = 16u;
-                    else if (ss.cmat_elem == GLSL_TYPE_INT8 || ss.cmat_elem == GLSL_TYPE_UINT8)
-                        ebits = 8u;
-                    nir_deref_instr *dst_d = nir_build_deref_var(&b_, ss.cmat_var);
-                    nir_cmat_construct(&b_, &dst_d->def, nir_imm_zero(&b_, 1, ebits));
-                }
+            } else if (ss.is_cmat) {
+                nir_variable *matrix =
+                    ss.cmat_var ? simd_matrix_cmat(dv, ss.cmat_elem, GLSL_CMAT_USE_ACCUMULATOR) : nullptr;
+                nir_def *lane = ss.cmat_var ? nullptr : simd_matrix_lane(dv);
+                if (matrix)
+                    nir_cmat_copy(&b_, &nir_build_deref_var(&b_, ss.cmat_var)->def, &nir_build_deref_var(&b_, matrix)->def);
+                else if (lane && lane->bit_size == glsl_get_bit_size(ss.var->type))
+                    nir_store_var(&b_, ss.var, lane, 0x3);
+                else
+                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                "non-cmat value stored into simdgroup_matrix (cmat) PHI/basic-block slot");
             } else if (ss.is_agg && dv.is_agg) {
                 for (size_t fi = 0; fi < ss.agg_children.size() && fi < dv.agg.size(); ++fi) {
                     if (!store_to_slot(0u, ss.agg_children[fi], dv.agg[fi])) return false;
@@ -784,22 +703,27 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                     out_av.ptr.vft_index = out_av.ptr.byte_offset;
                 } else if (out_av.ptr.kind == PtrKind::Selected && ss.null_tex_var) {
                     out_av.ptr.sel_cond = nir_load_var(&b_, ss.null_tex_var);
+                    size_t node = 0;
+                    visit_selected(visit_selected, out_av.ptr, true, [&](nir_def *&value, const glsl_type *) {
+                        value = node < ss.tree_vars.size() ? nir_load_var(&b_, ss.tree_vars[node]) : nullptr;
+                        ++node;
+                    });
                 } else if (ss.null_tex_var && (ss.has_null_state || out_av.ptr.kind == PtrKind::Texture)) {
                     out_av.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                 }
                 return true;
             }
             if (ss.is_cmat) {
-                if (!ss.cmat_var) return false;
-                nir_variable *loaded = nir_local_variable_create(b_.impl, ss.cmat_var->type, "cmat_ld");
-                nir_deref_instr *dst_d = nir_build_deref_var(&b_, loaded);
-                nir_deref_instr *src_d = nir_build_deref_var(&b_, ss.cmat_var);
-                nir_cmat_copy(&b_, &dst_d->def, &src_d->def);
                 out_av.is_cmat = true;
-                out_av.cmat_var = loaded;
                 out_av.cmat_elem = ss.cmat_elem;
-                out_av.cmat_use = ss.cmat_use;
                 out_av.cmat_is_signed = ss.cmat_is_signed;
+                if (ss.cmat_var) {
+                    out_av.cmat_var = create_cmat_accumulator(ss.cmat_elem, GLSL_CMAT_USE_ACCUMULATOR, "matrix_value");
+                    nir_cmat_copy(&b_, &nir_build_deref_var(&b_, out_av.cmat_var)->def,
+                                  &nir_build_deref_var(&b_, ss.cmat_var)->def);
+                } else {
+                    out_av.cmat_lane = nir_load_var(&b_, ss.var);
+                }
                 return true;
             }
             if (ss.is_agg) {

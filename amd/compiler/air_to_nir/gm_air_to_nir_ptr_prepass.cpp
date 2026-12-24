@@ -30,6 +30,12 @@ bool AirToNirLowerer::create_spill_slot_rec(uint32_t tid, const char *prefix, Sp
             }
             return true;
         }
+        if (is_simd_matrix_type(tid) && leaf_budget) {
+            --leaf_budget;
+            out.is_cmat = simd_matrix_elem(tid, out.cmat_elem);
+            out.var = create_temp_var(glsl_vector_type(out.cmat_elem, 2), prefix);
+            return true;
+        }
         if ((t.kind == TypeKind::Array && t.count > 0 && t.count <= 256) ||
             is_wide_vector_type(tid)) {
             out.is_agg = true;
