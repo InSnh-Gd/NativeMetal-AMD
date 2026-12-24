@@ -470,7 +470,7 @@ void TensorOpsLowering::emit_scalar(const MatmulDesc &d, const Operand &left, co
 
 // Loads the 16x16 operand block at (row, col). `k_end` ends the shared axis of the product.
 void TensorOpsLowering::load_block(const Operand &o, bool left, nir_def *row, nir_def *col, nir_def *k_end,
-                                   nir_def *raw_block, enum glsl_base_type elem, nir_variable *var) {
+                                   uint32_t raw_block, enum glsl_base_type elem, nir_variable *var) {
     nir_deref_instr *matrix = nir_build_deref_var(&b, var);
     const unsigned bits = tensor_elem_bits(o.elem);
     const unsigned bytes = bits / 8;
@@ -482,8 +482,7 @@ void TensorOpsLowering::load_block(const Operand &o, bool left, nir_def *row, ni
         for (unsigned i = 0; i < 8; ++i) {
             nir_def *other = nir_iadd_imm(&b, wide, i), *value;
             if (o.raw) {
-                nir_def *slot = nir_iadd_imm(&b, nir_ishl_imm(&b, raw_block, 3), i);
-                value = load_private(o.raw_var, nir_iadd(&b, o.raw_off, nir_imul_imm(&b, slot, bytes)), bits);
+                value = load_private(o.raw_var, nir_iadd_imm(&b, o.raw_off, (raw_block * 8 + i) * bytes), bits);
             } else {
                 nir_def *r = nir_iadd(&b, row, left ? narrow : other), *c = nir_iadd(&b, col, left ? other : narrow);
                 nir_def *coords[2];
@@ -582,28 +581,35 @@ void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, cons
                     }
                 }
             }
-            nir_variable *k_var = l.create_temp_var(glsl_uint_type(), "mm_k");
-            nir_store_var(&b, k_var, zero, 1);
-            nir_loop *loop = nir_push_loop(&b);
-            nir_def *k = nir_load_var(&b, k_var);
-            nir_break_if(&b, nir_uge(&b, k, k_end));
-            nir_def *k_block = nir_ushr_imm(&b, k, 4);
             // Cooperative operands belong to one simdgroup, so their blocks are the tile's blocks.
-            for (uint32_t i = 0; i < rows; ++i)
-                load_block(left, true, nir_iadd_imm(&b, first_row, (base_row + i) * 16), k, k_end,
-                           nir_iadd_imm(&b, k_block, (base_row + i) * k_blocks), elem[0], a[i]);
-            for (uint32_t j = 0; j < cols; ++j)
-                load_block(right, false, k, nir_iadd_imm(&b, first_col, (base_col + j) * 16), k_end,
-                           nir_iadd_imm(&b, nir_imul_imm(&b, k_block, div_up(d.n, 16)), base_col + j), elem[1], c[j]);
-            for (uint32_t i = 0; i < rows; ++i) {
-                for (uint32_t j = 0; j < cols; ++j) {
-                    nir_def *m = deref(acc[i][j]);
-                    nir_cmat_muladd(&b, m, deref(a[i]), deref(c[j]), m, .saturate = false,
-                                    .cmat_signed_mask = static_cast<nir_cmat_signed>(sign));
+            auto accumulate = [&](nir_def *k, uint32_t k_block) {
+                for (uint32_t i = 0; i < rows; ++i)
+                    load_block(left, true, nir_iadd_imm(&b, first_row, (base_row + i) * 16), k, k_end,
+                               (base_row + i) * k_blocks + k_block, elem[0], a[i]);
+                for (uint32_t j = 0; j < cols; ++j)
+                    load_block(right, false, k, nir_iadd_imm(&b, first_col, (base_col + j) * 16), k_end,
+                               k_block * div_up(d.n, 16) + base_col + j, elem[1], c[j]);
+                for (uint32_t i = 0; i < rows; ++i) {
+                    for (uint32_t j = 0; j < cols; ++j) {
+                        nir_def *m = deref(acc[i][j]);
+                        nir_cmat_muladd(&b, m, deref(a[i]), deref(c[j]), m, .saturate = false,
+                                        .cmat_signed_mask = static_cast<nir_cmat_signed>(sign));
+                    }
                 }
+            };
+            if (left.raw || right.raw) {
+                // Constant positions keep the cooperative storage in registers.
+                for (uint32_t k_block = 0; k_block < k_blocks; ++k_block) accumulate(nir_imm_int(&b, k_block * 16), k_block);
+            } else {
+                nir_variable *k_var = l.create_temp_var(glsl_uint_type(), "mm_k");
+                nir_store_var(&b, k_var, zero, 1);
+                nir_loop *loop = nir_push_loop(&b);
+                nir_def *k = nir_load_var(&b, k_var);
+                nir_break_if(&b, nir_uge(&b, k, k_end));
+                accumulate(k, 0);
+                nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 16), 1);
+                nir_pop_loop(&b, loop);
             }
-            nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 16), 1);
-            nir_pop_loop(&b, loop);
             for (uint32_t i = 0; i < rows; ++i) {
                 for (uint32_t j = 0; j < cols; ++j) {
                     for (unsigned e = 0; e < 8; ++e) {
@@ -622,6 +628,36 @@ void TensorOpsLowering::emit_wmma(const MatmulDesc &d, const Operand &left, cons
             }
         }
     }
+}
+
+// The matrix element types that both operands widen to exactly, if there are any.
+bool TensorOpsLowering::matrix_types(TensorElem left, TensorElem right, bool integer, enum glsl_base_type *elem,
+                                     unsigned &sign) const {
+    elem[0] = elem[1] = GLSL_TYPE_ERROR;
+    auto widens = [&](TensorElem to) {
+        auto ok = [&](TensorElem e) { return e == to || (is_int(e) && tensor_elem_bits(e) <= 8) ||
+                                                   (to == TensorElem::F16 && tensor_elem_bits(e) == 8); };
+        return ok(left) && ok(right);
+    };
+    if (integer) {
+        auto small = [](TensorElem e) { return tensor_elem_bits(e) <= 8; };
+        const bool left_signed = left == TensorElem::I8 || left == TensorElem::I4;
+        const bool right_signed = right == TensorElem::I8 || right == TensorElem::I4;
+        if (small(left) && small(right)) {
+            elem[0] = left_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
+            elem[1] = right_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
+            sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED | (left_signed ? NIR_CMAT_A_SIGNED : 0) |
+                   (right_signed ? NIR_CMAT_B_SIGNED : 0);
+        }
+    } else if (left == TensorElem::FP8E5M2 && right == TensorElem::FP8E5M2) {
+        elem[0] = elem[1] = GLSL_TYPE_FLOAT_E5M2;
+    } else if (widens(TensorElem::F16)) {
+        // Also FP8E4M3: the matrix instruction's own format reads 0x7f as NaN, Metal as 480.
+        elem[0] = elem[1] = GLSL_TYPE_FLOAT16;
+    } else if (widens(TensorElem::BF16)) {
+        elem[0] = elem[1] = GLSL_TYPE_BFLOAT16;
+    }
+    return elem[0] != GLSL_TYPE_ERROR;
 }
 
 // run[_single_thread|_cooperative]_<left>_<right>_<destination>[_v2](desc, {object[, kind]}..., [threads])
@@ -674,34 +710,11 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
     if (integer != (is_int(left.elem) && is_int(right.elem)) || (!integer && is_int(dest.elem)))
         return unsupported("operand types");
 
-    // Which matrix element type both operands widen to exactly.
-    enum glsl_base_type elem[2] = {GLSL_TYPE_ERROR, GLSL_TYPE_ERROR};
+    enum glsl_base_type elem[2];
     unsigned sign = 0;
-    auto widens = [&](TensorElem to) {
-        auto ok = [&](TensorElem e) { return e == to || (is_int(e) && tensor_elem_bits(e) <= 8) ||
-                                                   (to == TensorElem::F16 && tensor_elem_bits(e) == 8); };
-        return ok(left.elem) && ok(right.elem);
-    };
-    if (integer) {
-        auto small = [](TensorElem e) { return tensor_elem_bits(e) <= 8; };
-        const bool left_signed = left.elem == TensorElem::I8 || left.elem == TensorElem::I4;
-        const bool right_signed = right.elem == TensorElem::I8 || right.elem == TensorElem::I4;
-        if (small(left.elem) && small(right.elem)) {
-            elem[0] = left_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
-            elem[1] = right_signed ? GLSL_TYPE_INT8 : GLSL_TYPE_UINT8;
-            sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED | (left_signed ? NIR_CMAT_A_SIGNED : 0) |
-                   (right_signed ? NIR_CMAT_B_SIGNED : 0);
-        }
-    } else if (left.elem == TensorElem::FP8E5M2 && right.elem == TensorElem::FP8E5M2) {
-        elem[0] = elem[1] = GLSL_TYPE_FLOAT_E5M2;
-    } else if (widens(TensorElem::F16)) {
-        // Also FP8E4M3: the matrix instruction's own format reads 0x7f as NaN, Metal as 480.
-        elem[0] = elem[1] = GLSL_TYPE_FLOAT16;
-    } else if (widens(TensorElem::BF16)) {
-        elem[0] = elem[1] = GLSL_TYPE_BFLOAT16;
-    }
+    const bool matrix = matrix_types(left.elem, right.elem, integer, elem, sign);
     const MatmulTile tile = tile_of(desc, kDestination, threads);
-    const bool wmma = tile.simdgroups && elem[0] != GLSL_TYPE_ERROR && l.entry_.stage == AirStage::Compute;
+    const bool wmma = tile.simdgroups && matrix && l.entry_.stage == AirStage::Compute;
     nir_if *whole = nullptr;
     if (any_raw_input && tile.simdgroups > 1) {
         // A barrier that some of its threads never reach would hang.
@@ -876,19 +889,27 @@ bool TensorOpsLowering::lower_cooperative(const std::string &op_name) {
     nir_def *valid = o.view.valid;
     for (unsigned dim = 0; dim < 2; ++dim) valid = nir_iand(&b, valid, nir_ine_imm(&b, o.view.extent[dim], 0));
     nir_if *run = nir_push_if(&b, valid);
-    nir_variable *slot_var = l.create_temp_var(glsl_uint_type(), "coop_slot");
-    nir_store_var(&b, slot_var, nir_imm_int(&b, 0), 1);
-    nir_loop *loop = nir_push_loop(&b);
-    nir_def *slot = nir_load_var(&b, slot_var), *row, *col, *coords[2];
-    nir_break_if(&b, nir_uge_imm(&b, slot, tile.capacity()));
-    slot_position(tile, slot, row, col);
-    operand_coords(o, row, col, coords);
-    nir_def *in = nir_iand(&b, nir_ult_imm(&b, row, tile.rows), nir_ult_imm(&b, col, tile.cols));
-    nir_def *at = nir_iadd(&b, off, nir_imul_imm(&b, slot, bits / 8));
-    if (is_load) store_private(var, at, load_raw(o.view, coords, in));
-    else store_raw(o.view, coords, in, load_private(var, at, bits));
-    nir_store_var(&b, slot_var, nir_iadd_imm(&b, slot, 1), 1);
-    nir_pop_loop(&b, loop);
+    auto copy = [&](nir_def *slot) {
+        nir_def *row, *col, *coords[2];
+        slot_position(tile, slot, row, col);
+        operand_coords(o, row, col, coords);
+        nir_def *in = nir_iand(&b, nir_ult_imm(&b, row, tile.rows), nir_ult_imm(&b, col, tile.cols));
+        nir_def *at = nir_iadd(&b, off, nir_imul_imm(&b, slot, bits / 8));
+        if (is_load) store_private(var, at, load_raw(o.view, coords, in));
+        else store_raw(o.view, coords, in, load_private(var, at, bits));
+    };
+    if (tile.capacity() <= 128) {
+        for (uint32_t slot = 0; slot < tile.capacity(); ++slot) copy(nir_imm_int(&b, slot));
+    } else {
+        nir_variable *slot_var = l.create_temp_var(glsl_uint_type(), "coop_slot");
+        nir_store_var(&b, slot_var, nir_imm_int(&b, 0), 1);
+        nir_loop *loop = nir_push_loop(&b);
+        nir_def *slot = nir_load_var(&b, slot_var);
+        nir_break_if(&b, nir_uge_imm(&b, slot, tile.capacity()));
+        copy(slot);
+        nir_store_var(&b, slot_var, nir_iadd_imm(&b, slot, 1), 1);
+        nir_pop_loop(&b, loop);
+    }
     nir_pop_if(&b, run);
     return true;
 }
@@ -923,23 +944,28 @@ bool TensorOpsLowering::lower_cooperative_copy() {
     const unsigned bits = tensor_elem_bits(elem);
     auto at = [&](nir_def *off, uint32_t slot) { return nir_iadd_imm(&b, off, slot * bits / 8); };
     nir_def *lane = nir_load_subgroup_invocation(&b);
+    // values[i] becomes values[i ^ (lane & 7)].
+    auto exchange = [&](nir_def **values) {
+        for (unsigned bit = 1; bit < 8; bit *= 2) {
+            nir_def *set = nir_test_mask(&b, lane, bit), *in[8];
+            std::copy(values, values + 8, in);
+            for (unsigned i = 0; i < 8; ++i) values[i] = nir_bcsel(&b, set, in[i ^ bit], in[i]);
+        }
+    };
     for (uint32_t block = 0; block < dest.capacity() / 8; ++block) {
         nir_def *values[8];
         for (unsigned e = 0; e < 8; ++e) values[e] = load_private(src, at(src_off, block * 8 + e), bits);
-        for (unsigned e = 0; e < 8; ++e) {
-            nir_def *value = values[e];
-            if (which == kLeft) {
-                // Element (row = lane & 15, col = 8 * (lane >> 4) + e) lives with the owner of that row half.
-                nir_def *row = nir_iand_imm(&b, lane, 15);
-                nir_def *col = nir_iadd_imm(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3), e);
-                nir_def *owner = nir_iadd(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, row, 3), 4), col);
-                value = nir_imm_zero(&b, 1, bits);
-                for (unsigned s = 0; s < 8; ++s)
-                    value = nir_bcsel(&b, nir_ieq_imm(&b, nir_iand_imm(&b, row, 7), s),
-                                      _nir_build_shuffle(&b, values[s], owner), value);
-            }
-            store_private(dst, at(dst_off, block * 8 + e), value);
+        if (which == kLeft) {
+            // Element (row = lane & 15, col = 8 * (lane >> 4) + e) is slot row & 7 of the thread
+            // 16 * (row >> 3) + col. In step i every thread sends the slot its peer needs.
+            nir_def *peer = nir_iadd(&b, nir_ishl_imm(&b, nir_iand_imm(&b, lane, 8), 1),
+                                     nir_iadd(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3), nir_iand_imm(&b, lane, 7)));
+            exchange(values);
+            for (unsigned i = 0; i < 8; ++i)
+                values[i] = _nir_build_shuffle(&b, values[i], nir_ixor(&b, peer, nir_imm_int(&b, i)));
+            exchange(values);
         }
+        for (unsigned e = 0; e < 8; ++e) store_private(dst, at(dst_off, block * 8 + e), values[e]);
     }
     return true;
 }

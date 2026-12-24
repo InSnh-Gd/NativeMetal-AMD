@@ -284,6 +284,98 @@ fold_shared_deref_ushr_indices(nir_shader *nir)
 
 } // namespace
 
+/* Whether an instruction accesses a private array of more than 64 bytes at a variable index. */
+static bool
+indexes_private_array(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_deref && intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.mode != nir_var_function_temp || !glsl_type_is_array(var->type))
+      return false;
+   unsigned size, align;
+   glsl_get_natural_size_align_bytes(var->type, &size, &align);
+   return size > 64 && nir_deref_instr_has_indirect(deref);
+}
+
+/* Marks the innermost loops with a known, short trip count that index such arrays. A thread holds up
+ * to 128 elements of the usual cooperative tensors. Mesa's own heuristic only sees indices that are the
+ * loop counter itself. */
+static void
+select_private_array_loops(struct exec_list *list, nir_loop *parent)
+{
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         select_private_array_loops(&nif->then_list, parent);
+         select_private_array_loops(&nif->else_list, parent);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         select_private_array_loops(&loop->body, loop);
+      } else if (parent && parent->control == nir_loop_control_none && parent->info &&
+                 parent->info->exact_trip_count_known && parent->info->max_trip_count <= 128 &&
+                 parent->info->max_trip_count * parent->info->instr_cost <= 8192) {
+         nir_foreach_instr (instr, nir_cf_node_as_block(node)) {
+            if (indexes_private_array(instr))
+               parent->control = nir_loop_control_unroll;
+         }
+      }
+   }
+}
+
+/* Unroll loops that index private arrays (cooperative tensor storage above all) while the arrays
+ * are still variables. Afterwards constant elements become registers; any array that still has a
+ * variable index moves to scratch memory, where every access costs a memory instruction. */
+void
+gm_mesa_unroll_private_array_loops(nir_shader *nir)
+{
+   const char *no_unroll_env = std::getenv("GARNET_NO_LOOP_UNROLL");
+   if (nir->info.internal || !nir->options || !nir->options->max_unroll_iterations ||
+       (no_unroll_env && std::strcmp(no_unroll_env, "1") == 0))
+      return;
+   bool has_array = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_function_temp_variable (var, impl) {
+         unsigned size, align;
+         if (!glsl_type_is_array(var->type) || glsl_contains_opaque(var->type))
+            continue;
+         glsl_get_natural_size_align_bytes(var->type, &size, &align);
+         has_array |= size > 64;
+      }
+      /* Traversal loops manage their stacks themselves. */
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_bvh8_intersect_ray_amd)
+               return;
+         }
+      }
+   }
+   if (!has_array)
+      return;
+   bool progress = true;
+   for (int iter = 0; progress && iter < 8; ++iter) {
+      progress = false;
+      NIR_PASS(_, nir, nir_opt_remove_phis);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_loop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_foreach_function_impl (impl, nir) {
+         nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling, false);
+         select_private_array_loops(&impl->body, nullptr);
+      }
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
+}
+
 gm_aco_compiled_shader
 gm_mesa_compile_compute_nir(nir_shader *nir,
                             const struct radeon_info *rad_info,
@@ -354,6 +446,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, nullptr);
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      gm_mesa_unroll_private_array_loops(nir);
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
                glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
@@ -374,6 +467,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    } else {
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      gm_mesa_unroll_private_array_loops(nir);
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
                glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,

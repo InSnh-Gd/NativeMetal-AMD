@@ -31,8 +31,8 @@ public:
           slot_va_(std::move(slot_va)) {
         nir_index_ssa_defs(impl_);
         for (unsigned d = 0; d < 3; ++d) size_[d] = nir->info.workgroup_size[d];
-        // Graphics stages run one wave of vertices, or of the pixels of an 8x4 rectangle.
-        if (nir->info.stage != MESA_SHADER_COMPUTE) size_[0] = 8, size_[1] = 4, size_[2] = 1;
+        // Vertex and fragment stages run one wave of vertices, or of the pixels of an 8x4 rectangle.
+        if (!mesa_shader_stage_uses_workgroup(nir->info.stage)) size_[0] = 8, size_[1] = 4, size_[2] = 1;
         lanes_ = size_[0] * size_[1] * size_[2];
         shared_.assign(65536, 0xcd);
     }
@@ -40,7 +40,10 @@ public:
     std::string error;
     size_t global_loads = 0, matrix_loads = 0, matrix_muls = 0;
 
-    // Output `slot` of one thread of a graphics stage.
+    std::vector<uint8_t> payload = std::vector<uint8_t>(16384, 0xcd); // object data
+    uint32_t mesh_groups[3] = {}, mesh_counts[2] = {};
+
+    // Output `slot` of one thread of a vertex or fragment stage, or of one vertex of a mesh.
     std::array<nir_const_value, 4> output(unsigned slot, unsigned lane) const {
         const auto it = outputs_.find({slot, lane});
         return it == outputs_.end() ? std::array<nir_const_value, 4>{} : it->second;
@@ -381,6 +384,9 @@ private:
     uint8_t *shared(uint64_t offset, size_t bytes) {
         return offset + bytes <= shared_.size() ? shared_.data() + offset : nullptr;
     }
+    uint8_t *object_data(uint64_t offset, size_t bytes) {
+        return offset + bytes <= payload.size() ? payload.data() + offset : nullptr;
+    }
     void store(nir_intrinsic_instr *in, unsigned lane, const std::function<uint8_t *(size_t, size_t)> &at) {
         const nir_def *v = in->src[0].ssa;
         const unsigned size = v->bit_size / 8u;
@@ -489,6 +495,26 @@ private:
                 for (unsigned c = 0; c < in->src[0].ssa->num_components; ++c)
                     outputs_[{nir_intrinsic_io_semantics(in).location, l}][nir_intrinsic_component(in) + c] = def(in->src[0].ssa, l)[c];
                 break;
+            case nir_intrinsic_store_per_vertex_output:
+                for (unsigned c = 0; c < in->src[0].ssa->num_components; ++c)
+                    outputs_[{nir_intrinsic_io_semantics(in).location, unsigned(scalar(in->src[1], l))}]
+                            [nir_intrinsic_component(in) + c] = def(in->src[0].ssa, l)[c];
+                break;
+            case nir_intrinsic_store_per_primitive_output: break;
+            case nir_intrinsic_set_vertex_and_primitive_count:
+                for (unsigned c = 0; c < 2; ++c) mesh_counts[c] = uint32_t(scalar(in->src[c], l));
+                break;
+            case nir_intrinsic_launch_mesh_workgroups:
+                for (unsigned d = 0; d < 3; ++d) mesh_groups[d] = def(in->src[0].ssa, l)[d].u32;
+                break;
+            case nir_intrinsic_load_task_payload:
+                load(out, object_data(scalar(in->src[0], l) + nir_intrinsic_base(in), in->def.num_components * in->def.bit_size / 8u), in->def);
+                break;
+            case nir_intrinsic_store_task_payload: {
+                const uint64_t at = scalar(in->src[1], l) + nir_intrinsic_base(in);
+                store(in, l, [&](size_t off, size_t bytes) { return object_data(at + off, bytes); });
+                break;
+            }
             case nir_intrinsic_global_atomic: {
                 const uint64_t va = scalar(in->src[0], l);
                 uint8_t *p = va % 4 ? nullptr : mem_.at(va, 4);
@@ -499,6 +525,13 @@ private:
                 if (op != nir_atomic_op_iand && op != nir_atomic_op_ior) return fail("atomic operation");
                 const uint32_t next = op == nir_atomic_op_iand ? out[0].u32 & value : out[0].u32 | value;
                 std::memcpy(p, &next, 4);
+                break;
+            }
+            case nir_intrinsic_masked_swizzle_amd: {
+                const unsigned mask = nir_intrinsic_swizzle_mask(in);
+                const unsigned from = ((l % kWave & mask) | (mask >> 5 & 31)) ^ (mask >> 10 & 31);
+                if (!m[wave + from]) return fail("swizzle from an inactive thread");
+                out[0] = def(in->src[0].ssa, wave + from)[0];
                 break;
             }
             case nir_intrinsic_shuffle: {

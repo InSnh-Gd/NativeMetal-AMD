@@ -741,15 +741,15 @@ test_tensor_stages(const struct radeon_info &rad, const nir_shader_compiler_opti
    copts.nir_options = &nir_opts;
    gm::air::GmAirLoweringOptions lopts;
    lopts.bindless = lopts.tier2_argbuf = true;
-   gm::air::AirModule mods[2];
-   const char *paths[2] = {"fixtures/air_tensor_access.bc", "fixtures/air_tensor_ops.bc"};
+   gm::air::AirModule mods[3];
+   const char *paths[3] = {"fixtures/air_tensor_access.bc", "fixtures/air_tensor_ops.bc", "fixtures/air_tensor_mesh.bc"};
    auto lower = [&](unsigned mod, const char *name) {
       for (const auto &ep : mods[mod].entries)
          if (ep.func_name == name) return gm::air::lower_air_to_nir(copts, mods[mod], ep, lopts);
       return gm::air::GmAirNirOutput{};
    };
    std::string err;
-   for (unsigned i = 0; i < 2; ++i) {
+   for (unsigned i = 0; i < 3; ++i) {
       std::vector<uint8_t> raw;
       GM_CHECK(read_file_bytes(paths[i], raw) && gm::air::parse_air_bitcode(raw.data(), raw.size(), mods[i], err) &&
                   gm::air::parse_air_metadata(mods[i], err), paths[i]);
@@ -767,6 +767,32 @@ test_tensor_stages(const struct radeon_info &rad, const nir_shader_compiler_opti
       GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
       GM_CHECK(contains(pipe.vs.disasm, "global_load") && contains(pipe.fs.disasm, "global_load"),
                "both stages read tensor data");
+   }
+   {
+      gm::air::GmAirNirOutput ts = lower(2, "obj_tensor");
+      GM_CHECK(ts.nir, ts.error_detail.c_str());
+      GmTaskCompileOptions opts;
+      opts.family = rad.family;
+      const auto task = gm_mesa_compile_task_gfx12(ts.nir, &rad, opts);
+      ralloc_free(ts.nir);
+      GM_CHECK(task.ok && !task.code.empty(), task.error.c_str());
+      GM_CHECK(contains(task.disasm, "global_load") && contains(task.disasm, "global_store"),
+               "the object stage reads and writes tensor data");
+      GM_CHECK(!task.config.scratch_bytes_per_wave, "the object stage uses scratch memory");
+   }
+   {
+      gm::air::GmAirNirOutput ms = lower(2, "mesh_tensor"), fs = lower(0, "frag");
+      GM_CHECK(ms.nir && fs.nir, ms.error_detail.c_str());
+      GmMeshCompileOptions opts;
+      opts.family = rad.family;
+      opts.has_task_shader = true;
+      const auto pipe = gm_mesa_compile_mesh_gfx12(ms.nir, fs.nir, &rad, opts);
+      ralloc_free(ms.nir);
+      ralloc_free(fs.nir);
+      GM_CHECK(pipe.ok && pipe.mesh.ok && pipe.fs.ok, pipe.error.c_str());
+      GM_CHECK(contains(pipe.mesh.disasm, "global_load") && contains(pipe.mesh.disasm, "global_store"),
+               "the mesh stage reads and writes tensor data");
+      GM_CHECK(!pipe.mesh.config.scratch_bytes_per_wave, "the mesh stage uses scratch memory");
    }
    return true;
 }
@@ -1590,7 +1616,7 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
 
    if (!test_tensor_stages(rad, nir_opts))
       return false;
-   std::printf("  [PASS] tensor_stages (vertex + fragment tensors, argument buffer, single-thread product)\n");
+   std::printf("  [PASS] tensor_stages (vertex, fragment, object + mesh tensors, argument buffer, single-thread product)\n");
    ++g_pass;
 
    if (!test_binding_air(nir_opts, "fixtures/air_binding_regressions.bc"))

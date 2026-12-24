@@ -131,13 +131,13 @@ struct Tensor {
         std::memcpy(&w, p, std::max(1u, el_bits(el) / 8));
         return decode(el, el_bits(el) == 4 ? (nibble_ ? w >> 4 : w & 15u) : w);
     }
-    // Small integers keep every product and sum exact in FP32.
-    void fill(uint32_t seed) {
+    // Small integers keep every product and sum exact in FP32; a divisor makes them depend on the order.
+    void fill(uint32_t seed, double divisor = 1) {
         const bool is_unsigned = el == El::U8 || el == El::U4;
         const int span = el_bits(el) == 4 ? 7 : 9;
         for (uint32_t y = 0; y < extent[1]; ++y)
             for (uint32_t x = 0; x < extent[0]; ++x)
-                set({x, y}, int((x * 7 + y * 13 + x * y + seed) % span) - (is_unsigned ? 0 : span / 2));
+                set({x, y}, (int((x * 7 + y * 13 + x * y + seed) % span) - (is_unsigned ? 0 : span / 2)) / divisor);
     }
 
 private:
@@ -166,8 +166,10 @@ struct Suite {
     }
 
     // Lowers `name`, runs `groups` threadgroups on the host, then checks that the backend compiles it.
+    // `payload` is the object data that a mesh function reads.
     bool run(const char *name, uint32_t threads, uint32_t gx, uint32_t gy, HostMemory &mem,
-             const std::vector<uint64_t> &slots, const std::function<void(const NirGroupEval &)> &inspect = {}) {
+             const std::vector<uint64_t> &slots, const std::function<void(const NirGroupEval &)> &inspect = {},
+             const std::vector<uint8_t> *payload = nullptr) {
         for (const auto &entry : mod.entries) {
             if (entry.func_name != name) continue;
             gm::air::GmAirCompilerOptions copts;
@@ -183,6 +185,7 @@ struct Suite {
             std::vector<uint8_t> table(256, 0);
             std::memcpy(table.data(), slots.data(), std::min<size_t>(slots.size(), 31) * 8);
             NirGroupEval eval(lowered.nir, mem, table, slots);
+            if (payload) eval.payload = *payload;
             for (uint32_t y = 0; y < gy; ++y)
                 for (uint32_t x = 0; x < gx; ++x)
                     if (!eval.run(x, y))
@@ -193,7 +196,8 @@ struct Suite {
             gm_aco_compute_compile_options aco;
             aco.family = info.family;
             const auto shader = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &info, aco);
-            return check(shader.ok, std::string(name) + ": " + shader.error);
+            return check(shader.ok, std::string(name) + ": " + shader.error) &&
+                   check(!shader.config.scratch_bytes_per_wave, std::string(name) + " uses scratch memory");
         }
         return check(false, std::string(name) + " is missing");
     }
@@ -251,17 +255,21 @@ void test_product(Suite &s, const Product &p, const Shape &shape) {
     Tensor a = p.ta ? make(p.a, shape.k, shape.m) : make(p.a, shape.m, shape.k);
     Tensor b = p.tb ? make(p.b, shape.n, shape.k) : make(p.b, shape.k, shape.n);
     Tensor c = make(p.c, shape.m, shape.n);
-    a.fill(3);
-    b.fill(5);
-    c.fill(1);
+    // FP32 products add up along the shared axis with one rounding for each step.
+    const bool ordered = p.a == El::F32 && p.b == El::F32 && p.c == El::F32;
+    a.fill(3, ordered ? 7 : 1);
+    b.fill(5, ordered ? 7 : 1);
+    c.fill(1, ordered ? 7 : 1);
     const uint32_t gx = (shape.n + p.n - 1) / p.n, gy = (shape.m + p.m - 1) / p.m;
     std::vector<double> want(size_t(shape.m) * shape.n);
     const uint32_t k_end = p.k ? std::min(p.k, shape.k) : shape.k;
     for (uint32_t y = 0; y < shape.m; ++y)
         for (uint32_t x = 0; x < shape.n; ++x) {
             double sum = p.accumulate ? c.get({x, y}) : 0;
-            for (uint32_t k = 0; k < k_end; ++k)
-                sum += (p.ta ? a.get({y, k}) : a.get({k, y})) * (p.tb ? b.get({k, x}) : b.get({x, k}));
+            for (uint32_t k = 0; k < k_end; ++k) {
+                const double l = p.ta ? a.get({y, k}) : a.get({k, y}), r = p.tb ? b.get({k, x}) : b.get({x, k});
+                sum = ordered ? std::fmaf(float(l), float(r), float(sum)) : sum + l * r;
+            }
             want[size_t(y) * shape.n + x] = decode(p.c, encode(p.c, sum));
         }
     const std::vector<uint8_t> before = mem.blocks[c.data];
@@ -576,14 +584,18 @@ void test_operand_forms(Suite &s) {
             const uint32_t m = f.m - cut, n = f.n - cut, k = (f.k ? f.k : 32) - cut;
             Tensor a(mem, f.a, {k, m}, {1, k + cut + 1}), c(mem, f.c, {n, m}, {1, n + cut});
             Tensor b = f.tb ? Tensor(mem, f.b, {k, n}, {1, k + cut}) : Tensor(mem, f.b, {n, k}, {1, n + cut});
-            a.fill(2);
-            b.fill(6);
+            const bool ordered = f.a == El::F32 && f.b == El::F32 && f.c == El::F32;
+            a.fill(2, ordered ? 7 : 1);
+            b.fill(6, ordered ? 7 : 1);
             c.fill(3);
             std::vector<double> want;
             for (uint32_t y = 0; y < m; ++y)
                 for (uint32_t x = 0; x < n; ++x) {
                     double v = f.accumulate ? c.get({x, y}) : 0;
-                    for (uint32_t i = 0; i < k; ++i) v += a.get({i, y}) * (f.tb ? b.get({i, x}) : b.get({x, i}));
+                    for (uint32_t i = 0; i < k; ++i) {
+                        const double l = a.get({i, y}), r = f.tb ? b.get({i, x}) : b.get({x, i});
+                        v = ordered ? std::fmaf(float(l), float(r), float(v)) : v + l * r;
+                    }
                     want.push_back(v);
                 }
             const std::string label = std::string(f.name) + (cut ? " with smaller tensors" : "");
@@ -647,13 +659,20 @@ void test_convolution(Suite &s) {
         uint32_t dst[4], src[4], kernel[2];
         int stride[2], dilation[2], offset[2];
         uint32_t threads;
-        bool accumulate, edited;
+        bool accumulate, edited, inexact = false;
     };
     for (const Case &v : {
              Case{"cv_f32", El::F32, El::F32, El::F32, {3, 5, 4, 2}, {2, 9, 7, 2}, {3, 2}, {2, 1}, {1, 2}, {-1, -1}, 32, false, false},
              {"cv_dyn", El::F16, El::F16, El::F16, {5, 6, 5, 2}, {3, 6, 5, 2}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 48, false, false},
              {"cv_i8", El::I8, El::U8, El::I32, {4, 4, 4, 1}, {3, 6, 6, 1}, {3, 3}, {1, 1}, {1, 1}, {0, 0}, 1, true, false},
              {"cv_coop", El::BF16, El::BF16, El::F32, {4, 5, 5, 1}, {3, 5, 5, 1}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 32, true, true},
+             {"cv_dyn", El::F16, El::F16, El::F16, {19, 18, 3, 1}, {17, 18, 3, 1}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 64, false, false},
+             {"cv_f32", El::F32, El::F32, El::F32, {3, 5, 4, 2}, {2, 9, 7, 2}, {3, 2}, {2, 1}, {1, 2}, {-1, -1}, 32, false, false, true},
+             {"cv_tile_f32", El::F32, El::F32, El::F32, {20, 37, 2, 2}, {6, 75, 3, 2}, {3, 2}, {2, 1}, {1, 2}, {-3, -1}, 64, false, false, true},
+             {"cv_tile_f16", El::F16, El::F16, El::F32, {16, 24, 3, 1}, {32, 24, 3, 1}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 64, true, false},
+             {"cv_tile_i8", El::I8, El::U8, El::I32, {20, 16, 2, 1}, {5, 18, 3, 1}, {3, 2}, {1, 1}, {1, 1}, {-1, 0}, 32, true, false},
+             {"cv_tile_mix", El::F16, El::BF16, El::F16, {36, 40, 1, 1}, {18, 40, 2, 1}, {2, 2}, {1, 1}, {1, 1}, {0, 0}, 32, false, false},
+             {"cv_tile_coop", El::F16, El::F16, El::F32, {32, 32, 3, 1}, {16, 32, 3, 1}, {3, 3}, {1, 1}, {1, 1}, {-1, -1}, 64, true, true},
          }) {
         HostMemory mem;
         auto make = [&](El e, std::vector<uint32_t> ext, uint32_t seed) {
@@ -662,12 +681,16 @@ void test_convolution(Suite &s) {
                 for (uint32_t c = 0; c < ext[2]; ++c)
                     for (uint32_t b = 0; b < ext[1]; ++b)
                         for (uint32_t a = 0; a < ext[0]; ++a)
-                            t.set({a, b, c, d}, int((a * 5 + b * 3 + c * 7 + d + a * b + seed) % 9) - (e == El::U8 ? 0 : 4));
+                            t.set({a, b, c, d}, (int((a * 5 + b * 3 + c * 7 + d + a * b + seed) % 9) - (e == El::U8 ? 0 : 4)) /
+                                                    (v.inexact ? 7.0 : 1.0));
             return t;
         };
         Tensor a = make(v.a, {v.src[0], v.src[1], v.src[2], v.src[3]}, 1);
         Tensor w = make(v.w, {v.dst[0], v.src[0], v.kernel[0], v.kernel[1]}, 2);
         Tensor c = make(v.c, {v.dst[0], v.dst[1], v.dst[2], v.dst[3]}, 3);
+        // Inexact sums also pin the order of the additions, and a tap outside the input must not turn an
+        // infinite weight into NaN.
+        if (v.inexact) w.set({1, 0, 0, 0}, INFINITY);
         std::vector<double> want;
         for (uint32_t n = 0; n < v.dst[3]; ++n)
             for (uint32_t y = 0; y < v.dst[2]; ++y)
@@ -679,8 +702,10 @@ void test_convolution(Suite &s) {
                                 const int sx = int(x) * v.stride[0] + v.offset[0] + int(kx) * v.dilation[0];
                                 const int sy = int(y) * v.stride[1] + v.offset[1] + int(ky) * v.dilation[1];
                                 if (sx < 0 || sy < 0 || sx >= int(v.src[1]) || sy >= int(v.src[2])) continue;
-                                for (uint32_t i = 0; i < v.src[0]; ++i)
-                                    sum += a.get({i, uint32_t(sx), uint32_t(sy), n}) * w.get({o, i, kx, ky});
+                                for (uint32_t i = 0; i < v.src[0]; ++i) {
+                                    const double p = a.get({i, uint32_t(sx), uint32_t(sy), n}), q = w.get({o, i, kx, ky});
+                                    sum = v.inexact ? std::fmaf(float(p), float(q), float(sum)) : sum + p * q;
+                                }
                             }
                         want.push_back(sum + (v.edited ? o + 100 * x : 0));
                     }
@@ -690,7 +715,8 @@ void test_convolution(Suite &s) {
             for (uint32_t y = 0; y < v.dst[2]; ++y)
                 for (uint32_t x = 0; x < v.dst[1]; ++x)
                     for (uint32_t o = 0; o < v.dst[0]; ++o, ++at)
-                        if (c.get({o, x, y, n}) != want[at] && !wrong++)
+                        if (c.get({o, x, y, n}) != want[at] && !(std::isnan(want[at]) && std::isnan(c.get({o, x, y, n}))) &&
+                            !wrong++)
                             std::fprintf(stderr, "%s: [%u,%u,%u,%u] is %g, expected %g\n", v.name, o, x, y, n,
                                          c.get({o, x, y, n}), want[at]);
         s.check(!wrong, std::string(v.name) + ": " + std::to_string(wrong) + " wrong elements");
@@ -803,8 +829,54 @@ void test_graphics(Suite &ops, Suite &s) {
 
 } // namespace
 
+// An object function and the mesh function that reads its payload, 32 threads each.
+void test_mesh_stages(Suite &s) {
+    HostMemory mem;
+    Tensor a(mem, El::F16, {16, 32}, {1, 18}), b(mem, El::F16, {8, 16}), w(mem, El::F32, {32, 1});
+    a.fill(1);
+    b.fill(2);
+    auto product = [&](Tensor &c, const char *what) {
+        bool ok = true;
+        for (uint32_t row = 0; row < 4; ++row)
+            for (uint32_t col = 0; col < 8; ++col) {
+                double want = 0;
+                for (uint32_t i = 0; i < 16; ++i) want += a.get({i, row}) * b.get({col, i});
+                ok &= c.get({col, row}) == want;
+            }
+        s.check(ok, what);
+    };
+    Tensor object_c(mem, El::F16, {8, 4}), mesh_c(mem, El::F16, {8, 4});
+    std::vector<uint8_t> payload;
+    if (!s.run("obj_tensor", 32, 1, 1, mem, {a.desc, b.desc, object_c.desc}, [&](const NirGroupEval &e) {
+            payload = e.payload;
+            bool ok = e.mesh_groups[0] == 1 && e.mesh_groups[1] == 1 && e.mesh_groups[2] == 1;
+            for (uint32_t i = 0; i < 32; ++i) {
+                float v;
+                std::memcpy(&v, payload.data() + i * 4, 4);
+                ok &= v == a.get({0, i});
+            }
+            s.check(ok, "tensor reads in an object function");
+        }))
+        return;
+    product(object_c, "single-thread product in an object function");
+    if (!s.run("mesh_tensor", 32, 1, 1, mem, {a.desc, b.desc, mesh_c.desc, w.desc}, [&](const NirGroupEval &e) {
+            bool ok = e.mesh_counts[0] == 32 && e.mesh_counts[1] == 1;
+            for (uint32_t i = 0; i < 32; ++i) {
+                const auto pos = e.output(VARYING_SLOT_POS, i);
+                ok &= pos[0].f32 == a.get({1, i}) && pos[1].f32 == a.get({0, i}) && pos[3].f32 == 1;
+            }
+            s.check(ok, "tensor reads in a mesh function");
+        }, &payload))
+        return;
+    product(mesh_c, "single-thread product in a mesh function");
+    bool ok = true;
+    for (uint32_t i = 0; i < 32; ++i) ok &= w.get({i, 0}) == a.get({0, i}) + a.get({1, i});
+    s.check(ok, "tensor writes in a mesh function");
+}
+
 void test_tensor_ops(int &pass, int &fail) {
-    Suite ops{pass, fail}, mlp{pass, fail}, forms{pass, fail}, access{pass, fail};
+    Suite ops{pass, fail}, mlp{pass, fail}, forms{pass, fail}, access{pass, fail}, mesh{pass, fail};
+    if (mesh.open("fixtures/air_tensor_mesh.bc")) test_mesh_stages(mesh);
     if (ops.open("fixtures/air_tensor_ops.bc")) {
         // Exact tiles, ragged edges with a short shared axis, and rows that rule out block loads.
         for (const Product &p : kProducts)

@@ -788,6 +788,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 {
    NIR_PASS(_, nir, nir_lower_continue_constructs);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   gm_mesa_unroll_private_array_loops(nir);
    NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,

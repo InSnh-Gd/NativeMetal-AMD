@@ -249,6 +249,12 @@ unsigned gm_mesa_choose_compute_wave_size(nir_shader *nir,
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
 
 /*
+ * Unroll short loops that index private arrays, so that nir_lower_vars_to_scratch only moves the
+ * arrays that really have variable indices. Internal and ray traversal shaders are left alone.
+ */
+void gm_mesa_unroll_private_array_loops(nir_shader *nir);
+
+/*
  * Analyze whether a compute NIR shader is partition-oblivious (no shared memory,
  * no barriers, no subgroup/quad ops, no local/workgroup-id or workgroup-size
  * dependence) so ragged dispatches can run on fixed [256,1,1] grid tiles.
