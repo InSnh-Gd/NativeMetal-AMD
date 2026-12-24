@@ -361,6 +361,7 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
             case nir_intrinsic_load_ubo:
             case nir_intrinsic_load_shared:
             case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_image_load:
                if (is_entry) value_ops.push_back(instr);
                else non_entry_guard_required = true;

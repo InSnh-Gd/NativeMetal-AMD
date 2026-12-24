@@ -190,7 +190,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
         const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
                                       starts_with(name, "air.sample_depth_") ||
                                       starts_with(name, "air.sample_compare_") ||
-                                      starts_with(name, "air.gather_");
+                                      starts_with(name, "air.gather_") ||
+                                      starts_with(name, "air.calculate_clamped_lod_") ||
+                                      starts_with(name, "air.calculate_unclamped_lod_");
         if (uses_sampler_arg) {
             if (!dispatch_selected_arg(1u, handled_sel)) return false;
             if (handled_sel) return true;
@@ -517,6 +519,12 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 op = nir_texop_texture_samples;
             }
             const bool has_lod = (op == nir_texop_txs);
+            /* Metal has no mipmapped 1D textures and reports zero levels for them. */
+            if (op == nir_texop_query_levels && dim == GLSL_SAMPLER_DIM_1D) {
+                out.type_id = inst.type_id;
+                out.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), inst.type_id);
+                return true;
+            }
             const unsigned nsrcs = (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u);
             nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
             tex->op = op;
@@ -550,6 +558,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_def_init(&tex->instr, &tex->def, res_comps, 32);
             nir_builder_instr_insert(&b_, &tex->instr);
             nir_def *val = (res_comps > 1) ? nir_channel(&b_, &tex->def, std::min(comp, res_comps - 1)) : &tex->def;
+            /* The descriptor counts faces; Metal counts cubes. */
+            if (dim == GLSL_SAMPLER_DIM_CUBE && starts_with(name, "air.get_array_size_"))
+                val = nir_udiv_imm(&b_, val, 6);
             out.type_id = inst.type_id;
             out.ssa = cast_sysval_to_type(val, inst.type_id);
             return true;
@@ -582,6 +593,41 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             }
             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             nir_def *coord = as_u32(args[ai++].ssa);
+            /* Cube reads address a face as an array layer. NIR has no texel fetch for cubes (the
+             * coordinate lowering would treat x, y, face as a direction), so load them as images. */
+            if (dim == GLSL_SAMPLER_DIM_CUBE) {
+                if (ai >= args.size() || !args[ai].ssa || coord->num_components < 2)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cube face");
+                nir_def *layer = as_u32(args[ai++].ssa);
+                if (is_array) {
+                    if (ai >= args.size() || !args[ai].ssa)
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cube array index");
+                    layer = nir_iadd(&b_, layer, nir_imul_imm(&b_, as_u32(args[ai++].ssa), 6));
+                }
+                nir_def *lod = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+                nir_def *lanes[4] = {nir_channel(&b_, coord, 0), nir_channel(&b_, coord, 1), layer,
+                                     nir_imm_int(&b_, 0)};
+                nir_def *texel = nir_vec(&b_, lanes, 4);
+                const unsigned comps = feedback ? 5u : 4u;
+                nir_intrinsic_op op = opts_.bindless
+                    ? (feedback ? nir_intrinsic_bindless_image_sparse_load : nir_intrinsic_bindless_image_load)
+                    : (feedback ? nir_intrinsic_image_sparse_load : nir_intrinsic_image_load);
+                nir_intrinsic_instr *load = nir_intrinsic_instr_create(b_.shader, op);
+                load->num_components = comps;
+                load->src[0] = nir_src_for_ssa(opts_.bindless
+                                                   ? make_tex_bindless_handle(rtex_ptr)
+                                                   : nir_imm_int(&b_, static_cast<int>(rtex_ptr.metal_index)));
+                load->src[1] = nir_src_for_ssa(texel);
+                load->src[2] = nir_src_for_ssa(nir_undef(&b_, 1, 32));
+                load->src[3] = nir_src_for_ssa(lod);
+                nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_CUBE);
+                nir_intrinsic_set_image_array(load, is_array);
+                nir_intrinsic_set_format(load, PIPE_FORMAT_NONE);
+                nir_intrinsic_set_dest_type(load, dest_alu);
+                nir_def_init(&load->instr, &load->def, comps, bits);
+                nir_builder_instr_insert(&b_, &load->instr);
+                return unpack_result(&load->def);
+            }
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
             nir_def *arr_idx = nullptr;
             if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
@@ -647,6 +693,37 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
             return unpack_result(emit_result(tex));
+        }
+
+        // LOD queries: nir_texop_lod yields (clamped, unclamped) and takes no array layer.
+        if (starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) {
+            if (args.size() < 3 || !args[1].is_ptr || !args[2].ssa)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler or coord");
+            if (entry_.stage != AirStage::Fragment)
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " needs implicit derivatives");
+            const unsigned dims = is_array ? (ccomps - 1u) : ccomps;
+            nir_def *coord = args[2].ssa;
+            if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
+            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 3u : 1u);
+            tex->op = nir_texop_lod;
+            tex->sampler_dim = dim;
+            tex->is_array = is_array;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = static_cast<uint8_t>(dims);
+            unsigned si = 0;
+            if (opts_.bindless) {
+                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
+                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(args[1].ptr));
+            } else {
+                tex->texture_index = tex_ptr.metal_index;
+                tex->sampler_index = args[1].ptr.metal_index;
+            }
+            tex->src[si] = nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, dims));
+            nir_def_init(&tex->instr, &tex->def, 2, 32);
+            nir_builder_instr_insert(&b_, &tex->instr);
+            out.type_id = inst.type_id;
+            out.ssa = nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_unclamped_lod_") ? 1u : 0u);
+            return true;
         }
 
         // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
