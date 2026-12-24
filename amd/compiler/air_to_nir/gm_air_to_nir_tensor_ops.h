@@ -67,6 +67,18 @@ struct ConvDesc {
     uint32_t elements() const; // of the result; 0 when dynamic or too large
 };
 
+// How the elements of a convolution's result are divided between the threads of its scope: either in
+// turn, element by element, or in tiles of `rows` pixels of one line by `cols` outputs, which the
+// simdgroups take in turn and divide between their threads like the tile of a matrix product.
+struct ConvTile {
+    uint32_t threads = 1;
+    uint32_t rows = 0, cols = 0; // 0: element by element
+
+    uint32_t slots() const { return rows ? rows * cols / 32u : 1u; } // of one thread in one tile
+    static ConvTile make(const ConvDesc &d, uint32_t threads);       // for a cooperative result
+    uint32_t capacity(const ConvDesc &d) const;                      // slots of one thread; 0 when unknown
+};
+
 // Folds __tensorops_impl_*_data_size, the storage size of a cooperative tensor.
 bool fold_cooperative_size(const std::string &callee, const std::function<bool(size_t, uint64_t &)> &operand,
                            uint64_t &result);
@@ -96,7 +108,16 @@ struct TensorOpsLowering {
     };
 
 private:
-    struct Line;
+    // One line of an operand along the shared axis: the elements a thread needs for one of its rows
+    // (left operand) or columns (right operand).
+    struct Line {
+        nir_def *base = nullptr; // address of k = 0
+        nir_def *step = nullptr; // bytes between two k
+        nir_def *in = nullptr;   // false: the line is outside the tensor and reads zeros
+        nir_def *cross = nullptr; // its row or column
+        bool dense = false;       // k is the innermost axis
+    };
+    static constexpr uint32_t kLineRows = 16, kLineCols = 4; // lines walked together
 
     bool unsupported(const std::string &why);
     bool constant(size_t index, uint64_t &value);
@@ -126,6 +147,14 @@ private:
     bool lower_vector_access(bool is_store);
     bool lower_element_access(bool is_store);
 
+    nir_def *wide_end(const Operand &left, const Operand &right, nir_def *k_end);
+    Line line_at(const Operand &o, bool left, nir_def *cross);
+    void fetch_line(const Operand &o, bool left, const Line &from, nir_def *k, unsigned count, bool integer,
+                    nir_def **values);
+    void accumulate_lines(const Operand &left, const Operand &right, const Line *a, uint32_t rows, uint32_t base_row,
+                          const Line *c, uint32_t cols, uint32_t base_col, uint32_t length, bool integer,
+                          nir_variable *const *acc, nir_def *k_wide, nir_def *k_end);
+
     bool lower_convolution(bool &handled);
     bool lower_convolution_run(std::string signature, bool cooperative, const ConvDesc &d);
     bool lower_convolution_transfer(const std::string &op, bool is_load, const ConvDesc &d);
@@ -135,6 +164,10 @@ private:
                                 uint32_t max_bytes, std::vector<uint32_t> &words);
     bool convolution_threads(size_t index, uint32_t &threads);
     nir_def *scope_thread(uint32_t threads);
+    nir_def *convolution_position(const ConvTile &tile, nir_def *const *dims, nir_def *slot, nir_def **at);
+    nir_def *load_slot(const Operand &o, nir_def *run, uint32_t slot, uint32_t each, uint32_t capacity);
+    void store_slot(const Operand &o, nir_def *run, uint32_t slot, uint32_t each, uint32_t capacity, nir_def *value);
+    void emit_loop(nir_def *first, nir_def *end, nir_def *step, const std::function<void(nir_def *)> &body);
 
     bool lower_matmul(bool &handled);
     bool lower_run(std::string signature, bool single_thread, bool cooperative, bool scales);
@@ -161,17 +194,18 @@ private:
     nir_def *stride_elements(const TensorView &view, unsigned dim);
     static void operand_coords(const Operand &o, nir_def *row, nir_def *col, nir_def **coords);
     nir_def *operand_element(const Operand &o, nir_def *row, nir_def *col, nir_def *guard);
+    bool matrix_types(TensorElem left, TensorElem right, bool integer, enum glsl_base_type *elem, unsigned &sign) const;
     void emit_scalar(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
                      const MatmulTile &tile, nir_def *k_end);
     void emit_wmma(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
                    const MatmulTile &tile, nir_def *k_end, const enum glsl_base_type *elem, unsigned sign);
     void emit_shared(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
                      const MatmulTile &tile, nir_def *k_end);
-    nir_def *raw_element(const Operand &o, bool left, const Line &line, nir_def *k, nir_def *&held);
+    void raw_lines(const Operand &o, bool left, uint32_t cross_block, uint32_t k_block, bool integer, nir_def **values);
     bool share_operand(Operand &o, uint32_t threads);
     void share_barrier();
     void load_block(const Operand &o, bool left, nir_def *row, nir_def *col, nir_def *k_end,
-                    nir_def *raw_block, enum glsl_base_type elem, nir_variable *var);
+                    uint32_t raw_block, enum glsl_base_type elem, nir_variable *var);
 };
 
 } // namespace gm::air::detail

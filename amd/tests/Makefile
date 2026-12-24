@@ -45,7 +45,7 @@ fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
 fixtures/air_section1_intrinsics.bc: fixtures/air_section1_intrinsics.ll
 	$(LLVM_AS) $< -o $@
 
-TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc ops.bc fused_mlp.bc forms.bc access.bc)
+TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc ops.bc fused_mlp.bc forms.bc access.bc mesh.bc)
 
 fixtures/air_tensor_%.bc: fixtures/air_tensor_%.ll
 	$(LLVM_AS) $< -o $@
@@ -211,7 +211,7 @@ test_compute_m1_features_release: test_compute_m1_features.cpp $(AIR_FRONTEND_SR
 features-release: test_compute_m1_features_release
 	ACO_DEBUG=validateir,validatera ./test_compute_m1_features_release --bc fixtures/air_e2e_kernels.bc --icb-bc fixtures/air_icb_compute_commands.bc --icb-render-bc fixtures/air_icb_render_commands.bc --icb-bad-bc fixtures/air_icb_compute_commands_bad.bc
 
-test_graphics_gfx12_debug: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc fixtures/air_tensor_access.bc fixtures/air_tensor_ops.bc
+test_graphics_gfx12_debug: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc fixtures/air_tensor_access.bc fixtures/air_tensor_mesh.bc fixtures/air_tensor_ops.bc
 	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
@@ -223,7 +223,7 @@ test_graphics_gfx12_debug: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE
 graphics-debug: test_graphics_gfx12_debug
 	ACO_DEBUG=validateir,validatera ./test_graphics_gfx12_debug
 
-test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc fixtures/air_tensor_access.bc fixtures/air_tensor_ops.bc
+test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc fixtures/air_tensor_access.bc fixtures/air_tensor_mesh.bc fixtures/air_tensor_ops.bc
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \

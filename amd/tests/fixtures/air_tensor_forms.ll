@@ -19,6 +19,11 @@ target triple = "air64_v28-apple-macosx26.0.0"
 @d_cv_dyn = internal constant %conv { <4 x i32> <i32 -1, i32 -1, i32 -1, i32 -1>, <4 x i32> <i32 -1, i32 -1, i32 -1, i32 -1>, <2 x i32> <i32 3, i32 3>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 0 }
 @d_cv_i8 = internal constant %conv { <4 x i32> <i32 4, i32 4, i32 4, i32 1>, <4 x i32> <i32 3, i32 6, i32 6, i32 1>, <2 x i32> <i32 3, i32 3>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 1 }
 @d_cv_coop = internal constant %conv { <4 x i32> <i32 4, i32 5, i32 5, i32 1>, <4 x i32> <i32 3, i32 5, i32 5, i32 1>, <2 x i32> <i32 3, i32 3>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 1 }
+@d_cv_tile_f32 = internal constant %conv { <4 x i32> <i32 20, i32 37, i32 2, i32 2>, <4 x i32> <i32 6, i32 75, i32 3, i32 2>, <2 x i32> <i32 3, i32 2>, i32 0, i32 0, <2 x i32> <i32 2, i32 1>, <2 x i32> <i32 1, i32 2>, i32 1, i8 0, i32 0 }
+@d_cv_tile_f16 = internal constant %conv { <4 x i32> <i32 16, i32 24, i32 3, i32 1>, <4 x i32> <i32 32, i32 24, i32 3, i32 1>, <2 x i32> <i32 3, i32 3>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 1 }
+@d_cv_tile_i8 = internal constant %conv { <4 x i32> <i32 20, i32 16, i32 2, i32 1>, <4 x i32> <i32 5, i32 18, i32 3, i32 1>, <2 x i32> <i32 3, i32 2>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 1 }
+@d_cv_tile_mix = internal constant %conv { <4 x i32> <i32 36, i32 40, i32 1, i32 1>, <4 x i32> <i32 18, i32 40, i32 2, i32 1>, <2 x i32> <i32 2, i32 2>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 0 }
+@d_cv_tile_coop = internal constant %conv { <4 x i32> <i32 32, i32 32, i32 3, i32 1>, <4 x i32> <i32 16, i32 32, i32 3, i32 1>, <2 x i32> <i32 3, i32 3>, i32 0, i32 0, <2 x i32> <i32 1, i32 1>, <2 x i32> <i32 1, i32 1>, i32 1, i8 0, i32 1 }
 
 define void @cin_f32(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
 entry:
@@ -384,6 +389,128 @@ done:
   ret void
 }
 
+define void @cv_tile_f32(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
+entry:
+  %s = call i32 @air.get_simdgroup_size.i32()
+  %th = mul i32 %s, 2
+  %off = alloca [2 x i32], align 8
+  %d = alloca %conv, align 16
+  %h0 = alloca ptr addrspace(1), align 8
+  %h1 = alloca ptr addrspace(1), align 8
+  %h2 = alloca ptr addrspace(1), align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %d, ptr align 16 @d_cv_tile_f32, i64 80, i1 false)
+  store [2 x i32] [i32 -3, i32 -1], ptr %off, align 4
+  store ptr addrspace(1) %a0, ptr %h0, align 8
+  store ptr addrspace(1) %a1, ptr %h1, align 8
+  store ptr addrspace(1) %a2, ptr %h2, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr %d, ptr %h0, i32 0, ptr %h1, i32 0, ptr %h2, i32 0, i32 %th, ptr %off)
+  ret void
+}
+
+define void @cv_tile_f16(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2, <3 x i32> %a3) {
+entry:
+  %th = extractelement <3 x i32> %a3, i64 0
+  %off = alloca [2 x i32], align 8
+  %d = alloca %conv, align 16
+  %h0 = alloca ptr addrspace(1), align 8
+  %h1 = alloca ptr addrspace(1), align 8
+  %h2 = alloca ptr addrspace(1), align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %d, ptr align 16 @d_cv_tile_f16, i64 80, i1 false)
+  store [2 x i32] [i32 -1, i32 -1], ptr %off, align 4
+  store ptr addrspace(1) %a0, ptr %h0, align 8
+  store ptr addrspace(1) %a1, ptr %h1, align 8
+  store ptr addrspace(1) %a2, ptr %h2, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32(ptr %d, ptr %h0, i32 0, ptr %h1, i32 0, ptr %h2, i32 0, i32 %th, ptr %off)
+  ret void
+}
+
+define void @cv_tile_i8(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
+entry:
+  %s = call i32 @air.get_simdgroup_size.i32()
+  %th = mul i32 %s, 1
+  %off = alloca [2 x i32], align 8
+  %d = alloca %conv, align 16
+  %h0 = alloca ptr addrspace(1), align 8
+  %h1 = alloca ptr addrspace(1), align 8
+  %h2 = alloca ptr addrspace(1), align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %d, ptr align 16 @d_cv_tile_i8, i64 80, i1 false)
+  store [2 x i32] [i32 -1, i32 0], ptr %off, align 4
+  store ptr addrspace(1) %a0, ptr %h0, align 8
+  store ptr addrspace(1) %a1, ptr %h1, align 8
+  store ptr addrspace(1) %a2, ptr %h2, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_i8_dv_ui8_dv_i32(ptr %d, ptr %h0, i32 0, ptr %h1, i32 0, ptr %h2, i32 0, i32 %th, ptr %off)
+  ret void
+}
+
+define void @cv_tile_mix(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
+entry:
+  %s = call i32 @air.get_simdgroup_size.i32()
+  %th = mul i32 %s, 1
+  %off = alloca [2 x i32], align 8
+  %d = alloca %conv, align 16
+  %h0 = alloca ptr addrspace(1), align 8
+  %h1 = alloca ptr addrspace(1), align 8
+  %h2 = alloca ptr addrspace(1), align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %d, ptr align 16 @d_cv_tile_mix, i64 80, i1 false)
+  store [2 x i32] [i32 0, i32 0], ptr %off, align 4
+  store ptr addrspace(1) %a0, ptr %h0, align 8
+  store ptr addrspace(1) %a1, ptr %h1, align 8
+  store ptr addrspace(1) %a2, ptr %h2, align 8
+  call void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_bf_dv_f16(ptr %d, ptr %h0, i32 0, ptr %h1, i32 0, ptr %h2, i32 0, i32 %th, ptr %off)
+  ret void
+}
+
+define void @cv_tile_coop(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
+entry:
+  %s = call i32 @air.get_simdgroup_size.i32()
+  %th = mul i32 %s, 2
+  %off = alloca [2 x i32], align 8
+  %d = alloca %conv, align 16
+  %h0 = alloca ptr addrspace(1), align 8
+  %h1 = alloca ptr addrspace(1), align 8
+  %h2 = alloca ptr addrspace(1), align 8
+  %n = call i64 @__tensorops_impl_conv2d_cooperative_destination_data_size(ptr @d_cv_tile_coop, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  %sto = alloca i8, i64 %n, align 4
+  %xy = alloca [4 x i32], align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %d, ptr align 16 @d_cv_tile_coop, i64 80, i1 false)
+  store [2 x i32] [i32 -1, i32 -1], ptr %off, align 4
+  store ptr addrspace(1) %a0, ptr %h0, align 8
+  store ptr addrspace(1) %a1, ptr %h1, align 8
+  store ptr addrspace(1) %a2, ptr %h2, align 8
+  call void @__tensorops_impl_conv2d_cooperative_destination_tensor_init(ptr %sto, ptr %d, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  call void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_load_dv_f32(ptr %d, ptr %sto, ptr %h2, i32 0, i32 4, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  %p = call ptr @__tensorops_impl_conv2d_cooperative_destination_tensor_elements(ptr %sto, i16 -1, i32 268435488, i32 %th)
+  call void @__tensorops_impl_convolution2d_op_run_cooperative_dv_f16_dv_f16_f32(ptr %d, ptr %h0, i32 0, ptr %h1, i32 0, ptr %p, i32 %th, ptr %off)
+  %cnt = call i16 @__tensorops_impl_conv2d_cooperative_destination_tensor_num_elements(ptr %d, ptr %sto, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  br label %loop
+loop:
+  %i = phi i16 [ 0, %entry ], [ %i1, %next ]
+  %more = icmp ult i16 %i, %cnt
+  br i1 %more, label %body, label %done
+body:
+  %ok = call i1 @__tensorops_impl_conv2d_cooperative_destination_tensor_is_valid_element(ptr %d, ptr %sto, i16 %i, i32 268435488, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  br i1 %ok, label %edit, label %next
+edit:
+  call void @__tensorops_impl_conv2d_cooperative_destination_tensor_get_coordinate(ptr %d, ptr %sto, i16 %i, i32 268435488, ptr %xy, i32 536870944, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  %el = call ptr @__tensorops_impl_conv2d_cooperative_destination_tensor_elements(ptr %sto, i16 %i, i32 268435488, i32 %th)
+  %x = load i32, ptr %xy, align 4
+  %yp = getelementptr [4 x i32], ptr %xy, i64 0, i64 1
+  %yv = load i32, ptr %yp, align 4
+  %t = mul i32 %yv, 100
+  %u = add i32 %t, %x
+  %f = sitofp i32 %u to float
+  %old = load float, ptr %el, align 4
+  %new = fadd float %old, %f
+  store float %new, ptr %el, align 4
+  br label %next
+next:
+  %i1 = add i16 %i, 1
+  br label %loop
+done:
+  call void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_store_dv_f32(ptr %d, ptr %sto, ptr %h2, i32 0, i32 268435488, i32 268435472, i32 268435472, i32 %th)
+  ret void
+}
+
 declare float @air.read_tensor.f32(ptr addrspace(1), i16, ptr)
 declare i1 @__tensorops_impl_conv2d_cooperative_destination_tensor_is_valid_element(ptr, ptr, i16, i32, i32, i32, i32, i32)
 declare i16 @__tensorops_impl_conv2d_cooperative_destination_tensor_num_elements(ptr, ptr, i32, i32, i32, i32)
@@ -404,7 +531,10 @@ declare void @__tensorops_impl_conv2d_cooperative_destination_tensor_init(ptr, p
 declare void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_load_dv_f32(ptr, ptr, ptr, i32, i32, i32, i32, i32, i32)
 declare void @__tensorops_impl_convolution2d_op_cooperative_destination_tensor_store_dv_f32(ptr, ptr, ptr, i32, i32, i32, i32, i32)
 declare void @__tensorops_impl_convolution2d_op_run_cooperative_dv_bf_dv_bf_f32(ptr, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare void @__tensorops_impl_convolution2d_op_run_cooperative_dv_f16_dv_f16_f32(ptr, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_bf_dv_f16(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr)
 declare void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f16(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr)
+declare void @__tensorops_impl_convolution2d_op_run_dv_f16_dv_f16_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr)
 declare void @__tensorops_impl_convolution2d_op_run_dv_f32_dv_f32_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr)
 declare void @__tensorops_impl_convolution2d_op_run_dv_i8_dv_ui8_dv_i32(ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr)
 declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i32, i32, i32, i32)
@@ -427,7 +557,7 @@ declare void @air.write_tensor.f32(ptr addrspace(1), i16, ptr, float)
 declare void @air.write_tensor.i4(ptr addrspace(1), i16, ptr, i8)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
-!air.kernel = !{!14, !19, !24, !29, !34, !39, !44, !49, !54, !61, !66, !72, !77, !82}
+!air.kernel = !{!14, !19, !24, !29, !34, !39, !44, !49, !54, !61, !66, !72, !77, !82, !87, !93, !98, !103, !108}
 !air.version = !{!1}
 !air.language_version = !{!2}
 
@@ -507,3 +637,29 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 !80 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
 !81 = !{!78, !79, !80}
 !82 = !{ptr @cv_coop, !9, !81}
+!83 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!84 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!85 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!86 = !{!83, !84, !85}
+!87 = !{ptr @cv_tile_f32, !9, !86}
+!88 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!89 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!90 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!91 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"a3"}
+!92 = !{!88, !89, !90, !91}
+!93 = !{ptr @cv_tile_f16, !9, !92}
+!94 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<char, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!95 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<uchar, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!96 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<int, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!97 = !{!94, !95, !96}
+!98 = !{ptr @cv_tile_i8, !9, !97}
+!99 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!100 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!101 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!102 = !{!99, !100, !101}
+!103 = !{ptr @cv_tile_mix, !9, !102}
+!104 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!105 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!106 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!107 = !{!104, !105, !106}
+!108 = !{ptr @cv_tile_coop, !9, !107}

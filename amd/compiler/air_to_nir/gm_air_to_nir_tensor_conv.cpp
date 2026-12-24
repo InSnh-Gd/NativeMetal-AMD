@@ -4,8 +4,9 @@
 // mpp::tensor_ops::convolution2d over tensor views: NHWC activation, HWIO weights, one group.
 //
 // Metal coordinates, innermost first: activation (c, w, h, n), weights (o, c, kw, kh), result
-// (o, w, h, n). The threads of the scope take the result elements in turn, and a cooperative result
-// keeps them in that order: slot e of thread t is element e * threads + t.
+// (o, w, h, n). At one tap of the kernel, a run of pixels by the outputs is a matrix product along the
+// input channels: whole simdgroups compute it in tiles with the matmul2d code. Small or odd scopes and
+// narrow results go element by element. A cooperative result is laid out in the same way (ConvTile).
 #include "gm_air_to_nir_tensor_ops.h"
 
 #ifdef GM_AIR_HAS_MESA
@@ -42,6 +43,39 @@ uint32_t ConvDesc::elements() const {
     return static_cast<uint32_t>(n);
 }
 
+static uint32_t div_up(uint32_t a, uint32_t n) { return a / n + (a % n != 0); }
+
+static uint32_t tile_count(const ConvDesc &d, uint32_t rows, uint32_t cols) {
+    return div_up(d.dest[1], rows) * div_up(d.dest[0], cols) * d.dest[2] * d.dest[3];
+}
+
+// Tiles that leave no simdgroup without work, unless even the smallest ones are too few.
+static void fit_tile(const ConvDesc &d, uint32_t simdgroups, uint32_t max_rows, uint32_t &rows, uint32_t &cols) {
+    rows = d.dest[1] > 16 ? max_rows : 16;
+    cols = std::min(div_up(d.dest[0], 16), 4u) * 16;
+    while (tile_count(d, rows, cols) < simdgroups && (rows > 16 || cols > 16)) {
+        if (cols > 16) cols = cols > 32 ? 32 : 16;
+        else rows = 16;
+    }
+}
+
+ConvTile ConvTile::make(const ConvDesc &d, uint32_t threads) {
+    ConvTile t, flat;
+    t.threads = flat.threads = threads;
+    if (!threads || threads % 32 || !d.elements()) return flat;
+    fit_tile(d, threads / 32, 16, t.rows, t.cols);
+    // Threads must not hold many more slots than elements.
+    for (; t.capacity(d) * 4 > flat.capacity(d) * 5; t.rows = t.cols = 16)
+        if (t.rows == 16 && t.cols == 16) return flat;
+    return t;
+}
+
+uint32_t ConvTile::capacity(const ConvDesc &d) const {
+    const uint32_t total = d.elements();
+    if (!total || !threads) return 0;
+    return rows ? div_up(tile_count(d, rows, cols), threads / 32) * slots() : div_up(total, threads);
+}
+
 // data_size(desc, destination type, activation type, weights type, threads)
 bool TensorOpsLowering::fold_convolution_size(AirToNirLowerer &l, const AirFunction &fn, const AirInst &call,
                                               const std::string &callee, int depth, uint64_t &result) {
@@ -54,7 +88,8 @@ bool TensorOpsLowering::fold_convolution_size(AirToNirLowerer &l, const AirFunct
         !fold_alloca_count(l, fn, call.operands[4], threads, depth + 1) || !threads)
         return false;
     const unsigned bits = tensor_elem_bits(elem_from_datatype(type));
-    result = ((desc.elements() + threads - 1) / threads * bits / 8 + 3) & ~3ull;
+    const uint32_t scope = static_cast<uint32_t>(std::min<uint64_t>(threads, UINT32_MAX));
+    result = (uint64_t(ConvTile::make(desc, scope).capacity(desc)) * bits / 8 + 3) & ~3ull;
     return result != 0;
 }
 
@@ -80,6 +115,73 @@ static void split_index(nir_builder &b, nir_def *flat, nir_def *const *dims, nir
         flat = nir_udiv(&b, flat, dims[d]);
     }
     coords[3] = flat;
+}
+
+// Coordinates of a thread's slot-th element. Returns whether the result has that element.
+nir_def *TensorOpsLowering::convolution_position(const ConvTile &tile, nir_def *const *dims, nir_def *slot, nir_def **at) {
+    if (!tile.rows) {
+        nir_def *flat = nir_iadd(&b, nir_imul_imm(&b, slot, tile.threads), scope_thread(tile.threads));
+        split_index(b, flat, dims, at);
+        return nir_ult(&b, at[3], dims[3]);
+    }
+    const uint32_t groups = tile.threads / 32, block_cols = tile.cols / 16;
+    nir_def *lane = nir_load_subgroup_invocation(&b), *group = nir_umod_imm(&b, nir_load_subgroup_id(&b), groups);
+    nir_def *index = nir_iadd(&b, nir_imul_imm(&b, nir_udiv_imm(&b, slot, tile.slots()), groups), group);
+    nir_def *local = nir_umod_imm(&b, slot, tile.slots()), *block = nir_ushr_imm(&b, local, 3);
+    nir_def *tiles[3] = {nir_udiv_imm(&b, nir_iadd_imm(&b, dims[0], tile.cols - 1), tile.cols),
+                         nir_udiv_imm(&b, nir_iadd_imm(&b, dims[1], tile.rows - 1), tile.rows), dims[2]};
+    split_index(b, index, tiles, at);
+    nir_def *row = nir_iadd(&b, nir_ishl_imm(&b, nir_udiv_imm(&b, block, block_cols), 4),
+                            nir_iadd(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3), nir_iand_imm(&b, local, 7)));
+    nir_def *col = nir_iadd(&b, nir_ishl_imm(&b, nir_umod_imm(&b, block, block_cols), 4), nir_iand_imm(&b, lane, 15));
+    at[0] = nir_iadd(&b, nir_imul_imm(&b, at[0], tile.cols), col);
+    at[1] = nir_iadd(&b, nir_imul_imm(&b, at[1], tile.rows), row);
+    return nir_iand(&b, nir_ult(&b, at[3], dims[3]), nir_iand(&b, nir_ult(&b, at[0], dims[0]), nir_ult(&b, at[1], dims[1])));
+}
+
+// Slot `slot` of the `run`-th group of `each` slots in a cooperative tensor. Storage of the usual size is
+// only addressed by constants, so that it stays in registers.
+constexpr uint32_t kRegisterSlots = 128;
+
+nir_def *TensorOpsLowering::load_slot(const Operand &o, nir_def *run, uint32_t slot, uint32_t each, uint32_t capacity) {
+    const unsigned bits = tensor_elem_bits(o.elem);
+    auto at = [&](nir_def *index) {
+        return load_private(o.raw_var, nir_iadd(&b, o.raw_off, nir_imul_imm(&b, index, bits / 8)), bits);
+    };
+    if (capacity > kRegisterSlots) return at(nir_iadd_imm(&b, nir_imul_imm(&b, run, each), slot));
+    nir_def *value = at(nir_imm_int(&b, slot));
+    for (uint32_t i = 1; i < capacity / each; ++i)
+        value = nir_bcsel(&b, nir_ieq_imm(&b, run, i), at(nir_imm_int(&b, i * each + slot)), value);
+    return value;
+}
+
+void TensorOpsLowering::store_slot(const Operand &o, nir_def *run, uint32_t slot, uint32_t each, uint32_t capacity,
+                                   nir_def *value) {
+    const unsigned bytes = tensor_elem_bits(o.elem) / 8;
+    if (capacity > kRegisterSlots) {
+        nir_def *index = nir_iadd_imm(&b, nir_imul_imm(&b, run, each), slot);
+        store_private(o.raw_var, nir_iadd(&b, o.raw_off, nir_imul_imm(&b, index, bytes)), value);
+        return;
+    }
+    for (uint32_t i = 0; i < capacity / each; ++i) {
+        nir_def *at = nir_iadd_imm(&b, o.raw_off, (i * each + slot) * bytes), *old = load_private(o.raw_var, at, bytes * 8);
+        store_private(o.raw_var, at, capacity == each ? value : nir_bcsel(&b, nir_ieq_imm(&b, run, i), value, old));
+    }
+}
+
+void TensorOpsLowering::emit_loop(nir_def *first, nir_def *end, nir_def *step, const std::function<void(nir_def *)> &body) {
+    nir_variable *var = l.create_temp_var(glsl_uint_type(), "conv_i");
+    nir_store_var(&b, var, first, 1);
+    nir_loop *loop = nir_push_loop(&b);
+    nir_def *i = nir_load_var(&b, var);
+    nir_break_if(&b, nir_uge(&b, i, end));
+    body(i);
+    nir_store_var(&b, var, nir_iadd(&b, i, step), 1);
+    nir_pop_loop(&b, loop);
+}
+
+static nir_def *offset_view(nir_builder &b, const TensorView &v, nir_def *bytes) {
+    return nir_iadd(&b, v.base, v.space == TensorSpace::Device ? bytes : nir_u2u32(&b, bytes));
 }
 
 // run_<activation>_<weights>_<destination>(desc, {object, kind}..., threads, offsets)
@@ -142,62 +244,191 @@ bool TensorOpsLowering::lower_convolution_run(std::string signature, bool cooper
     }
     for (unsigned i = 0; i < 2; ++i) kernel[i] = size(d.kernel[i], weights, 2 + i);
 
-    auto loop = [&](nir_def *first, nir_def *end, nir_def *step, const std::function<void(nir_def *)> &body) {
-        nir_variable *var = l.create_temp_var(glsl_uint_type(), "conv_i");
-        nir_store_var(&b, var, first, 1);
-        nir_loop *nl = nir_push_loop(&b);
-        nir_def *i = nir_load_var(&b, var);
-        nir_break_if(&b, nir_uge(&b, i, end));
-        body(i);
-        nir_store_var(&b, var, nir_iadd(&b, i, step), 1);
-        nir_pop_loop(&b, nl);
+    // Elements of an input behind its origin, along one axis and within the sizes of the operation.
+    auto held = [&](const Operand &x, unsigned dim, nir_def *limit) {
+        nir_def *extent = extent32(x.view, dim), *origin = x.view.origin[dim];
+        if (origin)
+            extent = nir_bcsel(&b, nir_ult(&b, origin, extent), nir_isub(&b, extent, origin), nir_imm_int(&b, 0));
+        return limit ? nir_umin(&b, extent, limit) : extent;
     };
-    nir_if *run = nir_push_if(&b, valid);
-    nir_def *count = nir_imul(&b, nir_imul(&b, out_dims[0], out_dims[1]), nir_imul(&b, out_dims[2], out_dims[3]));
-    nir_variable *sum = l.create_temp_var(glsl_uint_type(), "conv_sum");
-    const unsigned bytes = tensor_elem_bits(dest.elem) / 8;
-    nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_int(&b, 1);
-    nir_def *step = threads ? nir_imm_int(&b, threads) : nir_umax(&b, l.as_u32(args[args.size() - 2].ssa), one);
-    nir_def *thread = threads ? scope_thread(threads) : nir_umod(&b, nir_load_local_invocation_index(&b), step);
-    loop(thread, count, step, [&](nir_def *flat) {
-        nir_def *at[4], *start = nullptr;
-        split_index(b, flat, out_dims, at);
-        nir_def *slot = cooperative ? nir_iadd(&b, dest.raw_off, nir_imul_imm(&b, nir_udiv_imm(&b, flat, threads), bytes)) : nullptr;
-        if (d.accumulate) {
-            start = cooperative ? load_private(dest.raw_var, slot, bytes * 8) : load_raw(dest.view, at, nullptr);
-            start = int_result ? start : to_f32(start, dest.elem);
+    // The two innermost axes of an input, from an element of the outer ones on.
+    auto plane = [&](const Operand &x, nir_def *outer2, nir_def *outer3) {
+        Operand p = x;
+        nir_def *offset = nir_imm_int64(&b, 0), *outer[4] = {nullptr, nullptr, outer2, outer3};
+        for (unsigned dim = 0; dim < 4; ++dim) {
+            nir_def *index = outer[dim];
+            if (x.view.origin[dim]) index = index ? nir_iadd(&b, index, x.view.origin[dim]) : x.view.origin[dim];
+            if (index) offset = nir_iadd(&b, offset, nir_imul(&b, nir_u2u64(&b, index), x.view.stride[dim]));
+            p.view.origin[dim] = nullptr;
         }
-        // Integer products are summed exactly before they meet a float result.
-        const bool separate = integer && !int_result;
-        nir_store_var(&b, sum, start && !separate ? start : zero, 1);
-        loop(zero, kernel[1], one, [&](nir_def *ky) {
-            loop(zero, kernel[0], one, [&](nir_def *kx) {
-                auto position = [&](unsigned axis, nir_def *k) {
-                    return nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, at[1 + axis], d.stride[axis]), offset[axis]),
-                                    nir_imul_imm(&b, k, d.dilation[axis]));
-                };
-                nir_def *x = position(0, kx), *y = position(1, ky);
-                nir_if *tap = nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, in_dims[1]), nir_ult(&b, y, in_dims[2])));
-                loop(zero, in_dims[0], one, [&](nir_def *c) {
-                    nir_def *from[4] = {c, x, y, at[3]}, *with[4] = {at[0], c, kx, ky};
-                    nir_def *p = load_raw(act.view, from, nullptr), *q = load_raw(weights.view, with, nullptr);
-                    nir_def *acc = nir_load_var(&b, sum);
-                    acc = integer ? nir_iadd(&b, acc, nir_imul(&b, to_i32(p, act.elem), to_i32(q, weights.elem)))
-                                  : nir_ffma(&b, to_f32(p, act.elem), to_f32(q, weights.elem), acc);
-                    nir_store_var(&b, sum, acc, 1);
-                });
-                nir_pop_if(&b, tap);
+        p.view.rank = 2;
+        p.view.base = offset_view(b, x.view, offset);
+        return p;
+    };
+    const TensorElem sum_elem = integer ? TensorElem::I32 : TensorElem::F32;
+    // Integer products are summed exactly before they meet a float result.
+    const bool separate = integer && !int_result;
+    enum glsl_base_type matrix_elem[2];
+    unsigned sign = 0;
+    const bool wmma = matrix_types(act.elem, weights.elem, integer, matrix_elem, sign) && l.entry_.stage == AirStage::Compute;
+    nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_int(&b, 1);
+    nir_def *in_w = held(act, 1, in_dims[1]), *in_h = held(act, 2, in_dims[2]), *in_n = held(act, 3, nullptr);
+    nir_def *tap_w = held(weights, 2, kernel[0]), *tap_h = held(weights, 3, kernel[1]);
+    nir_def *k_end = nir_umin(&b, nir_umin(&b, held(act, 0, nullptr), held(weights, 1, nullptr)), in_dims[0]);
+
+    // Adds all taps to `sum`, for pixels x .. x + rows - 1 of line y and outputs o .. o + cols - 1.
+    // One thread adds a single element, a simdgroup a tile.
+    auto add_taps = [&](nir_def *const *at, const MatmulTile *tile, const Operand &sum) {
+        emit_loop(zero, tap_h, one, [&](nir_def *ky) {
+            nir_def *y = nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, at[2], d.stride[1]), offset[1]), nir_imul_imm(&b, ky, d.dilation[1]));
+            nir_if *line = nir_push_if(&b, nir_iand(&b, nir_ult(&b, y, in_h), nir_ult(&b, at[3], in_n)));
+            emit_loop(zero, tap_w, one, [&](nir_def *kx) {
+                nir_def *shift = nir_iadd(&b, offset[0], nir_imul_imm(&b, kx, d.dilation[0]));
+                Operand left = plane(act, y, at[3]), right = plane(weights, kx, ky);
+                right.view.origin[0] = at[0];
+                if (!tile) {
+                    nir_def *x = nir_iadd(&b, nir_imul_imm(&b, at[1], d.stride[0]), shift);
+                    nir_if *tap = nir_push_if(&b, nir_ult(&b, x, in_w));
+                    left.view.origin[1] = x;
+                    Line a = line_at(left, true, zero), c = line_at(right, false, zero);
+                    nir_variable *acc = sum.raw_var;
+                    accumulate_lines(left, right, &a, 1, 0, &c, 1, 0, 0, integer, &acc, wide_end(left, right, k_end), k_end);
+                    nir_pop_if(&b, tap);
+                    return;
+                }
+                // Pixel x + i reads line first + i of every stride-th line from `phase` on.
+                nir_def *phase = nir_imm_int(&b, 0), *first = shift;
+                if (d.stride[0] > 1) {
+                    phase = nir_imod(&b, shift, nir_imm_int(&b, d.stride[0]));
+                    first = nir_idiv(&b, nir_isub(&b, shift, phase), nir_imm_int(&b, d.stride[0]));
+                }
+                first = nir_iadd(&b, first, at[1]);
+                nir_def *lines = nir_bcsel(&b, nir_ult(&b, phase, in_w), nir_isub(&b, in_w, phase), zero);
+                lines = nir_udiv_imm(&b, nir_iadd_imm(&b, lines, d.stride[0] - 1), d.stride[0]);
+                left.view.base = offset_view(b, left.view, nir_imul(&b, nir_u2u64(&b, phase), left.view.stride[1]));
+                left.view.stride[1] = nir_imul_imm(&b, left.view.stride[1], d.stride[0]);
+                left.view.extent[1] = nir_u2u64(&b, lines);
+                left.view.origin[1] = first;
+                // Pixels whose tap falls outside the input keep their sum: zero times infinity is not zero.
+                nir_def *before[64], *in[16];
+                for (uint32_t s = 0; s < tile->capacity() && !integer; ++s) {
+                    before[s] = load_private(sum.raw_var, nir_imm_int(&b, s * 4), 32);
+                    if (s % 8 || (s / 8) % tile->block_cols) continue;
+                    for (unsigned e = 0; e < 8; ++e) {
+                        nir_def *row, *col;
+                        slot_position(*tile, nir_imm_int(&b, s + e), row, col);
+                        in[s / 8 / tile->block_cols * 8 + e] = nir_ult(&b, nir_iadd(&b, first, row), lines);
+                    }
+                }
+                MatmulDesc product;
+                product.m = tile->rows;
+                product.n = tile->cols;
+                product.accumulate = true;
+                if (wmma) emit_wmma(product, left, right, sum, *tile, k_end, matrix_elem, sign);
+                else emit_shared(product, left, right, sum, *tile, k_end);
+                for (uint32_t s = 0; s < tile->capacity() && !integer; ++s) {
+                    nir_def *offset = nir_imm_int(&b, s * 4), *after = load_private(sum.raw_var, offset, 32);
+                    store_private(sum.raw_var, offset,
+                                  nir_bcsel(&b, in[s / 8 / tile->block_cols * 8 + s % 8], after, before[s]));
+                }
             });
+            nir_pop_if(&b, line);
         });
-        nir_def *value = nir_load_var(&b, sum);
+    };
+    auto start_of = [&](nir_def *stored) { return int_result ? stored : to_f32(stored, dest.elem); };
+    auto finish = [&](nir_def *value, nir_def *start) {
         if (separate) {
             value = nir_i2f32(&b, value);
             if (start) value = nir_fadd(&b, start, value);
         }
-        value = from_wide(value, dest.elem);
-        if (cooperative) store_private(dest.raw_var, slot, value);
-        else store_raw(dest.view, at, nullptr, value);
-    });
+        return from_wide(value, dest.elem);
+    };
+
+    nir_if *run = nir_push_if(&b, valid);
+    nir_def *scope = threads ? nir_imm_int(&b, threads) : nir_umax(&b, l.as_u32(args[args.size() - 2].ssa), one);
+    auto by_element = [&]() {
+        const uint32_t capacity = cooperative ? ConvTile{threads}.capacity(d) : 0;
+        nir_def *count = nir_imul(&b, nir_imul(&b, out_dims[0], out_dims[1]), nir_imul(&b, out_dims[2], out_dims[3]));
+        nir_def *thread = threads ? scope_thread(threads) : nir_umod(&b, nir_load_local_invocation_index(&b), scope);
+        Operand sum;
+        sum.elem = sum_elem;
+        sum.raw_var = l.create_temp_var(glsl_uint_type(), "conv_sum");
+        emit_loop(thread, count, scope, [&](nir_def *flat) {
+            nir_def *at[4], *start = nullptr;
+            split_index(b, flat, out_dims, at);
+            nir_def *slot = cooperative ? nir_udiv_imm(&b, flat, threads) : nullptr;
+            if (d.accumulate) start = start_of(cooperative ? load_slot(dest, slot, 0, 1, capacity) : load_raw(dest.view, at, nullptr));
+            nir_store_var(&b, sum.raw_var, start && !separate ? start : zero, 1);
+            add_taps(at, nullptr, sum);
+            nir_def *value = finish(nir_load_var(&b, sum.raw_var), start);
+            if (cooperative) store_slot(dest, slot, 0, 1, capacity, value);
+            else store_raw(dest.view, at, nullptr, value);
+        });
+    };
+    auto by_tile = [&](const ConvTile &shape) {
+        l.meta_.uses_subgroups = l.meta_.requires_simdgroup_32 = true;
+        MatmulTile tile;
+        tile.rows = shape.rows;
+        tile.cols = shape.cols;
+        tile.simdgroups = 1;
+        tile.block_rows = shape.rows / 16;
+        tile.block_cols = shape.cols / 16;
+        const uint32_t slots = shape.slots(), capacity = cooperative ? shape.capacity(d) : 0;
+        nir_def *groups = nir_ushr_imm(&b, scope, 5);
+        nir_def *tiles[4] = {nir_udiv_imm(&b, nir_iadd_imm(&b, out_dims[0], shape.cols - 1), shape.cols),
+                             nir_udiv_imm(&b, nir_iadd_imm(&b, out_dims[1], shape.rows - 1), shape.rows), out_dims[2], out_dims[3]};
+        nir_def *count = nir_imul(&b, nir_imul(&b, tiles[0], tiles[1]), nir_imul(&b, tiles[2], tiles[3]));
+        Operand sum;
+        sum.elem = sum_elem;
+        sum.raw = true;
+        sum.raw_var = l.create_temp_var(glsl_array_type(glsl_uint_type(), slots, 0), "conv_sum");
+        sum.raw_off = zero;
+        emit_loop(nir_umod(&b, nir_load_subgroup_id(&b), groups), count, groups, [&](nir_def *index) {
+            nir_def *from[4], *starts[64] = {}, *at[64][4], *in[64];
+            split_index(b, index, tiles, from);
+            from[0] = nir_imul_imm(&b, from[0], shape.cols);
+            from[1] = nir_imul_imm(&b, from[1], shape.rows);
+            nir_def *turn = cooperative ? nir_udiv(&b, index, groups) : nullptr;
+            for (uint32_t s = 0; s < slots; ++s) {
+                nir_def *row, *col;
+                slot_position(tile, nir_imm_int(&b, s), row, col);
+                at[s][0] = nir_iadd(&b, from[0], col);
+                at[s][1] = nir_iadd(&b, from[1], row);
+                at[s][2] = from[2];
+                at[s][3] = from[3];
+                in[s] = nir_iand(&b, nir_ult(&b, at[s][0], out_dims[0]), nir_ult(&b, at[s][1], out_dims[1]));
+                if (d.accumulate)
+                    starts[s] = start_of(cooperative ? load_slot(dest, turn, s, slots, capacity)
+                                                     : load_raw(dest.view, at[s], in[s]));
+                store_private(sum.raw_var, nir_imm_int(&b, s * 4), starts[s] && !separate ? starts[s] : zero);
+            }
+            add_taps(from, &tile, sum);
+            for (uint32_t s = 0; s < slots; ++s) {
+                nir_def *value = finish(load_private(sum.raw_var, nir_imm_int(&b, s * 4), 32), starts[s]);
+                if (cooperative) store_slot(dest, turn, s, slots, capacity, value);
+                else store_raw(dest.view, at[s], in[s], value);
+            }
+        });
+    };
+    ConvTile shape;
+    if (cooperative) {
+        shape = ConvTile::make(d, threads);
+    } else if ((threads % 32 == 0) && (d.dest[0] < 0 || d.dest[0] >= 4)) {
+        shape.rows = shape.cols = 16;
+        // Products without a matrix instruction keep whole lines of the input in registers.
+        if (threads && total) fit_tile(d, threads / 32, wmma ? 32 : 16, shape.rows, shape.cols);
+    }
+    if (!shape.rows) {
+        by_element();
+    } else if (threads) {
+        by_tile(shape);
+    } else {
+        nir_if *whole = nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, scope, 31), 0));
+        by_tile(shape);
+        nir_push_else(&b, whole);
+        by_element();
+        nir_pop_if(&b, whole);
+    }
     nir_pop_if(&b, run);
     return true;
 }
@@ -227,17 +458,19 @@ bool TensorOpsLowering::lower_convolution_transfer(const std::string &op, bool i
     }
     const unsigned bits = tensor_elem_bits(o.elem);
     nir_if *run = nir_push_if(&b, valid);
-    nir_variable *flat_var = l.create_temp_var(glsl_uint_type(), "conv_i");
-    nir_store_var(&b, flat_var, scope_thread(threads), 1);
-    nir_loop *loop = nir_push_loop(&b);
-    nir_def *flat = nir_load_var(&b, flat_var), *at[4];
-    nir_break_if(&b, nir_uge_imm(&b, flat, total));
-    split_index(b, flat, dims, at);
-    nir_def *slot = nir_iadd(&b, off, nir_imul_imm(&b, nir_udiv_imm(&b, flat, threads), bits / 8));
-    if (is_load) store_private(var, slot, load_raw(o.view, at, nullptr));
-    else store_raw(o.view, at, nullptr, load_private(var, slot, bits));
-    nir_store_var(&b, flat_var, nir_iadd_imm(&b, flat, threads), 1);
-    nir_pop_loop(&b, loop);
+    const ConvTile tile = ConvTile::make(d, threads);
+    const uint32_t capacity = tile.capacity(d);
+    auto copy = [&](nir_def *slot) {
+        nir_def *at[4], *in = convolution_position(tile, dims, slot, at);
+        nir_def *stored = nir_iadd(&b, off, nir_imul_imm(&b, slot, bits / 8));
+        if (is_load) store_private(var, stored, load_raw(o.view, at, in));
+        else store_raw(o.view, at, in, load_private(var, stored, bits));
+    };
+    if (capacity <= 128) {
+        for (uint32_t slot = 0; slot < capacity; ++slot) copy(nir_imm_int(&b, slot));
+    } else {
+        emit_loop(nir_imm_int(&b, 0), nir_imm_int(&b, capacity), nir_imm_int(&b, 1), copy);
+    }
     nir_pop_if(&b, run);
     return true;
 }
@@ -284,7 +517,8 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
         return lower_convolution_transfer(op.substr(is_load ? 5 : 6), is_load, d);
     }
     if (args.empty() || !convolution_threads(args.size() - 1, threads)) return l.status_ == GM_AIR_OK && unsupported("form");
-    const uint32_t total = d.elements(), capacity = threads ? (total + threads - 1) / threads : 0;
+    const ConvTile tile = ConvTile::make(d, threads);
+    const uint32_t capacity = tile.capacity(d);
     if (!capacity || capacity >= 0xffffu) return unsupported("cooperative result of dynamic size");
     auto datatype = [&](size_t at, TensorElem &e) {
         uint64_t code = 0;
@@ -296,9 +530,10 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
         out.ssa = nir_imm_intN_t(&b, value, bits);
         return true;
     };
-    auto flat_index = [&](size_t at) {
-        nir_def *slot = nir_iand_imm(&b, l.as_u32(args[at].ssa), 0xffff);
-        return nir_iadd(&b, nir_imul_imm(&b, slot, threads), scope_thread(threads));
+    auto position = [&](size_t index, nir_def **at) {
+        nir_def *dims[4];
+        for (unsigned i = 0; i < 4; ++i) dims[i] = nir_imm_int(&b, d.dest[i]);
+        return convolution_position(tile, dims, nir_iand_imm(&b, l.as_u32(args[index].ssa), 0xffff), at);
     };
     TensorElem elem;
     if (op == "data_size" && args.size() == 5 && datatype(1, elem))
@@ -306,7 +541,8 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
     if (op == "tensor_num_elements" && args.size() == 6) return set_int(capacity);
     if (op == "tensor_init" && args.size() == 6) return true;
     if (op == "tensor_is_valid_element" && args.size() == 8 && args[2].ssa) {
-        out.ssa = nir_ult_imm(&b, flat_index(2), total);
+        nir_def *at[4], *in = position(2, at);
+        out.ssa = nir_iand(&b, in, nir_ult_imm(&b, nir_iand_imm(&b, l.as_u32(args[2].ssa), 0xffff), capacity));
         return true;
     }
     nir_variable *var, *other;
@@ -334,9 +570,8 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
     // (desc, storage, slot, element type, coordinates, coordinate type, types[3], threads)
     if (op == "tensor_get_coordinate" && args.size() == 10 && args[2].ssa && args[4].is_ptr && datatype(5, elem) &&
         (elem == TensorElem::I32 || elem == TensorElem::U32) && int_type(32) != UINT32_MAX) {
-        nir_def *dims[4], *at[4];
-        for (unsigned i = 0; i < 4; ++i) dims[i] = nir_imm_int(&b, d.dest[i]);
-        split_index(b, flat_index(2), dims, at);
+        nir_def *at[4];
+        position(2, at);
         for (unsigned i = 0; i < 4; ++i) {
             PointerRef p = args[4].ptr;
             p.byte_offset = nir_iadd_imm(&b, p.byte_offset ? p.byte_offset : nir_imm_int(&b, 0), i * 4);
