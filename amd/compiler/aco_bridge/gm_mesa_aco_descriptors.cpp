@@ -82,6 +82,7 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
                uses_stage_table = true;
                break;
             case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_bindless_image_store:
             case nir_intrinsic_bindless_image_size:
             case nir_intrinsic_bindless_image_samples:
@@ -212,7 +213,8 @@ lower_divergent_descriptor_slots(nir_shader *nir)
       return slot;
    };
    auto is_image_access = [](nir_intrinsic_op op) {
-      return op == nir_intrinsic_bindless_image_load || op == nir_intrinsic_bindless_image_store ||
+      return op == nir_intrinsic_bindless_image_load || op == nir_intrinsic_bindless_image_sparse_load ||
+             op == nir_intrinsic_bindless_image_store ||
              op == nir_intrinsic_bindless_image_size || op == nir_intrinsic_bindless_image_samples ||
              op == nir_intrinsic_bindless_image_atomic ||
              op == nir_intrinsic_bindless_image_atomic_swap;
@@ -435,6 +437,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                } else if (instr->type == nir_instr_type_intrinsic) {
                   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                   if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
+                      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load ||
                       intr->intrinsic == nir_intrinsic_bindless_image_store ||
                       intr->intrinsic == nir_intrinsic_bindless_image_size ||
                       intr->intrinsic == nir_intrinsic_bindless_image_samples ||
@@ -603,6 +606,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
             }
 
             if (op == nir_intrinsic_bindless_image_load ||
+                op == nir_intrinsic_bindless_image_sparse_load ||
                 op == nir_intrinsic_bindless_image_store ||
                 op == nir_intrinsic_bindless_image_size ||
                 op == nir_intrinsic_bindless_image_samples ||

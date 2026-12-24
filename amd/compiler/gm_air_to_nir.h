@@ -388,6 +388,8 @@ struct GmAirReflectionMeta {
     uint32_t patch_control_points = 0;
     bool is_tile_shader = false;
     uint32_t imageblock_stride = 0;
+    /* The stage table holds, per [[threadgroup(N)]], the bytes the lower indices take. */
+    bool dynamic_threadgroup_table = false;
     // Hardware Ray Tracing reflection metadata
     bool uses_rt = false;
     uint32_t ray_query_count = 0;

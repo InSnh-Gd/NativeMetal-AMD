@@ -687,6 +687,86 @@ lower_ngg_cull_abi_intrinsics(nir_shader *nir,
    return any_lowered;
 }
 
+/* Moves an instruction chain above a loop. Only ALU math and constants move; anything else has to
+ * be outside the loop already. */
+bool
+hoist_above_loop(nir_def *def, const nir_loop *loop, nir_cursor cursor)
+{
+   nir_instr *instr = nir_def_instr(def);
+   const nir_cf_node *node = &instr->block->cf_node;
+   while (node && node != &loop->cf_node)
+      node = node->parent;
+   if (!node)
+      return true;
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!hoist_above_loop(alu->src[i].src.ssa, loop, cursor))
+            return false;
+      }
+   } else if (instr->type != nir_instr_type_load_const && instr->type != nir_instr_type_undef) {
+      return false;
+   }
+   nir_instr_move(cursor, instr);
+   return true;
+}
+
+/*
+ * A LOD query reads its quad neighbours' coordinate registers, even those of lanes that already left
+ * a divergent descriptor loop. Compute the coordinates before the loop and use them again after it,
+ * so no result inside the loop can be given their registers.
+ */
+void
+keep_lod_query_coords_live(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_convert_to_lcssa, true, true);
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_divergence);
+      std::vector<nir_tex_instr *> queries;
+      nir_foreach_block (block, impl) {
+         if (!block->divergent)
+            continue;
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == nir_texop_lod &&
+                nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_coord) >= 0)
+               queries.push_back(nir_instr_as_tex(instr));
+         }
+      }
+      bool progress = false;
+      for (nir_tex_instr *tex : queries) {
+         nir_cf_node *node = tex->instr.block->cf_node.parent;
+         while (node->type != nir_cf_node_loop && node->type != nir_cf_node_function)
+            node = node->parent;
+         if (node->type != nir_cf_node_loop)
+            continue;
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+         if (!hoist_above_loop(coord, loop, nir_before_cf_node(node)))
+            continue;
+         nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+         nir_foreach_phi (phi, after) {
+            bool from_query = false;
+            nir_foreach_phi_src (src, phi)
+               from_query |= src->src.ssa == &tex->def;
+            if (!from_query)
+               continue;
+            nir_builder b = nir_builder_at(nir_after_phis(after));
+            /* Flips nothing (an even number is never one), yet uses the coordinates here. The result
+             * takes part too, so that two loops cannot share one use of them. */
+            nir_def *bits = nir_u2u32(&b, nir_channel(&b, &phi->def, 0));
+            for (unsigned i = 0; i < coord->num_components; ++i)
+               bits = nir_ior(&b, bits, nir_u2u32(&b, nir_channel(&b, coord, i)));
+            nir_def *never = nir_ieq_imm(&b, nir_ishl_imm(&b, bits, 1), 1);
+            nir_def *kept = nir_ixor(&b, &phi->def, nir_b2iN(&b, never, phi->def.bit_size));
+            nir_def_rewrite_uses_after(&phi->def, kept);
+            progress = true;
+            break;
+         }
+      }
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+}
+
 void
 run_gfx12_common_nir_backend_passes(nir_shader *nir,
                                     const struct radeon_info *rad_info,
@@ -718,6 +798,8 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    tex_coord_opts.fix_derivs_in_divergent_cf = nir->info.stage == MESA_SHADER_FRAGMENT;
    tex_coord_opts.max_wqm_vgprs = 64;
    NIR_PASS(_, nir, ac_nir_lower_tex_coords, &tex_coord_opts);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      keep_lod_query_coords_live(nir);
 
    ac_nir_lower_image_tex_options img_tex_opts = {};
    img_tex_opts.gfx_level = rad_info->gfx_level;
