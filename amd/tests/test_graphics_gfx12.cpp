@@ -968,6 +968,38 @@ test_sample_positions_and_order(const struct radeon_info &rad, const nir_shader_
       GM_CHECK(exp != std::string::npos && exp > store && d.find("s_wait_storecnt", store) < exp,
                "the writes complete before the export that ends the section");
    }
+   /* A color input reads its descriptor from the reserved area of the stage table; a slot without a
+    * place in the table reads none. */
+   for (uint32_t slot : {gm::air::kGmFbFetchSlotBase, gm::air::kGmFbFetchSlotBase + 7u, 300u}) {
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "color_input_fs");
+      struct _nir_vulkan_resource_index_indices ri = {};
+      nir_def *handle = _nir_build_vulkan_resource_index(
+         &fb, 1, 32, nir_imm_int(&fb, static_cast<int>(slot)), ri);
+      nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 3u);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      tex->src[1] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_f2i32(&fb, nir_channels(&fb, nir_load_frag_coord(&fb), 0x3)));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&fb, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&fb, &tex->instr);
+      emit_store_out(fb, &tex->def, 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      nir_shader *vs = simple_vs();
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vs, fb.shader, &rad, opts);
+      ralloc_free(vs);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      const bool bound = slot != 300u;
+      const char *where = slot == gm::air::kGmFbFetchSlotBase ? "0x1d00" : "0x1de0"; /* 7424 and 7648 of 8192 */
+      GM_CHECK(contains(pipe.fs.disasm, "s_load_dwordx8") == bound, "descriptor load");
+      GM_CHECK(!bound || contains(pipe.fs.disasm, where), "descriptor offset inside the table");
+   }
    return true;
 }
 

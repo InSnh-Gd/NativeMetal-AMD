@@ -1204,8 +1204,13 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 uint32_t nc = 4, bs = 32;
                 bool fp = true;
                 get_vec_info(tid, nc, bs, fp);
-                const uint32_t rt_idx = arg.location_index & 7u;
-                const uint32_t fb_slot = 192u + arg.location_index;
+                uint32_t rt_idx = arg.location_index;
+                if (entry_.stage != AirStage::Fragment ||
+                    (arg.location_index_global_val_id != UINT32_MAX &&
+                     !eval_static_global_u32(arg.location_index_global_val_id, rt_idx)) || rt_idx > 7u) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "[[color(n)]] input without a color target 0 to 7");
+                }
+                const uint32_t fb_slot = kGmFbFetchSlotBase + rt_idx;
                 meta_.fb_fetch_mask |= (1u << rt_idx);
                 record_binding(GM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
                 nir_def *fc = nir_load_frag_coord(&b_);
