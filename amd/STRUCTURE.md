@@ -78,7 +78,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | Unit | Responsibilities |
 | --- | --- |
 | `meta_compute/gm_nir_meta_internal.h` | Shared Stage-Table slot handle, SSBO helper, and workgroup/subgroup shared-memory barrier builders. |
-| `meta_compute/gm_nir_meta_blit.cpp` | Vectorized `buffer_copy`, `buffer_fill`, `buf_to_tex2d`, `tex2d_to_buf`, and `tex2d_copy` compute meta shaders. |
+| `meta_compute/gm_nir_meta_blit.cpp` | Vectorized `buffer_copy`, `buffer_fill`, and generic `image_copy` compute meta shaders. |
 | `meta_compute/gm_nir_meta_mtl4.cpp` | Metal 4 `mtl4_indirect_threads` (24B -> 12B) and `arg_summary` canonical `nir_builder` shaders. |
 | `meta_compute/gm_nir_meta_ai_fx.cpp` | GFX12 Wave32 16x16x16 WMMA `mlx_gemm_wmma` (FP16/BF16/INT8/UINT8/FP8 E4M3/FP8 E5M2, NN/NT/TN/TT, bias+ReLU), `mlfg_wmma_block`, `spatial_denoise`, `temporal_denoise`, and `mps_conv2d_wmma`. |
 | `meta_compute/gm_nir_meta_icb.cpp` | Class A pure `nir_builder` GPU ICB PM4 expanders (`icb_expand_compute` 56-dw / `icb_expand_draw` 96-dw, `PARTIAL_TG_EN=0`, multi-dw `NOP` fail-closed slots, IB chain tail). |
