@@ -281,6 +281,9 @@ struct GmGfxIoLinkInfo {
    bool fs_writes_stencil = false;
    bool fs_writes_sample_mask = false;
    bool fs_early_z = false;
+   bool fs_writes_memory = false;
+   bool fs_ordered = false;            /* raster order groups: overlapping fragments run in order */
+   bool fs_ordered_per_sample = false; /* the order holds per sample instead of per pixel */
    bool fs_dual_src_blend = false;
    bool fs_alpha_to_coverage = false;
 
@@ -437,6 +440,8 @@ struct GmMeshCompileOptions {
    };
    uint32_t raster_sample_count = 1;
    bool sample_shading = false;
+   bool alpha_to_coverage = false;
+   bool alpha_to_one = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool ms_wave32 = false;
@@ -472,6 +477,8 @@ struct GmTessCompileOptions {
    };
    uint32_t raster_sample_count = 1;
    bool sample_shading = false;
+   bool alpha_to_coverage = false;
+   bool alpha_to_one = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */

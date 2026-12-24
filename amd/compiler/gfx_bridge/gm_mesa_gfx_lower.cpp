@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
 #include "gm_mesa_gfx_internal.h"
+#include "../gm_air_to_nir.h"
 
 #include "nir_format_convert.h"
 
@@ -972,6 +973,21 @@ gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
 
 namespace gm::gfx_detail {
 
+nir_def *
+load_sample_position(nir_builder &b, nir_def *sample_index)
+{
+   struct _nir_vulkan_resource_index_indices ri = {};
+   nir_def *table = _nir_build_vulkan_resource_index(
+       &b, 1, 32, nir_imm_int(&b, gm::air::kGmStageTableSlot), ri);
+   struct _nir_load_ubo_indices li = {};
+   li.align_mul = 8;
+   li.range_base = gm::air::kGmStageTableSamplePositionsBase;
+   li.range = 8u * 8u;
+   return _nir_build_load_ubo(&b, 2, 32, table,
+                              nir_iadd_imm(&b, nir_imul_imm(&b, sample_index, 8),
+                                           gm::air::kGmStageTableSamplePositionsBase), li);
+}
+
 bool
 lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
                                    const GmGfxCompileOptions &opts,
@@ -980,26 +996,8 @@ lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
    if (opts.raster_sample_count <= 1u)
       return true;
 
-   struct SamplePos {
-      float x;
-      float y;
-   };
-   static constexpr SamplePos kPos2x[2] = {
-       {0.25f, 0.25f}, {-0.25f, -0.25f},
-   };
-   static constexpr SamplePos kPos4x[4] = {
-       {-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f},
-   };
-   static constexpr SamplePos kPos8x[8] = {
-       {0.0625f, -0.1875f},  {-0.0625f, 0.1875f}, {0.3125f, 0.0625f},  {-0.1875f, -0.3125f},
-       {-0.3125f, 0.3125f},  {-0.4375f, -0.0625f},{0.1875f, 0.4375f},  {0.4375f, -0.4375f},
-   };
-
-   const SamplePos *table = nullptr;
    const uint32_t sc = opts.raster_sample_count;
-   if (sc == 2u) table = kPos2x;
-   else if (sc == 4u) table = kPos4x;
-   else if (sc == 8u) table = kPos8x;
+   const bool valid_count = sc == 2u || sc == 4u || sc == 8u;
 
    nir_foreach_function_impl (impl, fs_nir) {
       bool changed = false;
@@ -1018,7 +1016,7 @@ lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
             }
             if (current_sample)
                continue;
-            if (!table) {
+            if (!valid_count) {
                out_err = "UNSUPPORTED(pull_model: unsupported MSAA sample count " +
                          std::to_string(sc) + ")";
                return false;
@@ -1027,23 +1025,9 @@ lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
             nir_def *idx = intr->src[0].ssa ? intr->src[0].ssa : nir_imm_int(&b, 0);
             if (idx->bit_size != 32u)
                idx = nir_u2u32(&b, idx);
-            nir_def *offset = nullptr;
-            if (nir_src_is_const(nir_src_for_ssa(idx))) {
-               const uint32_t cidx = std::min<uint32_t>(
-                   static_cast<uint32_t>(nir_src_as_uint(nir_src_for_ssa(idx))), sc - 1u);
-               offset = nir_vec2(&b, nir_imm_float(&b, table[cidx].x),
-                                 nir_imm_float(&b, table[cidx].y));
-            } else {
-               nir_def *clamped = nir_umin(&b, idx, nir_imm_int(&b, static_cast<int>(sc - 1u)));
-               nir_def *acc_x = nir_imm_float(&b, table[sc - 1u].x);
-               nir_def *acc_y = nir_imm_float(&b, table[sc - 1u].y);
-               for (int k = static_cast<int>(sc) - 2; k >= 0; --k) {
-                  nir_def *eq = nir_ieq_imm(&b, clamped, k);
-                  acc_x = nir_bcsel(&b, eq, nir_imm_float(&b, table[k].x), acc_x);
-                  acc_y = nir_bcsel(&b, eq, nir_imm_float(&b, table[k].y), acc_y);
-               }
-               offset = nir_vec2(&b, acc_x, acc_y);
-            }
+            idx = nir_umin(&b, idx, nir_imm_int(&b, static_cast<int>(sc - 1u)));
+            /* The pass chooses the positions, so they come from the stage table. */
+            nir_def *offset = nir_fadd_imm(&b, load_sample_position(b, idx), -0.5f);
             struct _nir_load_barycentric_at_offset_indices oidx = {};
             oidx.interp_mode = nir_intrinsic_interp_mode(intr);
             nir_def *rep = _nir_build_load_barycentric_at_offset(&b, 32, offset, oidx);
@@ -1264,6 +1248,8 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       for (uint32_t i = 0; i < kGmGfx12MaxColorTargets; ++i) {
          color_mask_32 |= (static_cast<uint32_t>(opts.color_write_masks[i] & 0xFu) << (i * 4u));
       }
+
+      insert_raster_order_section(fs_nir, opts.sample_shading);
 
       ac_nir_lower_ps_early_options early_opts = {};
       early_opts.msaa_disabled = (opts.raster_sample_count <= 1u);

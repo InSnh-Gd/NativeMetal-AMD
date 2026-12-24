@@ -409,6 +409,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.location_index_global_val_id = gvid;
                 ++i;
             }
+        } else if (key == "air.raster_order_group") {
+            arg.raster_order_group = true;
+            uint32_t gvid = UINT32_MAX;
+            if (i < node.operands.size() &&
+                (md_is_uint(mod, node.operands[i], v) || md_is_global(mod, node.operands[i], gvid)))
+                ++i;
         } else if (key == "air.location_index") {
             uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {

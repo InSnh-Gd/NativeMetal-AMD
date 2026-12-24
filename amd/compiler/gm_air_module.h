@@ -317,6 +317,7 @@ struct AirArgMeta {
     uint32_t type_align = 0;
     uint32_t buffer_size = 0;
     bool unused = false;
+    bool raster_order_group = false; // the group number is not kept: all groups share one section
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
     bool centroid_interp = false;

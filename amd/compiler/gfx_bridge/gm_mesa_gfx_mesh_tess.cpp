@@ -57,11 +57,15 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
       return false;
    }
 
+   insert_raster_order_section(fs_nir, gfx_opts.sample_shading);
+
    ac_nir_lower_ps_early_options early_opts = {};
    early_opts.msaa_disabled = (gfx_opts.raster_sample_count <= 1u);
    early_opts.vrs_disabled = true;
    early_opts.custom_sample_locations_disabled = true;
    early_opts.sample_shading = gfx_opts.sample_shading;
+   early_opts.alpha_to_one = gfx_opts.alpha_to_one;
+   early_opts.keep_alpha_for_mrtz = gfx_opts.alpha_to_coverage;
    early_opts.alpha_func = COMPARE_FUNC_ALWAYS;
    early_opts.color_mask = color_mask_32;
    NIR_PASS(_, fs_nir, ac_nir_lower_ps_early, &early_opts);
@@ -102,6 +106,11 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
    late_opts.bc_optimize_for_linear =
        (spi_ps_ena & S_02865C_LINEAR_CENTER_ENA(1)) && (spi_ps_ena & S_02865C_LINEAR_CENTROID_ENA(1));
    late_opts.uses_discard = io_link.fs_uses_discard;
+   late_opts.alpha_to_coverage_via_mrtz =
+       io_link.fs_alpha_to_coverage &&
+       (io_link.fs_writes_depth || io_link.fs_writes_stencil || io_link.fs_writes_sample_mask);
+   late_opts.dual_src_blend = io_link.fs_dual_src_blend;
+   late_opts.alpha_to_one = gfx_opts.alpha_to_one;
    late_opts.spi_shader_col_format = spi_col_fmt;
    late_opts.color_is_int8 = color_is_int8;
    late_opts.color_is_int10 = color_is_int10;
@@ -330,6 +339,8 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    std::memcpy(gfx_opts.color_write_masks, opts.color_write_masks, sizeof(opts.color_write_masks));
    gfx_opts.raster_sample_count = opts.raster_sample_count;
    gfx_opts.sample_shading = opts.sample_shading;
+   gfx_opts.alpha_to_coverage = opts.alpha_to_coverage;
+   gfx_opts.alpha_to_one = opts.alpha_to_one;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;
@@ -544,6 +555,8 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    std::memcpy(gfx_opts.color_write_masks, opts.color_write_masks, sizeof(opts.color_write_masks));
    gfx_opts.raster_sample_count = opts.raster_sample_count;
    gfx_opts.sample_shading = opts.sample_shading;
+   gfx_opts.alpha_to_coverage = opts.alpha_to_coverage;
+   gfx_opts.alpha_to_one = opts.alpha_to_one;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;

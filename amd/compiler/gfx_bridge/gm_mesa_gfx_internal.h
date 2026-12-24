@@ -121,6 +121,10 @@ lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
                                    const GmGfxCompileOptions &opts,
                                    std::string &out_err);
 
+/* Opens the ordered section of a fragment shader that uses raster order groups. */
+void
+insert_raster_order_section(nir_shader *fs_nir, bool sample_shading);
+
 void
 lower_fs_provoking_vtx_arg(nir_shader *fs_nir, const gm_gfx12_fs_args &fs_args);
 

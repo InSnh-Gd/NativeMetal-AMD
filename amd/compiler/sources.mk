@@ -42,6 +42,7 @@ ACO_BRIDGE_SRCS := \
 
 GFX_BRIDGE_SRCS := \
 	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_abi_io.cpp \
+	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_ordered.cpp \
 	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_lower.cpp \
 	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_mesh_tess.cpp \
 	$(COMPILER_DIR)/gfx_bridge/gm_mesa_gfx_parts.cpp

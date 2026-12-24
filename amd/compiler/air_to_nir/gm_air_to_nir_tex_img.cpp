@@ -604,6 +604,26 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
+            // A texture instruction may be merged with, or moved across, the shader's own writes. A
+            // texture the shader can write is therefore read with an image load. Cube reads stay on the
+            // sampler path, which selects the face; sparse reads need its residency status.
+            if (opts_.bindless && !feedback && (rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u &&
+                dim != GLSL_SAMPLER_DIM_CUBE) {
+                const bool one_sample = is_ms && opts_.single_sample;
+                nir_def *zero = nir_imm_int(&b_, 0);
+                nir_def *sel = extra->num_components > 1u ? nir_channel(&b_, extra, 0) : extra;
+                struct _nir_bindless_image_load_indices li{};
+                li.image_dim = one_sample ? GLSL_SAMPLER_DIM_2D : dim;
+                li.image_array = is_array;
+                li.format = PIPE_FORMAT_NONE;
+                li.dest_type = dest_alu;
+                const bool has_lod = !is_ms && dim != GLSL_SAMPLER_DIM_BUF;
+                return unpack_result(_nir_build_bindless_image_load(
+                    &b_, 4, bits, make_tex_bindless_handle(rtex_ptr),
+                    resize_vec(resize_vec(coord, ccomps), 4), is_ms && !one_sample ? sel : zero,
+                    has_lod ? sel : zero, li));
+            }
+
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
