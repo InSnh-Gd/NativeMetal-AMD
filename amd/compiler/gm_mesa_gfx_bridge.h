@@ -60,6 +60,8 @@ enum GmVertexStepFunction : uint8_t {
    GM_VERTEX_STEP_CONSTANT = 0,
    GM_VERTEX_STEP_PER_VERTEX = 1,
    GM_VERTEX_STEP_PER_INSTANCE = 2,
+   GM_VERTEX_STEP_PER_PATCH = 3,
+   GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT = 4,
 };
 
 enum GmVertexFormat : uint8_t {
@@ -534,8 +536,32 @@ struct GmTessCtrlUserSgprLayout {
    static constexpr uint32_t kTcsOffchipLayout = 8u;         /* HS_8    (1 SGPR,  u32) */
    static constexpr uint32_t kPatchBase = 9u;                /* HS_9    (1 SGPR,  u32) */
    static constexpr uint32_t kFactorStrideBytes = 10u;       /* HS_10   (1 SGPR,  u32) */
-   static constexpr uint32_t kNumUserSgprs = 11u;            /* HS_0..HS_10 */
+   static constexpr uint32_t kBaseVertexSink = 11u;          /* HS_11   (CP write on indirect draws; unused) */
+   static constexpr uint32_t kBaseInstance = 12u;            /* HS_12   (1 SGPR,  u32) */
+   static constexpr uint32_t kFetchTableVa = 13u;            /* HS_13..14 (2 SGPRs, u64) */
+   static constexpr uint32_t kNumUserSgprs = 15u;            /* HS_0..HS_14 */
 };
+
+/*
+ * Per-draw table the hull shader reads control points and per-patch data from:
+ * bytes 0..7 hold the control point index buffer VA, then one 16 byte entry per
+ * vertex buffer binding at 16 + binding * 16: u64 VA, u32 length, u32 stride.
+ */
+inline constexpr uint32_t kGmTessFetchTableBytes = 16u + kGmGfx12MaxVertexBuffers * 16u;
+
+/* Tessellation patches per group so that the patch data fits one off-chip block. */
+inline constexpr uint32_t gm_tess_patches_per_offchip_block(uint32_t patches,
+                                                            uint32_t control_points,
+                                                            uint32_t per_vertex_slots,
+                                                            uint32_t per_patch_slots,
+                                                            uint32_t block_bytes)
+{
+   while (patches &&
+          per_vertex_slots * ((patches * control_points * 16u + 255u) & ~255u) +
+              per_patch_slots * ((patches * 16u + 255u) & ~255u) > block_bytes)
+      --patches;
+   return patches;
+}
 
 struct GmTessCtrlPassthroughOptions {
    uint32_t patch_type = 1u;              /* 1 = Tri (8B half factors), 2 = Quad (12B half factors) */
@@ -547,7 +573,24 @@ struct GmTessCtrlPassthroughOptions {
    uint8_t  patch_index_bytes = 2u;       /* 2 (UInt16) or 4 (UInt32) when has_patch_index_buf */
    bool     record_asm = true;
    bool     record_ir = false;
+   /* Attributes the post-tessellation vertex function reads, by [[attribute(n)]]:
+    * per control point (patch_control_point<T>) and per patch. The hull shader
+    * fetches them through the vertex descriptor and hands them on. */
+   const GmVertexDescriptor *vertex_descriptor = nullptr;
+   uint32_t per_vertex_mask = 0u;
+   uint32_t per_patch_mask = 0u;
+   uint8_t  control_point_index_bytes = 0u; /* 0, 2 or 4 */
+   /* The per-patch slot gm_mesa_lower_tes_instance_id() returned, or -1. */
+   int      instance_id_patch_slot = -1;
 };
+
+/*
+ * The tessellator hands a post-tessellation vertex shader no instance id. Rewrite
+ * [[instance_id]] and [[base_instance]] to read a per-patch value that the hull
+ * shader writes, in the first patch slot above the shader's own. Returns that slot,
+ * -1 if the shader reads neither, -2 if no slot is free. Call before compiling.
+ */
+int gm_mesa_lower_tes_instance_id(nir_shader *tes_nir);
 
 /*
  * Compile a pure nir_builder GFX12 merged LS+HS (MESA_SHADER_TESS_CTRL) passthrough

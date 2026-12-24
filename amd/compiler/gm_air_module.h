@@ -334,6 +334,8 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    /* patch_control_point<T>: [[attribute(n)]] of each member T's accessor returns, in order. */
+    std::vector<uint32_t> control_point_locations;
 };
 
 enum class AirOutputKind : uint8_t {

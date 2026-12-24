@@ -513,6 +513,52 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    return pipe;
 }
 
+int
+gm_mesa_lower_tes_instance_id(nir_shader *tes_nir)
+{
+   std::vector<nir_intrinsic_instr *> loads;
+   nir_shader_gather_info(tes_nir, nir_shader_get_entrypoint(tes_nir));
+   nir_foreach_function_impl (impl, tes_nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_instance_id ||
+                intr->intrinsic == nir_intrinsic_load_base_instance)
+               loads.push_back(intr);
+         }
+      }
+   }
+   if (loads.empty())
+      return -1;
+   const unsigned slot = util_last_bit(tes_nir->info.patch_inputs_read);
+   if (slot >= 32u)
+      return -2;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(tes_nir);
+   nir_builder b = nir_builder_create(impl);
+   for (nir_intrinsic_instr *intr : loads) {
+      b.cursor = nir_before_instr(&intr->instr);
+      struct _nir_load_input_indices in = {};
+      in.base = static_cast<int>(slot);
+      in.range = 1;
+      in.dest_type = nir_type_uint32;
+      in.io_semantics.location = VARYING_SLOT_PATCH0 + slot;
+      in.io_semantics.num_slots = 1;
+      nir_def *ids = _nir_build_load_input(&b, 2, 32, nir_imm_int(&b, 0), in);
+      /* Metal's [[instance_id]] includes base_instance. */
+      nir_def *value = intr->intrinsic == nir_intrinsic_load_instance_id
+                          ? nir_iadd(&b, nir_channel(&b, ids, 0), nir_channel(&b, ids, 1))
+                          : nir_channel(&b, ids, 1);
+      nir_def_rewrite_uses(&intr->def, value);
+      nir_instr_remove(&intr->instr);
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   tes_nir->info.patch_inputs_read |= 1u << slot;
+   return static_cast<int>(slot);
+}
+
 GmGfxCompiledPipeline
 gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
                                 nir_shader *fs_nir,
@@ -540,6 +586,24 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
 
    gm_mesa_cleanup_air_nir(tes_nir);
    nir_validate_shader(tes_nir, "gm_mesa_compile_tess_eval_gfx12: entry");
+
+   /* No SGPR or VGPR carries these here: compiled as they are they would read
+    * whatever the first argument holds. */
+   nir_foreach_function_impl (impl, tes_nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_instance_id || op == nir_intrinsic_load_base_instance ||
+                op == nir_intrinsic_load_vertex_id || op == nir_intrinsic_load_base_vertex) {
+               pipe.error = std::string("post-tessellation vertex shader reads an unavailable input: ") +
+                            nir_intrinsic_infos[op].name;
+               return pipe;
+            }
+         }
+      }
+   }
 
    GmGfxCompileOptions gfx_opts;
    gfx_opts.family = opts.family;
@@ -652,7 +716,8 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    const uint32_t total_params = std::max(1u, pipe.io_link.vs_out_count);
    const uint32_t attr_stride =
        align_up_u32(opts.num_tess_patches * opts.patch_control_points * 16u, 256u);
-   const uint32_t num_vtx_attrs = static_cast<uint32_t>(__builtin_popcountll(tes_nir->info.inputs_read));
+   /* Slots are addressed by [[attribute(n)]], as the hull shader writes them. */
+   const uint32_t num_vtx_attrs = util_last_bit64(tes_nir->info.inputs_read >> VARYING_SLOT_VAR0);
    const uint32_t patch_data_off = num_vtx_attrs * attr_stride;
 
    nir_foreach_function_impl (impl, tes_nir) {
@@ -811,6 +876,8 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    struct ac_arg tess_factor_scale_bits = {};
    struct ac_arg patch_base = {};
    struct ac_arg factor_stride_bytes = {};
+   struct ac_arg base_instance = {};
+   struct ac_arg fetch_table_va = {};
 
    /* Merged GFX12 LS+HS system SGPRs s[0..7] (matches Mesa radv_shader_args.c):
     * s[0:1] = SPI_SHADER_PGM_LO_HS/HI_HS (ring_offsets), s[2..7] = 6 HW system SGPRs. */
@@ -822,7 +889,7 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
 
-   /* User-Data SGPRs SPI_SHADER_USER_DATA_HS_0..10 (s[8..18]). */
+   /* User-Data SGPRs SPI_SHADER_USER_DATA_HS_0..14 (s[8..22]). */
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &ring_offsets);
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &tess_factor_va);
    ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &patch_index_va);
@@ -831,6 +898,9 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &ac.tcs_offchip_layout);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &patch_base);
    ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &factor_stride_bytes);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, nullptr);
+   ac_add_arg(&ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &base_instance);
+   ac_add_arg(&ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &fetch_table_va);
 
    /* Merged GFX12 LS+HS hardware VGPRs: TCS first (v0, v1), then VS/LS (v2, v3). */
    ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.tcs_patch_id);
@@ -838,12 +908,54 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.vertex_id);
    ac_add_arg(&ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &ac.instance_id);
 
-   /* 1. Build paired LS (MESA_SHADER_VERTEX). Empty unless per-instance factors need instance_id. */
+   /* What the post-tessellation vertex function reads, and where it comes from. */
+   const uint32_t fetch_mask = opts.per_vertex_mask | opts.per_patch_mask;
+   const GmVertexAttribute *fetch_attr[32] = {};
+   const bool passes_instance = opts.instance_id_patch_slot >= 0;
+   if (opts.instance_id_patch_slot >= 32 ||
+       (passes_instance && (opts.per_patch_mask & (1u << opts.instance_id_patch_slot)))) {
+      res.error = "instance_id_patch_slot overlaps a fetched attribute";
+      return res;
+   }
+   const uint32_t patch_mask =
+      opts.per_patch_mask | (passes_instance ? 1u << opts.instance_id_patch_slot : 0u);
+   bool needs_instance = opts.factor_per_instance || passes_instance;
+   if (fetch_mask && !opts.vertex_descriptor) {
+      res.error = "post-tessellation [[stage_in]] requires a vertex descriptor";
+      return res;
+   }
+   for (uint32_t loc = 0; loc < 32u; ++loc) {
+      if (!(fetch_mask & (1u << loc)))
+         continue;
+      for (const auto &a : opts.vertex_descriptor->attributes) {
+         if (a.attribute_index == loc)
+            fetch_attr[loc] = &a;
+      }
+      const GmVertexAttribute *a = fetch_attr[loc];
+      if (!a || a->format == GM_VTX_FMT_INVALID || a->buffer_index >= kGmGfx12MaxVertexBuffers) {
+         res.error = "vertex descriptor lacks attribute(" + std::to_string(loc) + ")";
+         return res;
+      }
+      const GmVertexStepFunction step = opts.vertex_descriptor->layouts[a->buffer_index].step_function;
+      const bool per_vertex = (opts.per_vertex_mask & (1u << loc)) != 0u;
+      if (per_vertex != (step == GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT) ||
+          step == GM_VERTEX_STEP_PER_VERTEX) {
+         res.error = "attribute(" + std::to_string(loc) + ") has a step function that does not match "
+                     "its use (control point inputs need PerPatchControlPoint)";
+         return res;
+      }
+      needs_instance |= step == GM_VERTEX_STEP_PER_INSTANCE;
+   }
+   const uint32_t attr_stride =
+      align_up_u32(opts.tcs_num_patches * opts.control_point_count * 16u, 256u);
+   const uint32_t patch_data_off = util_last_bit(opts.per_vertex_mask) * attr_stride;
+
+   /* 1. Build paired LS (MESA_SHADER_VERTEX). Empty unless the HS needs instance_id. */
    nir_builder ls_b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts,
                                                      "gm_tess_passthrough_ls");
    nir_shader *ls_nir = ls_b.shader;
    ls_nir->info.internal = true;
-   if (opts.factor_per_instance) {
+   if (needs_instance) {
       nir_def *inst_id = nir_load_instance_id(&ls_b);
       struct _nir_store_output_indices oi = {};
       oi.base = 0;
@@ -871,7 +983,7 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *inv_id = nir_load_invocation_id(&b);
    nir_def *inst_id = nullptr;
-   if (opts.factor_per_instance) {
+   if (needs_instance) {
       struct _nir_load_per_vertex_input_indices ii = {};
       ii.base = 0;
       ii.range = 1;
@@ -884,26 +996,116 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
       hs_nir->num_inputs = 1;
    }
 
+   const auto ro_acc = static_cast<enum gl_access_qualifier>(
+       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *global_patch = nir_iadd(&b, nir_load_primitive_id(&b),
+                                    ac_nir_load_arg(&b, &ac, patch_base));
+   nir_def *eff_patch = global_patch;
+   if (opts.has_patch_index_buf) {
+      nir_def *pidx_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, patch_index_va));
+      nir_def *pidx_off = nir_imul_imm(&b, nir_u2u64(&b, global_patch), opts.patch_index_bytes);
+      nir_def *pidx_addr = nir_iadd(&b, pidx_va, pidx_off);
+      if (opts.patch_index_bytes == 2u) {
+         nir_def *idx16 = nir_load_global(&b, 1, 16, pidx_addr, .access = ro_acc, .align_mul = 2);
+         eff_patch = nir_u2u32(&b, idx16);
+      } else {
+         eff_patch = nir_load_global(&b, 1, 32, pidx_addr, .access = ro_acc, .align_mul = 4);
+      }
+   }
+
+   /* One attribute of the fetch table's vertex buffers, at element `index`. */
+   auto fetch = [&](const GmVertexAttribute &a, nir_def *index) -> nir_def * {
+      nir_def *entry = nir_iadd_imm(&b, nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, fetch_table_va)),
+                                    16u + a.buffer_index * 16u);
+      nir_def *e = nir_load_global(&b, 4, 32, entry, .access = ro_acc, .align_mul = 16);
+      nir_def *off = nir_iadd_imm(&b, nir_imul(&b, nir_u2u64(&b, index),
+                                               nir_u2u64(&b, nir_channel(&b, e, 3))),
+                                  a.offset);
+      return gm::gfx_detail::emit_bounded_vertex_fetch(b, a.format, nir_pack_64_2x32(&b, nir_trim_vector(&b, e, 2)),
+                                                       nir_channel(&b, e, 2), off);
+   };
+
+   if (opts.per_vertex_mask) {
+      nir_def *cp = nir_iadd(&b, nir_imul_imm(&b, eff_patch, opts.control_point_count), inv_id);
+      if (opts.control_point_index_bytes) {
+         nir_def *table = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, fetch_table_va));
+         nir_def *base = nir_pack_64_2x32(&b, nir_load_global(&b, 2, 32, table, .access = ro_acc, .align_mul = 16));
+         nir_def *addr = nir_iadd(&b, base, nir_imul_imm(&b, nir_u2u64(&b, cp), opts.control_point_index_bytes));
+         const unsigned bits = opts.control_point_index_bytes * 8u;
+         cp = nir_u2u32(&b, nir_load_global(&b, 1, bits, addr, .access = ro_acc,
+                                            .align_mul = opts.control_point_index_bytes));
+      }
+      for (uint32_t loc = 0; loc < 32u; ++loc) {
+         if (!(opts.per_vertex_mask & (1u << loc)))
+            continue;
+         nir_def *val = fetch(*fetch_attr[loc], cp);
+         if (!val) {
+            res.error = "unsupported vertex attribute format at attribute(" + std::to_string(loc) + ")";
+            ralloc_free(ls_nir);
+            ralloc_free(hs_nir);
+            return res;
+         }
+         struct _nir_store_per_vertex_output_indices so = {};
+         so.base = static_cast<int>(loc);
+         so.range = 1;
+         so.write_mask = 0xFu;
+         so.component = 0;
+         so.src_type = nir_type_uint32;
+         so.io_semantics.location = VARYING_SLOT_VAR0 + loc;
+         so.io_semantics.num_slots = 1;
+         _nir_build_store_per_vertex_output(&b, val, inv_id, zero, so);
+         hs_nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_VAR0 + loc);
+         hs_nir->info.tess.tcs_outputs_read_by_tes |= BITFIELD64_BIT(VARYING_SLOT_VAR0 + loc);
+      }
+   }
+
    nir_if *if_inv0 = nir_push_if(&b, nir_ieq_imm(&b, inv_id, 0));
    {
-      nir_def *patch_id = nir_load_primitive_id(&b);
-      nir_def *pbase = ac_nir_load_arg(&b, &ac, patch_base);
-      nir_def *global_patch = nir_iadd(&b, patch_id, pbase);
-
-      const auto ro_acc = static_cast<enum gl_access_qualifier>(
-          ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-
-      nir_def *eff_patch = global_patch;
-      if (opts.has_patch_index_buf) {
-         nir_def *pidx_va = nir_pack_64_2x32(&b, ac_nir_load_arg(&b, &ac, patch_index_va));
-         nir_def *pidx_off = nir_imul_imm(&b, nir_u2u64(&b, global_patch), opts.patch_index_bytes);
-         nir_def *pidx_addr = nir_iadd(&b, pidx_va, pidx_off);
-         if (opts.patch_index_bytes == 2u) {
-            nir_def *idx16 = nir_load_global(&b, 1, 16, pidx_addr, .access = ro_acc, .align_mul = 2);
-            eff_patch = nir_u2u32(&b, idx16);
-         } else {
-            eff_patch = nir_load_global(&b, 1, 32, pidx_addr, .access = ro_acc, .align_mul = 4);
+      for (uint32_t loc = 0; loc < 32u; ++loc) {
+         if (!(opts.per_patch_mask & (1u << loc)))
+            continue;
+         const GmVertexBufferLayout &layout =
+            opts.vertex_descriptor->layouts[fetch_attr[loc]->buffer_index];
+         nir_def *index = zero;
+         if (layout.step_function == GM_VERTEX_STEP_PER_PATCH) {
+            index = eff_patch;
+         } else if (layout.step_function == GM_VERTEX_STEP_PER_INSTANCE) {
+            index = ac_nir_load_arg(&b, &ac, base_instance);
+            if (layout.step_rate)
+               index = nir_iadd(&b, index, nir_udiv_imm(&b, inst_id, layout.step_rate));
          }
+         nir_def *val = fetch(*fetch_attr[loc], index);
+         if (!val) {
+            res.error = "unsupported vertex attribute format at attribute(" + std::to_string(loc) + ")";
+            ralloc_free(ls_nir);
+            ralloc_free(hs_nir);
+            return res;
+         }
+         struct _nir_store_output_indices so = {};
+         so.base = static_cast<int>(loc);
+         so.range = 1;
+         so.write_mask = 0xFu;
+         so.component = 0;
+         so.src_type = nir_type_uint32;
+         so.io_semantics.location = VARYING_SLOT_PATCH0 + loc;
+         so.io_semantics.num_slots = 1;
+         _nir_build_store_output(&b, val, zero, so);
+         hs_nir->info.patch_outputs_written |= 1u << loc;
+         hs_nir->info.tess.tcs_patch_outputs_read_by_tes |= 1u << loc;
+      }
+
+      if (passes_instance) {
+         const unsigned slot = static_cast<unsigned>(opts.instance_id_patch_slot);
+         struct _nir_store_output_indices so = {};
+         so.base = static_cast<int>(slot);
+         so.range = 1;
+         so.write_mask = 0x3u;
+         so.src_type = nir_type_uint32;
+         so.io_semantics.location = VARYING_SLOT_PATCH0 + slot;
+         so.io_semantics.num_slots = 1;
+         _nir_build_store_output(&b, nir_vec2(&b, inst_id, ac_nir_load_arg(&b, &ac, base_instance)),
+                                 zero, so);
+         hs_nir->info.patch_outputs_written |= 1u << slot;
       }
 
       nir_def *fstride = ac_nir_load_arg(&b, &ac, factor_stride_bytes);
@@ -985,15 +1187,19 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    }
    nir_pop_if(&b, if_inv0);
 
+   const uint64_t hs_pv_outputs = static_cast<uint64_t>(opts.per_vertex_mask) << VARYING_SLOT_VAR0;
    nir_shader_gather_info(hs_nir, nir_shader_get_entrypoint(hs_nir));
+   hs_nir->info.tess.tcs_outputs_read_by_tes = hs_pv_outputs;
+   hs_nir->info.tess.tcs_patch_outputs_read_by_tes = patch_mask;
 
    nir_tcs_info tcs_info = {};
    nir_gather_tcs_info(hs_nir, &tcs_info, prim_mode, TESS_SPACING_UNSPECIFIED);
 
    ac_nir_tess_io_info io_info = {};
-   ac_nir_get_tess_io_info(hs_nir, &tcs_info, 0ull, 0u, map_tes_io_driver_location, false, &io_info);
+   ac_nir_get_tess_io_info(hs_nir, &tcs_info, hs_pv_outputs, patch_mask,
+                           map_tes_io_driver_location, false, &io_info);
 
-   const uint64_t via_temp = opts.factor_per_instance ? BITFIELD64_BIT(VARYING_SLOT_VAR0) : 0ull;
+   const uint64_t via_temp = needs_instance ? BITFIELD64_BIT(VARYING_SLOT_VAR0) : 0ull;
    NIR_PASS(_, ls_nir, ac_nir_lower_ls_outputs_to_mem, map_tes_io_driver_location,
             rad_info->gfx_level, true, via_temp, 0ull);
    NIR_PASS(_, hs_nir, ac_nir_lower_hs_inputs_to_mem, map_tes_io_driver_location,
@@ -1029,8 +1235,10 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
                rep = nir_imm_false(&lb);
                break;
             case nir_intrinsic_load_tcs_mem_attrib_stride:
+               rep = nir_imm_int(&lb, static_cast<int>(attr_stride));
+               break;
             case nir_intrinsic_load_hs_out_patch_data_offset_amd:
-               rep = nir_imm_int(&lb, 0);
+               rep = nir_imm_int(&lb, static_cast<int>(patch_data_off));
                break;
             default:
                break;

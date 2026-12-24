@@ -1017,7 +1017,8 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                         return true;
                     }
-                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
+                        callee->name.find(".MTL_CONTROL_POINT_FN") != std::string::npos) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
