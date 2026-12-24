@@ -185,13 +185,14 @@ bool AirToNirLowerer::lower_icb_compute_intrinsic(const std::string &name,
         nir_def *idx = as_u32(args[4].ssa);
         nir_if *bguard = nir_push_if(
             &b_, nir_ult_imm(&b_, idx, static_cast<int>(kMaxBind)));
-        nir_def *off64 = args[3].ssa;
-        if (off64->bit_size == 32) off64 = nir_i2i64(&b_, off64);
-        else if (off64->bit_size != 64) off64 = nir_u2u64(&b_, as_u32(off64));
-        nir_def *eff_off = nir_bcsel(&b_, nir_ilt_imm(&b_, off64, 0),
-                                     nir_imm_int64(&b_, 0), off64);
-        nir_def *base_va = buf_va ? buf_va : nir_imm_int64(&b_, 0);
-        nir_def *va64 = nir_iadd(&b_, base_va, eff_off);
+        /* args[3] is the attribute stride, -1 for none; the pointer already
+         * carries the offset. Per-command strides are unsupported. */
+        nir_def *has_stride = nir_ine_imm(&b_, as_u32(args[3].ssa), -1);
+        store_u32(sva, kSlotOffFlags,
+                  nir_ior(&b_, load_u32(sva, kSlotOffFlags),
+                          nir_bcsel(&b_, has_stride, nir_imm_int(&b_, kSlotFlagInvalid),
+                                    nir_imm_int(&b_, 0))));
+        nir_def *va64 = buf_va ? buf_va : nir_imm_int64(&b_, 0);
         nir_def *vas_off = nir_iadd_imm(
             &b_, nir_ishl_imm(&b_, nir_u2u64(&b_, idx), 3),
             static_cast<int>(kSlotOffBufVas));
@@ -2069,6 +2070,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
         }
+
+        bool render_handled = false;
+        const bool render_ok = lower_icb_render_intrinsic(name, op, args, out, render_handled);
+        if (render_handled) return render_ok;
 
         bool icb_handled = false;
         const bool icb_ok = lower_icb_compute_intrinsic(name, op, inst, args, out, icb_handled);

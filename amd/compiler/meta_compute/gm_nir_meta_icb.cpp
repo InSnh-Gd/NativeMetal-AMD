@@ -511,6 +511,7 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
    nir_def *parent_buf_cnt = meta_load_ssbo_u32(b, p, 104u);
    nir_def *num_se = meta_load_ssbo_u32(b, p, 112u);
    nir_def *num_cu = meta_load_ssbo_u32(b, p, 116u);
+   nir_def *heap_value = meta_load_ssbo_u64(b, p, 128u);
 
    nir_def *use_ind = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagUseIndirectRange), 0);
    nir_def *inherit_pipe = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagInheritPipe), 0);
@@ -735,7 +736,10 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                                              tx, ty, tz);
                }
                nir_pop_if(&b, stage_fill_if);
-               nir_def *s2_s3 = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 80), .align_mul = 8);
+               /* The CPU may preset s2_s3; GPU-encoded commands take the resource heap. */
+               nir_def *slot_s2_s3 =
+                   nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 80), .align_mul = 8);
+               nir_def *s2_s3 = nir_bcsel(&b, nir_ine_imm(&b, slot_s2_s3, 0), slot_s2_s3, heap_value);
                emit_user_data_sh_packet(b, dst_va, cur, true, 0x0000B900u, eff_stage, s2_s3,
                                         in_mask, n_sgprs, nir_iadd_imm(&b, s_va, 88),
                                         inherit_bufs, parent_bufs, parent_buf_cnt, zero_page_va);

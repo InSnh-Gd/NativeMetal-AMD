@@ -17,6 +17,8 @@
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_nir_meta_compute.h"
+#include "icb_parity_scenario.h"
+#include "nir_host_eval.h"
 #include "amdgfxregs.h"
 
 #include <cstdio>
@@ -70,6 +72,40 @@ const AirEntryPointMeta *find_entry(const AirModule &mod, const char *name) {
         if (ep.func_name == name) return &ep;
     }
     return nullptr;
+}
+
+/* The driver's CPU reference expander is held to the same digest. */
+void check_icb_draw_expander_parity(const nir_shader_compiler_options &nir_opts) {
+    nir_shader *nir = gm_meta_build_icb_expand_draw_nir(&nir_opts);
+    if (!nir) {
+        check(false, "icb_expand_draw parity: build");
+        return;
+    }
+    uint64_t h = icb_parity::kDigestSeed;
+    bool ran = true;
+    for (uint32_t it = 0u; ran && it < icb_parity::kIterations; ++it) {
+        const icb_parity::Case c = icb_parity::make_case(it);
+        gm_test::HostMemory mem;
+        const std::vector<uint8_t> ib(c.ib_bytes, 0u), stages(c.stage_bytes, 0u);
+        mem.add(icb_parity::kSlotsVA, c.slots.data(), c.slots.size());
+        mem.add(icb_parity::kTableVA, c.table.data(), c.table.size());
+        mem.add(icb_parity::kRangeVA, c.range.data(), c.range.size());
+        mem.add(icb_parity::kStateVA, c.state.data(), c.state.size());
+        mem.add(icb_parity::kTemplateVA, c.templates.data(), c.templates.size());
+        mem.add(icb_parity::kIbVA, ib.data(), ib.size());
+        mem.add(icb_parity::kStagesVA, stages.data(), stages.size());
+        gm_test::NirHostEval eval(nir, mem, c.params.data(), c.params.size());
+        for (uint32_t k = 0u; ran && k < ((c.invocations + 63u) & ~63u); ++k)
+            ran = eval.run(k);
+        h = icb_parity::digest(h, mem.at(icb_parity::kIbVA, c.ib_bytes), c.ib_bytes);
+        h = icb_parity::digest(h, mem.at(icb_parity::kStagesVA, c.stage_bytes), c.stage_bytes);
+    }
+    ralloc_free(nir);
+    char detail[64];
+    std::snprintf(detail, sizeof(detail), "digest 0x%016llx", static_cast<unsigned long long>(h));
+    check(ran, "icb_expand_draw parity: host evaluation");
+    check(h == icb_parity::kIcbParityDigest, "icb_expand_draw matches the CPU reference digest",
+          detail);
 }
 
 constexpr bool fsr3_buffer_slots_are_unique() {
@@ -769,6 +805,15 @@ int main(int argc, char **argv) {
             }
             ralloc_free(oversize);
         }
+    }
+
+    {
+        struct radeon_info rad_info = {};
+        nir_shader_compiler_options nir_opts = {};
+        if (gm_mesa_init_gfx12_target(CHIP_GFX1201, &rad_info, &nir_opts))
+            check_icb_draw_expander_parity(nir_opts);
+        else
+            check(false, "icb_expand_draw parity: target");
     }
 
     std::printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);
