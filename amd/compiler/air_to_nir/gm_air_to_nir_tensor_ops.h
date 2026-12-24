@@ -133,6 +133,7 @@ private:
                                       const std::string &callee, int depth, uint64_t &result);
     static bool constant_object(AirToNirLowerer &l, const AirFunction &fn, uint32_t value_id, uint32_t min_bytes,
                                 uint32_t max_bytes, std::vector<uint32_t> &words);
+    bool convolution_threads(size_t index, uint32_t &threads);
     nir_def *scope_thread(uint32_t threads);
 
     bool lower_matmul(bool &handled);
@@ -166,7 +167,7 @@ private:
                    const MatmulTile &tile, nir_def *k_end, const enum glsl_base_type *elem, unsigned sign);
     void emit_shared(const MatmulDesc &d, const Operand &a, const Operand &c, const Operand &o,
                      const MatmulTile &tile, nir_def *k_end);
-    nir_def *raw_element(const Operand &o, bool left, nir_def *row, nir_def *col);
+    nir_def *raw_element(const Operand &o, bool left, const Line &line, nir_def *k, nir_def *&held);
     bool share_operand(Operand &o, uint32_t threads);
     void share_barrier();
     void load_block(const Operand &o, bool left, nir_def *row, nir_def *col, nir_def *k_end,

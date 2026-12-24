@@ -15,7 +15,8 @@ struct TensorOpsLowering::Line {
     nir_def *base = nullptr; // address of k = 0
     nir_def *step = nullptr; // bytes between two k
     nir_def *in = nullptr;   // false: the line is outside the tensor and reads zeros
-    nir_def *cross = nullptr;
+    nir_def *cross = nullptr; // its row or column
+    uint32_t block = 0;       // cross / 16, for an operand of one simdgroup
     bool dense = false;      // k is the innermost axis
 };
 
@@ -23,17 +24,18 @@ static bool line_access(const TensorOpsLowering::Operand &o) {
     return !o.raw && tensor_elem_bits(o.elem) >= 8 && o.view.space != TensorSpace::Thread;
 }
 
-nir_def *TensorOpsLowering::raw_element(const Operand &o, bool left, nir_def *row, nir_def *col) {
+nir_def *TensorOpsLowering::raw_element(const Operand &o, bool left, const Line &line, nir_def *k, nir_def *&held) {
     // Both the block and the position inside a thread's group of eight are the same for all threads:
-    // they follow from k and from the slot of the result.
-    nir_def *wide = left ? col : row, *narrow = left ? row : col;
-    nir_def *block = nir_iadd(&b, nir_imul_imm(&b, nir_ushr_imm(&b, row, 4), o.raw_tile.block_cols), nir_ushr_imm(&b, col, 4));
-    nir_def *slot = nir_iadd(&b, nir_ishl_imm(&b, block, 3), nir_iand_imm(&b, wide, 7));
-    nir_def *owner = nir_iadd(&b, nir_ishl_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, wide, 3), 1), 4),
-                              nir_iand_imm(&b, narrow, 15));
+    // they follow from k and from the slot of the result. `held` is this thread's element of the block.
+    nir_def *k_block = nir_ushr_imm(&b, k, 4);
+    nir_def *block = left ? nir_iadd_imm(&b, k_block, line.block * o.raw_tile.block_cols)
+                          : nir_iadd_imm(&b, nir_imul_imm(&b, k_block, o.raw_tile.block_cols), line.block);
+    nir_def *slot = nir_iadd(&b, nir_ishl_imm(&b, block, 3), nir_iand_imm(&b, k, 7));
+    nir_def *owner = nir_iadd(&b, nir_ishl_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, k, 3), 1), 4),
+                              nir_iand_imm(&b, line.cross, 15));
     const unsigned bits = tensor_elem_bits(o.elem);
-    return _nir_build_shuffle(&b, load_private(o.raw_var, nir_iadd(&b, o.raw_off, nir_imul_imm(&b, slot, bits / 8)), bits),
-                              owner);
+    if (!held) held = load_private(o.raw_var, nir_iadd(&b, o.raw_off, nir_imul_imm(&b, slot, bits / 8)), bits);
+    return _nir_build_shuffle(&b, held, owner);
 }
 
 // Every thread keeps its eight rows of a result block (one column) in registers and walks the shared
@@ -69,9 +71,10 @@ void TensorOpsLowering::emit_shared(const MatmulDesc &d, const Operand &left, co
     }
     k_wide = nir_bcsel(&b, aligned, nir_iand_imm(&b, k_wide, ~3u), nir_imm_int(&b, 0));
 
-    auto line = [&](const Operand &o, bool is_left, nir_def *cross) {
+    auto line = [&](const Operand &o, bool is_left, nir_def *cross, uint32_t block) {
         Line out;
         out.cross = cross;
+        out.block = block;
         if (!line_access(o)) return out;
         const TensorView &v = o.view;
         const unsigned dim = is_left == o.swap ? 1 : 0, other = 1 - dim;
@@ -85,12 +88,13 @@ void TensorOpsLowering::emit_shared(const MatmulDesc &d, const Operand &left, co
         return out;
     };
     // Elements k .. k + count - 1 of a line.
-    auto fetch = [&](const Operand &o, bool is_left, const Line &from, nir_def *k, unsigned count, nir_def **values) {
+    auto fetch = [&](const Operand &o, bool is_left, const Line &from, nir_def *k, unsigned count, nir_def **held,
+                     nir_def **values) {
         const unsigned bits = tensor_elem_bits(o.elem);
         if (count == 1 || !from.base) {
             for (unsigned i = 0; i < count; ++i) {
                 nir_def *at = nir_iadd_imm(&b, k, i), *row = is_left ? from.cross : at, *col = is_left ? at : from.cross;
-                values[i] = wide(o.raw ? raw_element(o, is_left, row, col) : operand_element(o, row, col, nullptr), o.elem);
+                values[i] = wide(o.raw ? raw_element(o, is_left, from, at, held[i]) : operand_element(o, row, col, nullptr), o.elem);
             }
             return;
         }
@@ -118,12 +122,12 @@ void TensorOpsLowering::emit_shared(const MatmulDesc &d, const Operand &left, co
             for (uint32_t i = 0; i < rows; ++i) {
                 nir_def *col;
                 slot_position(tile, nir_imm_int(&b, slot_of(i, 0)), row_at[i], col);
-                a[i] = line(left, true, row_at[i]);
+                a[i] = line(left, true, row_at[i], base_row + i / 8);
             }
             for (uint32_t j = 0; j < cols; ++j) {
                 nir_def *row;
                 slot_position(tile, nir_imm_int(&b, slot_of(0, j)), row, col_at[j]);
-                c[j] = line(right, false, col_at[j]);
+                c[j] = line(right, false, col_at[j], base_col + j);
             }
             for (uint32_t i = 0; i < rows; ++i) {
                 for (uint32_t j = 0; j < cols; ++j) {
@@ -146,8 +150,9 @@ void TensorOpsLowering::emit_shared(const MatmulDesc &d, const Operand &left, co
                 nir_def *k = nir_load_var(&b, k_var);
                 nir_break_if(&b, nir_uge(&b, k, count == 4 ? k_wide : k_end));
                 nir_def *x[kRows * 8][4], *y[kCols][4];
-                for (uint32_t i = 0; i < rows; ++i) fetch(left, true, a[i], k, count, x[i]);
-                for (uint32_t j = 0; j < cols; ++j) fetch(right, false, c[j], k, count, y[j]);
+                nir_def *held_rows[kRows][4] = {}, *held_cols[kCols][4] = {};
+                for (uint32_t i = 0; i < rows; ++i) fetch(left, true, a[i], k, count, held_rows[i / 8], x[i]);
+                for (uint32_t j = 0; j < cols; ++j) fetch(right, false, c[j], k, count, held_cols[j], y[j]);
                 for (uint32_t i = 0; i < rows; ++i) {
                     for (uint32_t j = 0; j < cols; ++j) {
                         nir_def *sum = nir_load_var(&b, acc[i][j]);

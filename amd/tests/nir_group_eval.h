@@ -256,6 +256,7 @@ private:
             std::memcpy(&f, &w, 4);
             return f;
         }
+        case GLSL_TYPE_FLOAT_E5M2: return _mesa_half_to_float(uint16_t(v.u8 << 8));
         case GLSL_TYPE_INT8: return v.i8;
         case GLSL_TYPE_UINT8: return v.u8;
         case GLSL_TYPE_INT: return v.i32;
@@ -416,6 +417,9 @@ private:
             case nir_intrinsic_load_num_subgroups: out[0].u32 = lanes_ / kWave; break;
             case nir_intrinsic_load_workgroup_id:
                 for (unsigned d = 0; d < 3; ++d) out[d].u32 = group_[d];
+                break;
+            case nir_intrinsic_load_workgroup_size:
+                for (unsigned d = 0; d < 3; ++d) out[d].u32 = size_[d];
                 break;
             case nir_intrinsic_load_local_invocation_id:
                 for (unsigned d = 0; d < 3; ++d) out[d].u32 = id[d];

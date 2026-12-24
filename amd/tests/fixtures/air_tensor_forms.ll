@@ -299,10 +299,9 @@ entry:
   ret void
 }
 
-define void @cv_dyn(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2) {
+define void @cv_dyn(ptr addrspace(1) %a0, ptr addrspace(1) %a1, ptr addrspace(1) %a2, <3 x i32> %a3) {
 entry:
-  %s = call i32 @air.get_simdgroup_size.i32()
-  %th = mul i32 %s, 2
+  %th = extractelement <3 x i32> %a3, i64 0
   %off = alloca [2 x i32], align 8
   %d = alloca %conv, align 16
   %h0 = alloca ptr addrspace(1), align 8
@@ -428,7 +427,7 @@ declare void @air.write_tensor.f32(ptr addrspace(1), i16, ptr, float)
 declare void @air.write_tensor.i4(ptr addrspace(1), i16, ptr, i8)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
-!air.kernel = !{!14, !19, !24, !29, !34, !39, !44, !49, !54, !61, !66, !71, !76, !81}
+!air.kernel = !{!14, !19, !24, !29, !34, !39, !44, !49, !54, !61, !66, !72, !77, !82}
 !air.version = !{!1}
 !air.language_version = !{!2}
 
@@ -495,15 +494,16 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 !67 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a0"}
 !68 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a1"}
 !69 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<half, dextents<int, 4>>", !"air.arg_name", !"a2"}
-!70 = !{!67, !68, !69}
-!71 = !{ptr @cv_dyn, !9, !70}
-!72 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<char, dextents<int, 4>>", !"air.arg_name", !"a0"}
-!73 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<uchar, dextents<int, 4>>", !"air.arg_name", !"a1"}
-!74 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<int, dextents<int, 4>>", !"air.arg_name", !"a2"}
-!75 = !{!72, !73, !74}
-!76 = !{ptr @cv_i8, !9, !75}
-!77 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>", !"air.arg_name", !"a0"}
-!78 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>", !"air.arg_name", !"a1"}
-!79 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
-!80 = !{!77, !78, !79}
-!81 = !{ptr @cv_coop, !9, !80}
+!70 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"a3"}
+!71 = !{!67, !68, !69, !70}
+!72 = !{ptr @cv_dyn, !9, !71}
+!73 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<char, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!74 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<uchar, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!75 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<int, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!76 = !{!73, !74, !75}
+!77 = !{ptr @cv_i8, !9, !76}
+!78 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>", !"air.arg_name", !"a0"}
+!79 = !{i32 1, !"air.tensor", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<bfloat, dextents<int, 4>>", !"air.arg_name", !"a1"}
+!80 = !{i32 2, !"air.tensor", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 4>>", !"air.arg_name", !"a2"}
+!81 = !{!78, !79, !80}
+!82 = !{ptr @cv_coop, !9, !81}

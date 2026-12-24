@@ -732,6 +732,44 @@ test_binding_regressions(const struct radeon_info &rad, const nir_shader_compile
    return true;
 }
 
+/* Tensors read, written and multiplied by vertex and fragment functions. */
+bool
+test_tensor_stages(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   gm::air::GmAirCompilerOptions copts;
+   copts.nir_options = &nir_opts;
+   gm::air::GmAirLoweringOptions lopts;
+   lopts.bindless = lopts.tier2_argbuf = true;
+   gm::air::AirModule mods[2];
+   const char *paths[2] = {"fixtures/air_tensor_access.bc", "fixtures/air_tensor_ops.bc"};
+   auto lower = [&](unsigned mod, const char *name) {
+      for (const auto &ep : mods[mod].entries)
+         if (ep.func_name == name) return gm::air::lower_air_to_nir(copts, mods[mod], ep, lopts);
+      return gm::air::GmAirNirOutput{};
+   };
+   std::string err;
+   for (unsigned i = 0; i < 2; ++i) {
+      std::vector<uint8_t> raw;
+      GM_CHECK(read_file_bytes(paths[i], raw) && gm::air::parse_air_bitcode(raw.data(), raw.size(), mods[i], err) &&
+                  gm::air::parse_air_metadata(mods[i], err), paths[i]);
+   }
+   for (const auto &[mod, name] : {std::pair<unsigned, const char *>{0, "frag"}, {0, "frag_ab"}, {1, "frag_mm"}}) {
+      gm::air::GmAirNirOutput vs = lower(0, "vert"), fs = lower(mod, name);
+      GM_CHECK(vs.nir && fs.nir, fs.error_detail.c_str());
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.enable_inline_buffer_sgprs = true;
+      opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vs.nir, fs.nir, &rad, opts);
+      ralloc_free(vs.nir);
+      ralloc_free(fs.nir);
+      GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok, pipe.error.c_str());
+      GM_CHECK(contains(pipe.vs.disasm, "global_load") && contains(pipe.fs.disasm, "global_load"),
+               "both stages read tensor data");
+   }
+   return true;
+}
+
 /* AIR functions of fixtures/air_binding_regressions.bc. */
 bool
 test_binding_air(const nir_shader_compiler_options &nir_opts, const fs::path &bc)
@@ -1523,6 +1561,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_binding_regressions(rad, nir_opts))
       return false;
    std::printf("  [PASS] binding_regressions (sampler words + divergent sample/LOD-query derivatives)\n");
+   ++g_pass;
+
+   if (!test_tensor_stages(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] tensor_stages (vertex + fragment tensors, argument buffer, single-thread product)\n");
    ++g_pass;
 
    if (!test_binding_air(nir_opts, "fixtures/air_binding_regressions.bc"))

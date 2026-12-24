@@ -692,7 +692,10 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
             sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED | (left_signed ? NIR_CMAT_A_SIGNED : 0) |
                    (right_signed ? NIR_CMAT_B_SIGNED : 0);
         }
+    } else if (left.elem == TensorElem::FP8E5M2 && right.elem == TensorElem::FP8E5M2) {
+        elem[0] = elem[1] = GLSL_TYPE_FLOAT_E5M2;
     } else if (widens(TensorElem::F16)) {
+        // Also FP8E4M3: the matrix instruction's own format reads 0x7f as NaN, Metal as 480.
         elem[0] = elem[1] = GLSL_TYPE_FLOAT16;
     } else if (widens(TensorElem::BF16)) {
         elem[0] = elem[1] = GLSL_TYPE_BFLOAT16;

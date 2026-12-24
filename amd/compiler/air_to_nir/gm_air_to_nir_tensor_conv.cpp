@@ -58,12 +58,20 @@ bool TensorOpsLowering::fold_convolution_size(AirToNirLowerer &l, const AirFunct
     return result != 0;
 }
 
+// The scope is usually the whole threadgroup, whose size may only be known at run time (`threads` 0).
+bool TensorOpsLowering::convolution_threads(size_t index, uint32_t &threads) {
+    uint64_t v = 0;
+    threads = 0;
+    if (index >= args.size() || !args[index].ssa) return unsupported("execution scope");
+    if (!fold_alloca_count(l, *l.cur_fn_, inst.operands[index], v)) return true;
+    if (!v || v > 1024) return unsupported("execution scope");
+    threads = static_cast<uint32_t>(v);
+    return true;
+}
+
 nir_def *TensorOpsLowering::scope_thread(uint32_t threads) {
     if (threads == 1) return nir_imm_int(&b, 0);
-    nir_def *lane = nir_load_subgroup_invocation(&b);
-    if (threads == 32) return lane;
-    nir_def *group = nir_umod_imm(&b, nir_load_subgroup_id(&b), threads / 32);
-    return nir_iadd(&b, nir_ishl_imm(&b, group, 5), lane);
+    return nir_umod_imm(&b, nir_load_local_invocation_index(&b), threads);
 }
 
 static void split_index(nir_builder &b, nir_def *flat, nir_def *const *dims, nir_def **coords) {
@@ -80,9 +88,10 @@ bool TensorOpsLowering::lower_convolution_run(std::string signature, bool cooper
     Operand o[3];
     nir_def *offset[2];
     uint32_t threads = 1;
-    if (args.size() != (cooperative ? 8u : 9u) || !thread_count(args.size() - 2, threads) ||
+    if (args.size() != (cooperative ? 8u : 9u) || !convolution_threads(args.size() - 2, threads) ||
         !read_indices(args.size() - 1, 2, 4, true, offset))
         return l.status_ == GM_AIR_OK && unsupported("form");
+    for (nir_def *&o : offset) o = nir_u2u32(&b, o);
     size_t arg = 1;
     for (unsigned i = 0; i < 3; ++i) {
         auto token = [&]() {
@@ -112,7 +121,7 @@ bool TensorOpsLowering::lower_convolution_run(std::string signature, bool cooper
     if (!signature.empty() || (!integer && (small_int(act.elem) || small_int(weights.elem) || int_result)))
         return unsupported("operand types");
     const uint32_t total = d.elements();
-    if (cooperative && !total) return unsupported("cooperative result of dynamic size");
+    if (cooperative && (!total || !threads)) return unsupported("cooperative result of dynamic size");
 
     nir_def *valid = nir_imm_true(&b);
     for (const Operand &x : o) {
@@ -133,22 +142,24 @@ bool TensorOpsLowering::lower_convolution_run(std::string signature, bool cooper
     }
     for (unsigned i = 0; i < 2; ++i) kernel[i] = size(d.kernel[i], weights, 2 + i);
 
-    auto loop = [&](nir_def *first, nir_def *end, uint32_t step, const std::function<void(nir_def *)> &body) {
+    auto loop = [&](nir_def *first, nir_def *end, nir_def *step, const std::function<void(nir_def *)> &body) {
         nir_variable *var = l.create_temp_var(glsl_uint_type(), "conv_i");
         nir_store_var(&b, var, first, 1);
         nir_loop *nl = nir_push_loop(&b);
         nir_def *i = nir_load_var(&b, var);
         nir_break_if(&b, nir_uge(&b, i, end));
         body(i);
-        nir_store_var(&b, var, nir_iadd_imm(&b, i, step), 1);
+        nir_store_var(&b, var, nir_iadd(&b, i, step), 1);
         nir_pop_loop(&b, nl);
     };
     nir_if *run = nir_push_if(&b, valid);
     nir_def *count = nir_imul(&b, nir_imul(&b, out_dims[0], out_dims[1]), nir_imul(&b, out_dims[2], out_dims[3]));
     nir_variable *sum = l.create_temp_var(glsl_uint_type(), "conv_sum");
     const unsigned bytes = tensor_elem_bits(dest.elem) / 8;
-    nir_def *thread = scope_thread(threads), *zero = nir_imm_int(&b, 0);
-    loop(thread, count, threads, [&](nir_def *flat) {
+    nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_int(&b, 1);
+    nir_def *step = threads ? nir_imm_int(&b, threads) : nir_umax(&b, l.as_u32(args[args.size() - 2].ssa), one);
+    nir_def *thread = threads ? scope_thread(threads) : nir_umod(&b, nir_load_local_invocation_index(&b), step);
+    loop(thread, count, step, [&](nir_def *flat) {
         nir_def *at[4], *start = nullptr;
         split_index(b, flat, out_dims, at);
         nir_def *slot = cooperative ? nir_iadd(&b, dest.raw_off, nir_imul_imm(&b, nir_udiv_imm(&b, flat, threads), bytes)) : nullptr;
@@ -159,15 +170,15 @@ bool TensorOpsLowering::lower_convolution_run(std::string signature, bool cooper
         // Integer products are summed exactly before they meet a float result.
         const bool separate = integer && !int_result;
         nir_store_var(&b, sum, start && !separate ? start : zero, 1);
-        loop(zero, kernel[1], 1, [&](nir_def *ky) {
-            loop(zero, kernel[0], 1, [&](nir_def *kx) {
+        loop(zero, kernel[1], one, [&](nir_def *ky) {
+            loop(zero, kernel[0], one, [&](nir_def *kx) {
                 auto position = [&](unsigned axis, nir_def *k) {
                     return nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, at[1 + axis], d.stride[axis]), offset[axis]),
                                     nir_imul_imm(&b, k, d.dilation[axis]));
                 };
                 nir_def *x = position(0, kx), *y = position(1, ky);
                 nir_if *tap = nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, in_dims[1]), nir_ult(&b, y, in_dims[2])));
-                loop(zero, in_dims[0], 1, [&](nir_def *c) {
+                loop(zero, in_dims[0], one, [&](nir_def *c) {
                     nir_def *from[4] = {c, x, y, at[3]}, *with[4] = {at[0], c, kx, ky};
                     nir_def *p = load_raw(act.view, from, nullptr), *q = load_raw(weights.view, with, nullptr);
                     nir_def *acc = nir_load_var(&b, sum);
@@ -201,14 +212,14 @@ bool TensorOpsLowering::lower_convolution_transfer(const std::string &op, bool i
     nir_variable *var;
     nir_def *off;
     if (cut == op.npos || !space_from_token(op.substr(0, cut), space) || args.size() != (is_load ? 9u : 8u) ||
-        !constant(3, kind) || (is_load && !constant(4, rank)) || !thread_count(args.size() - 1, threads) ||
+        !constant(3, kind) || (is_load && !constant(4, rank)) || !convolution_threads(args.size() - 1, threads) ||
         !args[1].is_ptr || !private_object(args[1].ptr, var, off))
         return l.status_ == GM_AIR_OK && unsupported("form");
     o.elem = elem_from_token(op.substr(cut + 1));
     if (rank != 4 || tensor_elem_bits(o.elem) < 8) return unsupported("operand type or rank");
     if (!operand_view(2, static_cast<uint32_t>(kind), space, o.elem, 4, o.view)) return false;
     const uint32_t total = d.elements();
-    if (!total) return unsupported("cooperative result of dynamic size");
+    if (!total || !threads) return unsupported("cooperative result of dynamic size");
     nir_def *valid = o.view.valid, *dims[4];
     for (unsigned dim = 0; dim < 4; ++dim) {
         valid = nir_iand(&b, valid, nir_ine_imm(&b, o.view.extent[dim], 0));
@@ -259,16 +270,9 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
     if (desc_at >= inst.operands.size() || !constant_object(l, *l.cur_fn_, inst.operands[desc_at], 76, 80, words))
         return unsupported("operation descriptor is not a constant");
     if (!d.parse(words)) return unsupported("layout, groups, strides or mode");
-    auto simd = [&](uint32_t threads) {
-        if (threads == 1) return;
-        l.meta_.uses_subgroups = l.meta_.requires_simdgroup_32 = true;
-        b.shader->info.min_subgroup_size = b.shader->info.max_subgroup_size = b.shader->info.api_subgroup_size = 32;
-    };
     uint32_t threads = 1;
     if (!helper) {
         if (starts_with(op, "run_") && args.size() > 2) {
-            if (!thread_count(args.size() - 2, threads)) return false;
-            simd(threads);
             const bool cooperative = starts_with(op, "run_cooperative_");
             return lower_convolution_run(op.substr(cooperative ? 16 : 4), cooperative, d);
         }
@@ -277,14 +281,11 @@ bool TensorOpsLowering::lower_convolution(bool &handled) {
         op = op.substr(std::strlen(prefix));
         const bool is_load = starts_with(op, "load_");
         if (!is_load && !starts_with(op, "store_")) return unsupported("operation");
-        if (!thread_count(args.size() - 1, threads)) return false;
-        simd(threads);
         return lower_convolution_transfer(op.substr(is_load ? 5 : 6), is_load, d);
     }
-    if (args.empty() || !thread_count(args.size() - 1, threads)) return l.status_ == GM_AIR_OK && unsupported("form");
-    simd(threads);
-    const uint32_t total = d.elements(), capacity = (total + threads - 1) / threads;
-    if (!total || capacity >= 0xffffu) return unsupported("cooperative result of dynamic size");
+    if (args.empty() || !convolution_threads(args.size() - 1, threads)) return l.status_ == GM_AIR_OK && unsupported("form");
+    const uint32_t total = d.elements(), capacity = threads ? (total + threads - 1) / threads : 0;
+    if (!capacity || capacity >= 0xffffu) return unsupported("cooperative result of dynamic size");
     auto datatype = [&](size_t at, TensorElem &e) {
         uint64_t code = 0;
         return constant(at, code) && tensor_elem_bits(e = elem_from_datatype(code)) >= 8;
