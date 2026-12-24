@@ -268,7 +268,7 @@ gm_meta_compile_image_copy(enum radeon_family family, const gm_meta_image_copy_k
    const bool src_mem = key.src == GM_META_COPY_MEM;
    const bool dst_mem = key.dst == GM_META_COPY_MEM;
    const bool msaa = key.src == GM_META_COPY_IMG_MSAA || key.dst == GM_META_COPY_IMG_MSAA;
-   if (key.src > GM_META_COPY_IMG_MSAA || key.dst > GM_META_COPY_IMG_MSAA || (src_mem && dst_mem) ||
+   if (key.src > GM_META_COPY_IMG_MSAA || key.dst > GM_META_COPY_IMG_MSAA ||
        (msaa && key.src != key.dst) ||
        (key.bpe != 1 && key.bpe != 2 && key.bpe != 4 && key.bpe != 8 && key.bpe != 16)) {
       err.error = "unsupported image copy variant";

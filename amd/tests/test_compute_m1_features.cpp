@@ -1170,7 +1170,7 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
    for (uint8_t src = GM_META_COPY_MEM; src <= GM_META_COPY_IMG_MSAA; ++src) {
       for (uint8_t dst = GM_META_COPY_MEM; dst <= GM_META_COPY_IMG_MSAA; ++dst) {
          const bool msaa = src == GM_META_COPY_IMG_MSAA || dst == GM_META_COPY_IMG_MSAA;
-         if ((src == GM_META_COPY_MEM && dst == GM_META_COPY_MEM) || (msaa && src != dst))
+         if (msaa && src != dst)
             continue;
          for (unsigned bpe = 1; bpe <= 16; bpe *= 2) {
             for (int bytes = 0; bytes < 2; ++bytes) {
