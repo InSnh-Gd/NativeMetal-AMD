@@ -1286,6 +1286,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
     bool lower_rt_intrinsic(const std::string &name, const std::string &op, const AirInst &inst,
                             const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_icb_render_intrinsic(const std::string &name, const std::string &op,
+                                    const std::vector<AirVal> &args, AirVal &out, bool &handled);
     bool lower_icb_compute_intrinsic(const std::string &name, const std::string &op,
                                      const AirInst &inst, const std::vector<AirVal> &args,
                                      AirVal &out, bool &handled);

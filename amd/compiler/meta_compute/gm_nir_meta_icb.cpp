@@ -14,10 +14,13 @@ constexpr uint32_t kIcbMagic                    = 0x4E494342u; /* 'NICB' */
 constexpr uint32_t kIcbComputeSlotBytes         = 384u;
 constexpr uint32_t kIcbDrawSlotBytes            = 640u;
 constexpr uint32_t kIcbComputePsoBytes          = 64u;
-constexpr uint32_t kIcbRenderPsoBytes           = 96u;
+constexpr uint32_t kIcbRenderPsoBytes           = 192u;
 constexpr uint32_t kIcbStageTableStrideBytes    = 512u;
 constexpr uint32_t kIcbComputeSlotPm4Dw         = 56u;
-constexpr uint32_t kIcbDrawSlotPm4Dw            = 96u;
+constexpr uint32_t kIcbDrawSlotPm4Dw            = 384u;
+constexpr uint32_t kIcbMaxStateDw               = 304u;
+constexpr uint32_t kIcbDrawStageLenOffset       = 512u;
+constexpr uint32_t kIcbBoundBufferLength        = 0x7FFFFFFFu;
 constexpr uint32_t kIcbChainTailDw              = 8u;
 constexpr uint32_t kIcbMaxLdsBytes              = 65536u;
 
@@ -31,7 +34,13 @@ constexpr uint32_t kSlotFlagBarrier             = 1u << 2;
 constexpr uint32_t kSlotFlagDisabled            = 1u << 4;
 
 constexpr uint32_t kPsoFlagValid                = 1u << 0;
-constexpr uint32_t kPsoFlagHasVrsExport         = 1u << 3;
+
+constexpr uint32_t kRpsoValid                   = 1u << 0;
+constexpr uint32_t kRpsoVsStageTable            = 1u << 2;
+constexpr uint32_t kRpsoPsStageTable            = 1u << 3;
+constexpr uint32_t kRpsoPostDrawBop             = 1u << 4;
+constexpr uint32_t kRpsoRestartOff              = 1u << 5;
+constexpr uint32_t kRpsoRestartOn               = 1u << 6;
 
 constexpr uint32_t kPkt3Nop1                    = 0xFFFF1000u;
 constexpr uint32_t kOpNop                       = 0x10u;
@@ -43,6 +52,7 @@ constexpr uint32_t kOpIndirectBuffer            = 0x3Fu;
 constexpr uint32_t kOpEventWrite                = 0x46u;
 constexpr uint32_t kOpReleaseMem                = 0x49u;
 constexpr uint32_t kOpAcquireMem                = 0x58u;
+constexpr uint32_t kOpSetContextReg             = 0x69u;
 constexpr uint32_t kOpSetShReg                  = 0x76u;
 constexpr uint32_t kOpSetUcfgReg                = 0x79u;
 constexpr uint32_t kOpSetUcfgRegIdx             = 0x7Au;
@@ -274,6 +284,150 @@ emit_auto_stage_table_fill(nir_builder &b,
    store_dw(b, eff_stage, nir_imm_int(&b, 110), ls_z);
 }
 
+nir_def *
+load32(nir_builder &b, nir_def *va, uint32_t off)
+{
+   return nir_load_global(&b, 1, 32, nir_iadd_imm(&b, va, off), .align_mul = 4);
+}
+
+nir_def *
+load64(nir_builder &b, nir_def *va, uint32_t off)
+{
+   return nir_load_global(&b, 1, 64, nir_iadd_imm(&b, va, off), .align_mul = 4);
+}
+
+void
+emit_copy_dwords(nir_builder &b, nir_def *dst_va, nir_def *src_va, nir_def *count)
+{
+   nir_variable *ci = nir_local_variable_create(b.impl, glsl_uint_type(), "copy_i");
+   nir_store_var(&b, ci, nir_imm_int(&b, 0), 1);
+   nir_loop *lp = nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, ci);
+   nir_if *done = nir_push_if(&b, nir_uge(&b, i, count));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, done);
+   nir_def *src = nir_iadd(&b, src_va, nir_ishl_imm(&b, nir_u2u64(&b, i), 2));
+   store_dw(b, dst_va, i, nir_load_global(&b, 1, 32, src, .align_mul = 4));
+   nir_store_var(&b, ci, nir_iadd_imm(&b, i, 1), 1);
+   nir_pop_loop(&b, lp);
+}
+
+/* Returns the table VA for this command, or the zero page when the stage has none. */
+nir_def *
+emit_draw_stage_table(nir_builder &b, nir_def *wanted, nir_def *dst_va, nir_def *tmpl_va,
+                      nir_def *tmpl_bytes, nir_def *slot_bufs_va, nir_def *inherit_bufs,
+                      nir_def *zero_page_va)
+{
+   nir_if *if_st = nir_push_if(&b, wanted);
+   {
+      emit_copy_dwords(b, dst_va, tmpl_va, nir_ushr_imm(&b, tmpl_bytes, 2));
+      nir_if *own = nir_push_if(&b, nir_inot(&b, inherit_bufs));
+      {
+         nir_variable *bi = nir_local_variable_create(b.impl, glsl_uint_type(), "st_i");
+         nir_store_var(&b, bi, nir_imm_int(&b, 0), 1);
+         nir_loop *lp = nir_push_loop(&b);
+         nir_def *i = nir_load_var(&b, bi);
+         nir_if *done = nir_push_if(&b, nir_uge_imm(&b, i, 31));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, done);
+         nir_def *sva = nir_load_global(
+             &b, 1, 64, nir_iadd(&b, slot_bufs_va, nir_ishl_imm(&b, nir_u2u64(&b, i), 3)),
+             .align_mul = 8);
+         nir_def *bound = nir_ine_imm(&b, sva, 0);
+         nir_def *va = nir_bcsel(&b, bound, sva, zero_page_va);
+         nir_def *at = nir_ishl_imm(&b, i, 1);
+         store_dw(b, dst_va, at, nir_unpack_64_2x32_split_x(&b, va));
+         store_dw(b, dst_va, nir_iadd_imm(&b, at, 1), nir_unpack_64_2x32_split_y(&b, va));
+         store_dw(b, dst_va, nir_iadd_imm(&b, i, kIcbDrawStageLenOffset / 4u),
+                  nir_bcsel(&b, bound, nir_imm_int(&b, static_cast<int>(kIcbBoundBufferLength)),
+                            nir_imm_int(&b, 0)));
+         nir_store_var(&b, bi, nir_iadd_imm(&b, i, 1), 1);
+         nir_pop_loop(&b, lp);
+      }
+      nir_pop_if(&b, own);
+   }
+   nir_pop_if(&b, if_st);
+   return nir_bcsel(&b, wanted, dst_va, zero_page_va);
+}
+
+/* One SET_SH_REG packet: the CPU prototype with the per-command SGPRs patched in. */
+void
+emit_draw_user_data(nir_builder &b, nir_def *dst_va, nir_variable *cur, uint32_t reg_addr,
+                    nir_def *proto_va, nir_def *count, nir_def *has_table, nir_def *stage_va,
+                    nir_def *vtx_base, nir_def *base_inst, nir_def *map_va, nir_def *slot_bufs_va,
+                    nir_def *inherit_bufs, nir_def *zero_page_va, bool vertex)
+{
+   const uint32_t inline_base = vertex ? 8u : 4u;
+   nir_if *any = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+   {
+      emit_dw(b, dst_va, cur,
+              nir_ior_imm(&b, nir_ishl_imm(&b, count, 16),
+                          static_cast<int>((3u << 30) | (kOpSetShReg << 8))));
+      emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(sh_off(reg_addr))));
+      nir_variable *si = nir_local_variable_create(b.impl, glsl_uint_type(), "ud_i");
+      nir_store_var(&b, si, nir_imm_int(&b, 0), 1);
+      nir_loop *lp = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, si);
+      nir_if *done = nir_push_if(&b, nir_uge(&b, i, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, done);
+
+      nir_variable *v = nir_local_variable_create(b.impl, glsl_uint_type(), "ud_v");
+      nir_store_var(&b, v,
+                    nir_load_global(&b, 1, 32,
+                                    nir_iadd(&b, proto_va, nir_ishl_imm(&b, nir_u2u64(&b, i), 2)),
+                                    .align_mul = 4),
+                    1);
+      nir_if *st = nir_push_if(&b, nir_iand(&b, nir_ult_imm(&b, i, 2), nir_ine_imm(&b, has_table, 0)));
+      {
+         nir_store_var(&b, v,
+                       nir_bcsel(&b, nir_ieq_imm(&b, i, 0), nir_unpack_64_2x32_split_x(&b, stage_va),
+                                 nir_unpack_64_2x32_split_y(&b, stage_va)),
+                       1);
+      }
+      nir_pop_if(&b, st);
+      if (vertex) {
+         nir_def *patched = nir_load_var(&b, v);
+         patched = nir_bcsel(&b, nir_ieq_imm(&b, i, 4), vtx_base, patched);
+         patched = nir_bcsel(&b, nir_ieq_imm(&b, i, 5), base_inst, patched);
+         nir_store_var(&b, v, patched, 1);
+      }
+      nir_if *own = nir_push_if(&b, nir_iand(&b, nir_uge_imm(&b, i, inline_base),
+                                             nir_inot(&b, inherit_bufs)));
+      {
+         nir_def *rel = nir_iadd_imm(&b, i, -static_cast<int>(inline_base));
+         nir_def *n = nir_ushr_imm(&b, rel, 1);
+         /* The inline slot map is a byte array. */
+         nir_def *word = nir_load_global(
+             &b, 1, 32,
+             nir_iadd(&b, map_va, nir_u2u64(&b, nir_iand_imm(&b, n, ~3))), .align_mul = 4);
+         nir_def *slot = nir_iand_imm(
+             &b, nir_ushr(&b, word, nir_imul_imm(&b, nir_iand_imm(&b, n, 3), 8)), 0xFF);
+         nir_variable *va = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "ud_va");
+         nir_store_var(&b, va, zero_page_va, 1);
+         nir_if *in = nir_push_if(&b, nir_ult_imm(&b, slot, 31));
+         {
+            nir_def *sva = nir_load_global(
+                &b, 1, 64, nir_iadd(&b, slot_bufs_va, nir_ishl_imm(&b, nir_u2u64(&b, slot), 3)),
+                .align_mul = 8);
+            nir_store_var(&b, va, nir_bcsel(&b, nir_ine_imm(&b, sva, 0), sva, zero_page_va), 1);
+         }
+         nir_pop_if(&b, in);
+         nir_def *full = nir_load_var(&b, va);
+         nir_store_var(&b, v,
+                       nir_bcsel(&b, nir_ieq_imm(&b, nir_iand_imm(&b, rel, 1), 0),
+                                 nir_unpack_64_2x32_split_x(&b, full),
+                                 nir_unpack_64_2x32_split_y(&b, full)),
+                       1);
+      }
+      nir_pop_if(&b, own);
+      emit_dw(b, dst_va, cur, nir_load_var(&b, v));
+      nir_store_var(&b, si, nir_iadd_imm(&b, i, 1), 1);
+      nir_pop_loop(&b, lp);
+   }
+   nir_pop_if(&b, any);
+}
+
 void
 emit_ib_chain_tail_if_last_in_chunk(nir_builder &b,
                                     nir_def *chunk_idx,
@@ -357,6 +511,7 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
    nir_def *parent_buf_cnt = meta_load_ssbo_u32(b, p, 104u);
    nir_def *num_se = meta_load_ssbo_u32(b, p, 112u);
    nir_def *num_cu = meta_load_ssbo_u32(b, p, 116u);
+   nir_def *heap_value = meta_load_ssbo_u64(b, p, 128u);
 
    nir_def *use_ind = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagUseIndirectRange), 0);
    nir_def *inherit_pipe = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagInheritPipe), 0);
@@ -581,7 +736,10 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                                              tx, ty, tz);
                }
                nir_pop_if(&b, stage_fill_if);
-               nir_def *s2_s3 = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 80), .align_mul = 8);
+               /* The CPU may preset s2_s3; GPU-encoded commands take the resource heap. */
+               nir_def *slot_s2_s3 =
+                   nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 80), .align_mul = 8);
+               nir_def *s2_s3 = nir_bcsel(&b, nir_ine_imm(&b, slot_s2_s3, 0), slot_s2_s3, heap_value);
                emit_user_data_sh_packet(b, dst_va, cur, true, 0x0000B900u, eff_stage, s2_s3,
                                         in_mask, n_sgprs, nir_iadd_imm(&b, s_va, 88),
                                         inherit_bufs, parent_bufs, parent_buf_cnt, zero_page_va);
@@ -649,12 +807,9 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
-   b.shader->info.num_ssbos = 3;
+   b.shader->info.num_ssbos = 1;
 
    nir_def *p = meta_slot_handle(b, 0u);
-   nir_def *parent_vtx_bufs = meta_slot_handle(b, 1u);
-   nir_def *parent_frg_bufs = meta_slot_handle(b, 2u);
-
    nir_def *magic = meta_load_ssbo_u32(b, p, 0u);
    nir_def *flags = meta_load_ssbo_u32(b, p, 4u);
    nir_def *direct_loc = meta_load_ssbo_u32(b, p, 8u);
@@ -672,7 +827,7 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
    nir_def *out_ib_va = meta_load_ssbo_u64(b, p, 72u);
    nir_def *out_stage_va = meta_load_ssbo_u64(b, p, 88u);
    nir_def *zero_page_va = meta_load_ssbo_u64(b, p, 96u);
-   nir_def *parent_buf_cnt = meta_load_ssbo_u32(b, p, 104u);
+   nir_def *stage_stride = meta_load_ssbo_u32(b, p, 120u);
 
    nir_def *use_ind = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagUseIndirectRange), 0);
    nir_def *inherit_pipe = nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagInheritPipe), 0);
@@ -707,30 +862,29 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
       nir_def *rloc = nir_load_var(&b, rloc_var);
       nir_def *rlen = nir_load_var(&b, rlen_var);
 
+      nir_variable *cur = nir_local_variable_create(b.impl, glsl_uint_type(), "dr_cur");
+      nir_store_var(&b, cur, nir_imm_int(&b, 0), 1);
+
       nir_def *in_range = nir_iand(&b, nir_ult(&b, k, rlen),
                                    nir_iand(&b, nir_uge(&b, max_cmds, rloc),
                                             nir_ult(&b, k, nir_isub(&b, max_cmds, rloc))));
-      nir_variable *emitted_ok = nir_local_variable_create(b.impl, glsl_bool_type(), "draw_ok");
-      nir_store_var(&b, emitted_ok, nir_imm_false(&b), 1);
-
       nir_if *range_if = nir_push_if(&b, in_range);
       {
-         nir_def *src_idx = nir_iadd(&b, rloc, k);
          nir_def *s_va = nir_iadd(
-             &b, slots_va, nir_imul_imm(&b, nir_u2u64(&b, src_idx), kIcbDrawSlotBytes));
-
-         nir_def *kind = nir_load_global(&b, 1, 32, s_va, .align_mul = 4);
-         nir_def *prim_type = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 4), .align_mul = 4);
-         nir_def *idx_type = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 8), .align_mul = 4);
-         nir_def *sflags = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 12), .align_mul = 4);
-         nir_def *pso_id = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 16), .align_mul = 4);
-         nir_def *vtx_cnt = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 28), .align_mul = 4);
-         nir_def *inst_cnt = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 32), .align_mul = 4);
-         nir_def *first_vi = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 36), .align_mul = 4);
-         nir_def *base_vtx = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 40), .align_mul = 4);
-         nir_def *base_inst = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 44), .align_mul = 4);
-         nir_def *max_idx = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 48), .align_mul = 4);
-         nir_def *ib_va = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 56), .align_mul = 8);
+             &b, slots_va,
+             nir_imul_imm(&b, nir_u2u64(&b, nir_iadd(&b, rloc, k)), kIcbDrawSlotBytes));
+         nir_def *kind = load32(b, s_va, 0);
+         nir_def *prim = load32(b, s_va, 4);
+         nir_def *idx_type = load32(b, s_va, 8);
+         nir_def *sflags = load32(b, s_va, 12);
+         nir_def *pso_id = load32(b, s_va, 16);
+         nir_def *vtx_cnt = load32(b, s_va, 28);
+         nir_def *inst_cnt = load32(b, s_va, 32);
+         nir_def *first_vi = load32(b, s_va, 36);
+         nir_def *base_vtx = load32(b, s_va, 40);
+         nir_def *base_inst = load32(b, s_va, 44);
+         nir_def *max_idx = load32(b, s_va, 48);
+         nir_def *ib_va = load64(b, s_va, 56);
 
          nir_def *is_direct = nir_ieq_imm(&b, kind, 1);
          nir_def *is_indexed = nir_ieq_imm(&b, kind, 2);
@@ -738,124 +892,125 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
          nir_def *eff_pso = nir_bcsel(&b, inherit_pipe, parent_pso, pso_id);
          nir_def *pipe_ok = nir_ior(&b, inherit_pipe,
                                     nir_ine_imm(&b, nir_iand_imm(&b, sflags, kSlotFlagPipelineSet), 0));
-         nir_def *idx_elem_mask = nir_bcsel(&b, nir_ieq_imm(&b, idx_type, 1), nir_imm_int(&b, 3), nir_imm_int(&b, 1));
+         nir_def *idx_mask = nir_bcsel(&b, nir_ieq_imm(&b, idx_type, 1), nir_imm_int(&b, 3),
+                                       nir_imm_int(&b, 1));
          nir_def *ib_ok = nir_ior(
              &b, is_direct,
              nir_iand(&b, nir_ule_imm(&b, idx_type, 1),
                       nir_iand(&b, nir_ine_imm(&b, ib_va, 0),
-                               nir_ieq_imm(&b, nir_iand(&b, nir_u2u32(&b, ib_va), idx_elem_mask), 0))));
-         nir_def *slot_valid = nir_iand(
-             &b, nir_ior(&b, is_direct, is_indexed),
-             nir_iand(&b, nir_ieq_imm(&b, nir_iand_imm(&b, sflags, kSlotFlagDisabled | kSlotFlagInvalid), 0),
-                      nir_iand(&b, nir_ine_imm(&b, nir_iand(&b, allowed_mask, cmd_bit), 0),
-                               nir_iand(&b, nir_iand(&b, pipe_ok, nir_ult(&b, eff_pso, pso_cnt)),
-                                        nir_iand(&b, nir_ule_imm(&b, prim_type, 4),
-                                                 nir_iand(&b, nir_iand(&b, nir_ine_imm(&b, vtx_cnt, 0),
-                                                                       nir_ine_imm(&b, inst_cnt, 0)),
-                                                          ib_ok))))));
+                               nir_ieq_imm(&b, nir_iand(&b, nir_u2u32(&b, ib_va), idx_mask), 0))));
+         nir_def *valid = nir_iand(&b, nir_ior(&b, is_direct, is_indexed),
+                                   nir_ieq_imm(&b, nir_iand_imm(&b, sflags, kSlotFlagDisabled |
+                                                                kSlotFlagInvalid), 0));
+         valid = nir_iand(&b, valid, nir_ine_imm(&b, nir_iand(&b, allowed_mask, cmd_bit), 0));
+         valid = nir_iand(&b, valid, nir_iand(&b, pipe_ok, nir_ult(&b, eff_pso, pso_cnt)));
+         valid = nir_iand(&b, valid, nir_ule_imm(&b, prim, 4));
+         valid = nir_iand(&b, valid, nir_iand(&b, nir_ine_imm(&b, vtx_cnt, 0),
+                                              nir_ine_imm(&b, inst_cnt, 0)));
+         valid = nir_iand(&b, valid, ib_ok);
 
-         nir_if *sv_if = nir_push_if(&b, slot_valid);
+         nir_if *sv_if = nir_push_if(&b, valid);
          {
             nir_def *m_va = nir_iadd(
                 &b, pso_va, nir_imul_imm(&b, nir_u2u64(&b, eff_pso), kIcbRenderPsoBytes));
-            nir_def *gs_va = nir_load_global(&b, 1, 64, m_va, .align_mul = 8);
-            nir_def *ps_va = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, m_va, 8), .align_mul = 8);
-            nir_def *gs_r1 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 16), .align_mul = 4);
-            nir_def *gs_r2 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 20), .align_mul = 4);
-            nir_def *gs_r3 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 24), .align_mul = 4);
-            nir_def *gs_r4 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 28), .align_mul = 4);
-            nir_def *ps_r1 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 32), .align_mul = 4);
-            nir_def *ps_r2 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 36), .align_mul = 4);
-            nir_def *ps_r3 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 40), .align_mul = 4);
-            nir_def *ps_r4 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 44), .align_mul = 4);
-            nir_def *gs_out_cfg = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 48), .align_mul = 4);
-            nir_def *gs_nsgpr = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 52), .align_mul = 4);
-            nir_def *ps_nsgpr = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 56), .align_mul = 4);
-            nir_def *gs_imask = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 60), .align_mul = 4);
-            nir_def *ps_imask = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 64), .align_mul = 4);
-            nir_def *pflags = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 68), .align_mul = 4);
+            nir_def *state_va = load64(b, m_va, 0);
+            nir_def *vs_tmpl = load64(b, m_va, 8);
+            nir_def *ps_tmpl = load64(b, m_va, 16);
+            nir_def *state_dw = load32(b, m_va, 24);
+            nir_def *pflags = load32(b, m_va, 28);
+            nir_def *vs_n = load32(b, m_va, 32);
+            nir_def *ps_n = load32(b, m_va, 36);
+            nir_def *vs_tmpl_bytes = load32(b, m_va, 40);
+            nir_def *ps_tmpl_bytes = load32(b, m_va, 44);
+            nir_def *barrier_dw = load32(b, m_va, 180);
+            nir_def *restart_index = load32(b, m_va, 184);
 
-            nir_def *pso_ok = nir_iand(
-                &b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kPsoFlagValid), 0),
-                nir_iand(&b, nir_iand(&b, nir_ine_imm(&b, gs_va, 0), nir_ine_imm(&b, ps_va, 0)),
-                         nir_iand(&b, nir_ieq_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, gs_va), 255), 0),
-                                  nir_ieq_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, ps_va), 255), 0))));
+            nir_def *ok = nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoValid), 0);
+            ok = nir_iand(&b, ok, nir_ine_imm(&b, state_va, 0));
+            ok = nir_iand(&b, ok, nir_ieq_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, state_va), 3), 0));
+            ok = nir_iand(&b, ok, nir_ule_imm(&b, state_dw, kIcbMaxStateDw));
+            ok = nir_iand(&b, ok, nir_ule_imm(&b, barrier_dw, 32));
+            ok = nir_iand(&b, ok, nir_ule_imm(&b, nir_iadd(&b, state_dw, barrier_dw), kIcbMaxStateDw));
+            ok = nir_iand(&b, ok, nir_iand(&b, nir_ule_imm(&b, vs_n, 16), nir_ule_imm(&b, ps_n, 14)));
 
-            nir_if *pk_if = nir_push_if(&b, pso_ok);
+            nir_if *pk_if = nir_push_if(&b, ok);
             {
-               nir_variable *cur = nir_local_variable_create(b.impl, glsl_uint_type(), "dr_cur");
-               nir_store_var(&b, cur, nir_imm_int(&b, 0), 1);
+               /* Baked register state; the barrier prefix only for slots that ask for one. */
+               nir_def *barrier = nir_ine_imm(&b, nir_iand_imm(&b, sflags, kSlotFlagBarrier), 0);
+               nir_def *first = nir_bcsel(&b, barrier, nir_imm_int(&b, 0), barrier_dw);
+               nir_def *count = nir_isub(&b, nir_iadd(&b, barrier_dw, state_dw), first);
+               emit_copy_dwords(b, dst_va,
+                                nir_iadd(&b, state_va, nir_u2u64(&b, nir_ishl_imm(&b, first, 2))),
+                                count);
+               nir_store_var(&b, cur, count, 1);
 
-               /* NGG GS shader PGM + RSRC1..4 */
-               nir_def *gs_lo = nir_u2u32(&b, nir_ushr_imm(&b, gs_va, 8));
-               nir_def *gs_hi = nir_iand_imm(&b, nir_u2u32(&b, nir_ushr_imm(&b, gs_va, 40)), 0xFF);
-               emit_sh_reg_1(b, dst_va, cur, false, 0x0000B218u, gs_hi);
-               emit_sh_reg_1(b, dst_va, cur, false, 0x0000B21Cu,
-                             nir_bcsel(&b, nir_ine_imm(&b, gs_r3, 0), gs_r3, nir_imm_int(&b, static_cast<int>(0xFFFFFDFDu))));
-               emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpSetShReg, 4u))));
-               emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(sh_off(0x0000B220u))));
-               emit_dw(b, dst_va, cur, nir_bcsel(&b, nir_ine_imm(&b, gs_r4, 0), gs_r4,
-                                                 nir_imm_int(&b, static_cast<int>((127u << 16) | (1u << 11) | 0x3FFu))));
-               emit_dw(b, dst_va, cur, gs_lo);
-               emit_dw(b, dst_va, cur, gs_r1);
-               emit_dw(b, dst_va, cur, gs_r2);
+               /* Stage binding tables: the CPU template plus this command's buffers. */
+               nir_def *table_base = nir_iadd(
+                   &b, out_stage_va,
+                   nir_u2u64(&b, nir_imul(&b, nir_imul_imm(&b, k, 2), stage_stride)));
+               nir_def *vs_st = emit_draw_stage_table(
+                   b, nir_iand(&b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoVsStageTable), 0),
+                               nir_iand(&b, nir_ine_imm(&b, out_stage_va, 0),
+                                        nir_uge(&b, stage_stride, vs_tmpl_bytes))),
+                   table_base, vs_tmpl, vs_tmpl_bytes, nir_iadd_imm(&b, s_va, 80),
+                   inherit_bufs, zero_page_va);
+               nir_def *ps_st = emit_draw_stage_table(
+                   b, nir_iand(&b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoPsStageTable), 0),
+                               nir_iand(&b, nir_ine_imm(&b, out_stage_va, 0),
+                                        nir_uge(&b, stage_stride, ps_tmpl_bytes))),
+                   nir_iadd(&b, table_base, nir_u2u64(&b, stage_stride)), ps_tmpl, ps_tmpl_bytes,
+                   nir_iadd_imm(&b, s_va, 328), inherit_bufs, zero_page_va);
 
-               /* PS shader PGM + RSRC1..4 + GS_OUT_CONFIG_PS */
-               nir_def *ps_lo = nir_u2u32(&b, nir_ushr_imm(&b, ps_va, 8));
-               nir_def *ps_hi = nir_iand_imm(&b, nir_u2u32(&b, nir_ushr_imm(&b, ps_va, 40)), 0xFF);
-               emit_sh_reg_1(b, dst_va, cur, false, 0x0000B018u,
-                             nir_bcsel(&b, nir_ine_imm(&b, ps_r3, 0), ps_r3, nir_imm_int(&b, 0x0000FFFF)));
-               emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpSetShReg, 5u))));
-               emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(sh_off(0x0000B01Cu))));
-               emit_dw(b, dst_va, cur, nir_bcsel(&b, nir_ine_imm(&b, ps_r4, 0), ps_r4,
-                                                 nir_imm_int(&b, static_cast<int>((1u << 10) | 0x3FFu))));
-               emit_dw(b, dst_va, cur, ps_lo);
-               emit_dw(b, dst_va, cur, ps_hi);
-               emit_dw(b, dst_va, cur, ps_r1);
-               emit_dw(b, dst_va, cur, ps_r2);
-               emit_sh_reg_1(b, dst_va, cur, false, 0x0000B0C4u, gs_out_cfg);
+               nir_def *vtx_base = nir_bcsel(&b, is_indexed, base_vtx, first_vi);
+               emit_draw_user_data(b, dst_va, cur, 0x0000B230u, nir_iadd_imm(&b, m_va, 60), vs_n,
+                                   nir_iand_imm(&b, pflags, kRpsoVsStageTable), vs_st, vtx_base,
+                                   base_inst, nir_iadd_imm(&b, m_va, 48),
+                                   nir_iadd_imm(&b, s_va, 80), inherit_bufs, zero_page_va, true);
+               emit_draw_user_data(b, dst_va, cur, 0x0000B030u, nir_iadd_imm(&b, m_va, 124), ps_n,
+                                   nir_iand_imm(&b, pflags, kRpsoPsStageTable), ps_st, vtx_base,
+                                   base_inst, nir_iadd_imm(&b, m_va, 52),
+                                   nir_iadd_imm(&b, s_va, 328), inherit_bufs, zero_page_va, false);
 
-               /* GS & PS User Data SGPRs */
-               nir_def *s_vs_st = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 64), .align_mul = 8);
-               nir_def *s_ps_st = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 72), .align_mul = 8);
-               nir_def *auto_vs = nir_bcsel(
-                   &b, nir_ine_imm(&b, out_stage_va, 0),
-                   nir_iadd(&b, out_stage_va, nir_imul_imm(&b, nir_u2u64(&b, k), 2u * kIcbStageTableStrideBytes)),
-                   zero_page_va);
-               nir_def *auto_ps = nir_bcsel(
-                   &b, nir_ine_imm(&b, out_stage_va, 0),
-                   nir_iadd_imm(&b, auto_vs, kIcbStageTableStrideBytes), zero_page_va);
-               nir_def *eff_vs_st = nir_bcsel(&b, nir_ine_imm(&b, s_vs_st, 0), s_vs_st, auto_vs);
-               nir_def *eff_ps_st = nir_bcsel(&b, nir_ine_imm(&b, s_ps_st, 0), s_ps_st, auto_ps);
-
-               emit_user_data_sh_packet(b, dst_va, cur, false, 0x0000B230u, eff_vs_st, nir_imm_int64(&b, 0),
-                                        gs_imask, gs_nsgpr, nir_iadd_imm(&b, s_va, 80),
-                                        inherit_bufs, parent_vtx_bufs, parent_buf_cnt, zero_page_va);
-               emit_user_data_sh_packet(b, dst_va, cur, false, 0x0000B030u, eff_ps_st, nir_imm_int64(&b, 0),
-                                        ps_imask, ps_nsgpr, nir_iadd_imm(&b, s_va, 328),
-                                        inherit_bufs, parent_frg_bufs, parent_buf_cnt, zero_page_va);
-
-               /* Map Metal primitive_type (0..4) -> GFX12 VGT_PRIMITIVE_TYPE (1,2,3,4,6) & OUTPRIM (0,1,2) */
-               nir_def *gfx_prim = nir_bcsel(
-                   &b, nir_ieq_imm(&b, prim_type, 4), nir_imm_int(&b, 6),
-                   nir_iadd_imm(&b, prim_type, 1));
+               /* Metal primitive type 0..4 -> VGT_PRIMITIVE_TYPE (1,2,3,4,6) and OUTPRIM. */
+               nir_def *gfx_prim = nir_bcsel(&b, nir_ieq_imm(&b, prim, 4), nir_imm_int(&b, 6),
+                                             nir_iadd_imm(&b, prim, 1));
                nir_def *out_prim = nir_bcsel(
-                   &b, nir_ieq_imm(&b, prim_type, 0), nir_imm_int(&b, 0),
-                   nir_bcsel(&b, nir_ule_imm(&b, prim_type, 2), nir_imm_int(&b, 1), nir_imm_int(&b, 2)));
+                   &b, nir_ieq_imm(&b, prim, 0), nir_imm_int(&b, 0),
+                   nir_bcsel(&b, nir_ule_imm(&b, prim, 2), nir_imm_int(&b, 1), nir_imm_int(&b, 2)));
                emit_ucfg_idx_1(b, dst_va, cur, 0x00030908u, 1u, gfx_prim);
                emit_ucfg_1(b, dst_va, cur, 0x00030998u, out_prim);
 
+               nir_if *restart_if = nir_push_if(&b, is_indexed);
+               {
+                  nir_def *strip = nir_ior(&b, nir_ieq_imm(&b, prim, 2), nir_ieq_imm(&b, prim, 4));
+                  nir_def *off = nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoRestartOff), 0);
+                  nir_def *on = nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoRestartOn), 0);
+                  nir_def *restart = nir_ior(&b, on, nir_iand(&b, strip, nir_inot(&b, off)));
+                  emit_ucfg_1(b, dst_va, cur, 0x0003092Cu,
+                              nir_ior_imm(&b, nir_b2i32(&b, restart), 1 << 2));
+                  nir_if *en_if = nir_push_if(&b, restart);
+                  {
+                     emit_dw(b, dst_va, cur,
+                             nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpSetContextReg, 1u))));
+                     emit_dw(b, dst_va, cur,
+                             nir_imm_int(&b, static_cast<int>((0x0002840Cu - 0x00028000u) >> 2)));
+                     emit_dw(b, dst_va, cur, restart_index);
+                  }
+                  nir_pop_if(&b, en_if);
+               }
+               nir_pop_if(&b, restart_if);
+
                emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpNumInstances, 0u))));
                emit_dw(b, dst_va, cur, inst_cnt);
-
-               nir_def *vtx_off = nir_bcsel(&b, is_indexed, base_vtx, first_vi);
-               emit_ucfg_1(b, dst_va, cur, 0x00030928u, vtx_off);
-               emit_ucfg_1(b, dst_va, cur, 0x00030968u, base_inst);
+               /* The vertex shader adds both bases from its user data. */
+               emit_ucfg_1(b, dst_va, cur, 0x00030928u, nir_imm_int(&b, 0));
+               emit_ucfg_1(b, dst_va, cur, 0x00030968u, nir_imm_int(&b, 0));
 
                nir_if *idx_if = nir_push_if(&b, is_indexed);
                {
                   emit_ucfg_idx_1(b, dst_va, cur, 0x0003090Cu, 2u, idx_type);
-                  nir_def *shift = nir_bcsel(&b, nir_ieq_imm(&b, idx_type, 1), nir_imm_int(&b, 2), nir_imm_int(&b, 1));
+                  nir_def *shift = nir_bcsel(&b, nir_ieq_imm(&b, idx_type, 1), nir_imm_int(&b, 2),
+                                             nir_imm_int(&b, 1));
                   nir_def *eff_ib = nir_iadd(&b, ib_va, nir_ishl(&b, nir_u2u64(&b, first_vi), shift));
                   nir_def *eff_max = nir_bcsel(&b, nir_ine_imm(&b, max_idx, 0), max_idx, vtx_cnt);
                   emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpDrawIndex2, 4u))));
@@ -873,17 +1028,14 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
                }
                nir_pop_if(&b, idx_if);
 
-               nir_if *vrs_if = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kPsoFlagHasVrsExport), 0));
+               nir_if *wa_if = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kRpsoPostDrawBop), 0));
                {
                   emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(pkt3_gfx(kOpReleaseMem, 6u))));
                   emit_dw(b, dst_va, cur, nir_imm_int(&b, static_cast<int>(kEventBopTs)));
                   for (int z = 0; z < 6; ++z)
                      emit_dw(b, dst_va, cur, nir_imm_int(&b, 0));
                }
-               nir_pop_if(&b, vrs_if);
-
-               emit_nop_window(b, dst_va, nir_load_var(&b, cur), kIcbDrawSlotPm4Dw, false);
-               nir_store_var(&b, emitted_ok, nir_imm_true(&b), 1);
+               nir_pop_if(&b, wa_if);
             }
             nir_pop_if(&b, pk_if);
          }
@@ -891,9 +1043,8 @@ gm_meta_build_icb_expand_draw_nir(const nir_shader_compiler_options *nir_opts)
       }
       nir_pop_if(&b, range_if);
 
-      nir_if *need_nop = nir_push_if(&b, nir_inot(&b, nir_load_var(&b, emitted_ok)));
-      emit_nop_window(b, dst_va, nir_imm_int(&b, 0), kIcbDrawSlotPm4Dw, false);
-      nir_pop_if(&b, need_nop);
+      /* The rest of the window, or all of it for a rejected slot. */
+      emit_nop_window(b, dst_va, nir_load_var(&b, cur), kIcbDrawSlotPm4Dw, false);
 
       emit_ib_chain_tail_if_last_in_chunk(b, chunk_idx, local_i, cmds_per_ib, chunk_cnt,
                                           output_slots, out_ib_va, chunk_stride,

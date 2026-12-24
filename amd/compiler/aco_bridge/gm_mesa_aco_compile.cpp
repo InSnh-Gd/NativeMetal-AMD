@@ -154,10 +154,20 @@ gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
    return progress;
 }
 
+/* Argument buffer members (descriptor set 2 and up) are fetched from the resource
+ * heap, not from the stage table. */
+bool
+icb_handle_is_heap_resource(nir_def *handle)
+{
+   uint32_t desc_set = 0;
+   nir_def *slot = nullptr;
+   return decode_vulkan_res_index(handle, desc_set, slot) && desc_set >= 2u;
+}
+
 /* ICB Stage Binding Tables are 512-byte strided but only 448 bytes (buffer VAs,
  * grid/workgroup/local-size metadata) are populated. Reject NIR that would read
- * buffer lengths (+512), image/sampler T#/V# (+1024/+5120), or Tier-1 argbuf
- * descriptors (+6144) before the descriptor pass rewrites them. */
+ * buffer lengths (+512) or directly bound image/sampler descriptors (+1024/+5120)
+ * before the descriptor pass rewrites them. */
 bool
 icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *out_reason)
 {
@@ -165,8 +175,16 @@ icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *ou
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
             if (instr->type == nir_instr_type_tex) {
-               *out_reason = "texture/sampler access exceeds ICB stage-table 448-byte descriptor budget";
-               return true;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; ++i) {
+                  if ((tex->src[i].src_type == nir_tex_src_texture_handle ||
+                       tex->src[i].src_type == nir_tex_src_sampler_handle) &&
+                      !icb_handle_is_heap_resource(tex->src[i].src.ssa)) {
+                     *out_reason = "directly bound or constexpr texture/sampler does not fit the ICB stage table";
+                     return true;
+                  }
+               }
+               continue;
             }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -186,7 +204,9 @@ icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *ou
             case nir_intrinsic_image_atomic_swap:
             case nir_intrinsic_image_size:
             case nir_intrinsic_image_samples:
-               *out_reason = "image/argbuf descriptor access exceeds ICB 448-byte stage-table ABI";
+               if (icb_handle_is_heap_resource(nir_instr_as_intrinsic(instr)->src[0].ssa))
+                  break;
+               *out_reason = "directly bound image does not fit the ICB stage table";
                return true;
             default:
                break;

@@ -33,7 +33,7 @@ entry:
   call void @air.reset_compute_command(ptr addrspace(1) %icb, i32 %slot)
   call void @air.copy_compute_command(ptr addrspace(1) %icb, i32 %slot, ptr addrspace(1) %icb2, i32 %slot2)
   call void @air.set_pipeline_state_compute_command(ptr addrspace(1) %icb, i32 %slot, ptr addrspace(1) %pso)
-  call void @air.set_kernel_buffer_compute_command(ptr addrspace(1) %icb, i32 %slot, ptr addrspace(1) %buf, i64 128, i32 %idx)
+  call void @air.set_kernel_buffer_compute_command(ptr addrspace(1) %icb, i32 %slot, ptr addrspace(1) %buf, i64 -1, i32 %idx)
   call void @air.set_barrier_compute_command(ptr addrspace(1) %icb, i32 %slot)
   call void @air.clear_barrier_compute_command(ptr addrspace(1) %icb, i32 %slot)
   call void @air.set_threadgroup_memory_length_compute_command(ptr addrspace(1) %icb, i32 %slot, i64 128, i32 0)
