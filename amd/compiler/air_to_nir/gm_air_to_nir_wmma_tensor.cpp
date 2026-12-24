@@ -59,6 +59,11 @@ bool parse_tensor_type_name(std::string_view name, GmAirTensorSlotInfo &slot) {
             return true;
         }
     }
+    if (element == "metal_fp8_e4m3_format" || element == "metal_fp8_e5m2_format") {
+        slot.element_type = element == "metal_fp8_e4m3_format" ? kGmAirTensorFp8E4M3 : kGmAirTensorFp8E5M2;
+        slot.element_bytes = 1;
+        return true;
+    }
     const bool is_unsigned = element == "uint4b_format" || element == "uint4" || element == "packed_uint4";
     slot.element_type = is_unsigned ? kGmAirTensorUint4 : kGmAirTensorInt4;
     return is_unsigned || element == "int4b_format" || element == "int4" || element == "packed_int4";
@@ -69,7 +74,9 @@ bool is_tensor_descriptor_intrinsic(const std::string &name) {
            tensor_text_starts_with(name, "air.tensor_ops.") ||
            tensor_text_starts_with(name, "mpp.tensor_ops.matmul2d") ||
            tensor_text_contains(name, "tensor_ops8matmul2d") ||
-           (tensor_text_starts_with(name, "air.") && tensor_text_contains(name, "_global_tensor"));
+           (tensor_text_starts_with(name, "air.") && tensor_text_contains(name, "_global_tensor")) ||
+           tensor_text_starts_with(name, "air.get_tensor_") || tensor_text_starts_with(name, "air.read_tensor.") ||
+           tensor_text_starts_with(name, "air.write_tensor.");
 }
 
 bool is_matmul2d_intrinsic(const std::string &name) {

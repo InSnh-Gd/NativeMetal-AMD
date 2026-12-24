@@ -17,6 +17,7 @@
 #define GM_MESA_GFX_BRIDGE_H
 
 #include "gm_mesa_aco_bridge.h"
+#include "gm_ngg_cull_state.h"
 
 #include <array>
 #include <cstdint>
@@ -49,6 +50,9 @@ static constexpr uint32_t kGmRingOffTessOffchipDesc = 80u;
 static constexpr uint32_t kGmNggcCullFaceNegativeDet = 1u << 0;
 static constexpr uint32_t kGmNggcCullFacePositiveDet = 1u << 1;
 static constexpr uint32_t kGmNggcSmallPrimitives = 1u << 2;
+static_assert(kGmNggcCullFaceNegativeDet == 1u && kGmNggcCullFacePositiveDet == 2u &&
+                  kGmNggcSmallPrimitives == 4u,
+              "gm_ngg_cull_state.h writes these bits");
 static constexpr uint32_t kGmGfx12MaxVsInlineBuffers = 4u;
 static constexpr uint32_t kGmGfx12MaxFsInlineBuffers = 5u;
 static constexpr uint32_t kGmGfx12MaxColorTargets = 8u;
@@ -291,6 +295,10 @@ struct GmGfxIoLinkInfo {
 
    bool link_opt_varyings_applied = false;
    bool ngg_culling_enabled = false;
+   /* Subgroup limits of a culling pipeline, for GE_CNTL and GE_MAX_OUTPUT_PER_SUBGROUP. */
+   uint32_t ngg_max_esverts = 0;
+   uint32_t ngg_max_gsprims = 0;
+   uint32_t ngg_max_out_verts = 0;
    uint32_t pre_link_vs_output_stores = 0;
    uint32_t post_link_vs_output_stores = 0;
 };
@@ -314,7 +322,7 @@ struct GmGfxCompileOptions {
    bool flip_y_in_vs = false; /* false => viewport handles Metal Y-flip (default) */
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
-   bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */
+   bool enable_ngg_culling = false;      /* The caller fills the stage table cull settings; GARNET_NGGC=0 overrides */
    bool enable_rt_lowering = true;       /* Lower ray_query (rq_*) in VS/FS stages */
    gm_gfx12_rt_lower_options rt_opts = {};
    bool fs_has_epilog = false;

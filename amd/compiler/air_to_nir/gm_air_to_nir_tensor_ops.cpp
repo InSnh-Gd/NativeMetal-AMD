@@ -5,7 +5,8 @@
 //
 // An inline tensor is a private object of the size Metal reserves for it:
 //   +0  data address: 64-bit device address, or byte offset into threadgroup/thread memory
-//   +8  header, one index wide: element code | rank << 8 | present << 15
+//   +8  header, one index wide: element code | odd << 4 | rank << 8 | present << 15
+//       (odd: a packed 4-bit view starts with the high half of its first byte)
 //   +8+W        extents[rank], one index each, innermost first
 //   +8+W(1+rank) strides[rank], one index each, in elements
 #include "gm_air_to_nir_tensor_ops.h"
@@ -17,6 +18,14 @@ namespace gm::air::detail {
 namespace {
 
 constexpr uint32_t kHeaderPresent = 1u << 15;
+constexpr uint32_t kHeaderOdd = 1u << 4;
+
+// Element code of the typed tensor intrinsics.
+TensorElem elem_from_code(uint64_t code) {
+    if (code == 20u) return TensorElem::I4;
+    if (code == 21u) return TensorElem::U4;
+    return code <= static_cast<uint32_t>(TensorElem::U32) ? static_cast<TensorElem>(code) : TensorElem::None;
+}
 
 std::vector<std::string> split_name(const std::string &name) {
     std::vector<std::string> parts;
@@ -31,7 +40,7 @@ std::vector<std::string> split_name(const std::string &name) {
 }
 
 bool parse_space(const std::string &text, TensorSpace &space) {
-    if (text == "global") space = TensorSpace::Device;
+    if (text == "global" || text == "constant") space = TensorSpace::Device;
     else if (text == "local") space = TensorSpace::Threadgroup;
     else if (text == "private") space = TensorSpace::Thread;
     else return false;
@@ -61,7 +70,7 @@ unsigned tensor_elem_bits(TensorElem e) {
     switch (e) {
     case TensorElem::F32: case TensorElem::I32: case TensorElem::U32: return 32;
     case TensorElem::F16: case TensorElem::BF16: case TensorElem::I16: case TensorElem::U16: return 16;
-    case TensorElem::I8: case TensorElem::U8: return 8;
+    case TensorElem::I8: case TensorElem::U8: case TensorElem::FP8E4M3: case TensorElem::FP8E5M2: return 8;
     case TensorElem::I4: case TensorElem::U4: return 4;
     case TensorElem::None: break;
     }
@@ -187,12 +196,27 @@ bool TensorOpsLowering::global_view(const PointerRef &p, uint32_t rank, TensorEl
                                                              : "tensor handle has no traceable descriptor");
     }
     nir_def *desc = l.materialize_buffer_va(p);
-    if (!desc) return unsupported("tensor descriptors are only readable in compute functions");
+    // Graphics stages bind the descriptor as an ordinary buffer without a visible address.
+    const uint32_t word = desc ? UINT32_MAX : int_type(32);
+    if (!desc && (!bound || word == UINT32_MAX)) return unsupported("tensor handle has no traceable descriptor");
 
     // A handle read from memory can be null; a bound slot cannot.
     std::vector<nir_def *> fields;
     nir_if *present = bound ? nullptr : nir_push_if(&b, nir_ine_imm(&b, desc, 0));
+    bool readable = true;
     auto field = [&](uint32_t offset, unsigned bits) {
+        if (!desc) {
+            nir_def *words[2] = {};
+            for (unsigned i = 0; i < bits / 32u; ++i) {
+                PointerRef at = p;
+                at.byte_offset = nir_iadd_imm(&b, p.byte_offset ? p.byte_offset : nir_imm_int(&b, 0), offset + i * 4u);
+                AirVal v;
+                readable = readable && l.lower_load(at, word, 4, v) && v.ssa;
+                words[i] = readable ? v.ssa : nir_imm_int(&b, 0);
+            }
+            fields.push_back(bits == 64 ? nir_pack_64_2x32_split(&b, words[0], words[1]) : words[0]);
+            return;
+        }
         fields.push_back(nir_load_global(&b, 1, bits, nir_iadd_imm(&b, desc, offset),
                                          .access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                                          .align_mul = bits / 8));
@@ -205,6 +229,7 @@ bool TensorOpsLowering::global_view(const PointerRef &p, uint32_t rank, TensorEl
         field(kGmAirTensorDescExtentsOffset + axis * 8u, 64);
         field(kGmAirTensorDescByteStridesOffset + axis * 8u, 64);
     }
+    if (!readable) return l.status_ == GM_AIR_OK && unsupported("tensor descriptor");
     if (present) {
         nir_push_else(&b, present);
         std::vector<nir_def *> zeros;
@@ -221,9 +246,8 @@ bool TensorOpsLowering::global_view(const PointerRef &p, uint32_t rank, TensorEl
     const unsigned bits = tensor_elem_bits(elem);
     view.elem_bytes = elem == TensorElem::None ? nir_u2u64(&b, fields[2]) : nir_imm_int64(&b, bits / 8);
     view.valid = nir_iand(&b, nir_ine_imm(&b, fields[0], 0), nir_ieq_imm(&b, fields[1], rank));
-    view.valid = nir_iand(&b, view.valid,
-                          elem == TensorElem::None ? nir_ine_imm(&b, fields[2], 0)
-                                                   : nir_ieq_imm(&b, fields[2], bits / 8));
+    if (elem != TensorElem::None) view.valid = nir_iand(&b, view.valid, nir_ieq_imm(&b, fields[2], bits / 8));
+    view.odd = nir_imm_int64(&b, 0);
     for (uint32_t d = 0; d < rank; ++d) {
         view.extent[d] = fields[3 + 2 * d];
         view.stride[d] = fields[4 + 2 * d];
@@ -256,9 +280,13 @@ bool TensorOpsLowering::private_view(const PointerRef &p, uint32_t rank, TensorE
     } else {
         view.elem_bytes = nir_imm_int64(&b, tensor_elem_bits(elem) / 8);
     }
+    nir_def *packed = nir_ieq_imm(&b, view.elem_bytes, 0);
+    view.odd = nir_u2u64(&b, nir_iand_imm(&b, nir_ushr_imm(&b, header, 4), 1));
     for (uint32_t d = 0; d < rank; ++d) {
+        nir_def *stride = item(1 + rank + d);
         view.extent[d] = item(1 + d);
-        view.stride[d] = nir_imul(&b, item(1 + rank + d), view.elem_bytes);
+        view.stride[d] = nir_bcsel(&b, packed, d ? nir_ishr_imm(&b, stride, 1) : nir_imm_int64(&b, 0),
+                                   nir_imul(&b, stride, view.elem_bytes));
     }
     if (space == TensorSpace::Thread) {
         const auto it = l.tensor_thread_data_.find(var);
@@ -301,6 +329,15 @@ nir_def *TensorOpsLowering::stride_elements(const TensorView &view, unsigned dim
     return nir_bcsel(&b, nir_ieq_imm(&b, view.elem_bytes, 0), packed, nir_ishr(&b, view.stride[dim], shift));
 }
 
+// Byte offset of a coordinate. Two packed elements share a byte along the innermost axis.
+nir_def *TensorOpsLowering::axis_offset(const TensorView &view, unsigned dim, nir_def *at) {
+    nir_def *offset = nir_imul(&b, at, view.stride[dim]);
+    if (dim) return offset;
+    nir_def *packed = nir_ushr_imm(&b, nir_iadd(&b, at, view.odd), 1);
+    return nir_bcsel(&b, nir_ieq_imm(&b, view.elem_bytes, 0), packed, offset);
+}
+
+// Packed tensors are accessed by the byte: the pointer names the pair of elements at `coords`.
 PointerRef TensorOpsLowering::element_pointer(const TensorView &view, nir_def *const *coords,
                                               uint32_t pointee) {
     nir_def *offset = nir_imm_int64(&b, 0);
@@ -308,7 +345,7 @@ PointerRef TensorOpsLowering::element_pointer(const TensorView &view, nir_def *c
     for (uint32_t d = 0; d < view.rank; ++d) {
         // Extents are non-negative, so one unsigned compare also rejects negative coordinates.
         guard = nir_iand(&b, guard, nir_ult(&b, coords[d], view.extent[d]));
-        offset = nir_iadd(&b, offset, nir_imul(&b, coords[d], view.stride[d]));
+        offset = nir_iadd(&b, offset, axis_offset(view, d, coords[d]));
     }
     PointerRef on{};
     on.pointee_tid = pointee;
@@ -350,19 +387,8 @@ PointerRef TensorOpsLowering::element_pointer(const TensorView &view, nir_def *c
 
 /* ---- intrinsics on views ---- */
 
-// Two elements share a byte, so no element of such a tensor has an address or a vector value.
-bool TensorOpsLowering::maybe_packed(const PointerRef &p) const {
-    if (p.kind == PtrKind::DeviceBuffer) {
-        const GmAirTensorSlotInfo *slot = l.find_tensor_slot(p.metal_index);
-        return slot && (slot->element_type == kGmAirTensorInt4 || slot->element_type == kGmAirTensorUint4);
-    }
-    for (const auto &arg : l.entry_.inputs)
-        for (const auto &field : arg.argbuf_fields)
-            if (field.kind == AirArgKind::Tensor && contains(field.type_name, "int4")) return true;
-    return false;
-}
-
-// air.init_strided_private_tensor.iN.<space>(object, rank, data, extents, strides, element code)
+// air.init_strided_private_tensor.iN.<space>(object, rank, data, extents, strides, element code
+//                                            [, scales, scale type, scale code])
 bool TensorOpsLowering::lower_init() {
     const auto parts = split_name(name);
     unsigned index_bytes = 0;
@@ -370,10 +396,15 @@ bool TensorOpsLowering::lower_init() {
     TensorSpace space;
     uint64_t rank = 0, code = 0;
     if (parts.size() < 4 || !index_format(parts[2], index_bytes, is_signed) || !parse_space(parts[3], space) ||
-        args.size() != 6 || !args[0].is_ptr || !constant(1, rank) || rank > kGmAirTensorDescMaxRank ||
+        (args.size() != 6 && args.size() != 9) || !args[0].is_ptr || !constant(1, rank) || rank > kGmAirTensorDescMaxRank ||
         !constant(5, code))
         return unsupported("form");
-    if (code > static_cast<uint32_t>(TensorElem::U32)) return unsupported("packed element");
+    const TensorElem elem = elem_from_code(code);
+    if (elem == TensorElem::None) return unsupported("element type");
+    uint64_t scale_type = 0, scale_code = 0;
+    if (args.size() == 9 && (!null_operand(6) || !constant(7, scale_type) || scale_type || !constant(8, scale_code) ||
+                             (scale_code & 0xffu) != 0xffu))
+        return unsupported("scale factors");
     nir_def *extents[kGmAirTensorDescMaxRank], *strides[kGmAirTensorDescMaxRank];
     if (!read_indices(3, rank, index_bytes, true, extents) || !read_indices(4, rank, index_bytes, true, strides))
         return false;
@@ -399,7 +430,7 @@ bool TensorOpsLowering::lower_init() {
             if (!fresh && it->second != var) return unsupported("one tensor object views two thread arrays");
         }
     }
-    return write_private(args[0].ptr, rank, nir_imm_int64(&b, code), index_bytes, address, present, extents, strides);
+    return write_private(args[0].ptr, rank, nir_imm_int64(&b, static_cast<uint32_t>(elem)), index_bytes, address, present, extents, strides);
 }
 
 // air.slice_private_tensor_{global,private}_tensor.{s,u}.iN(object, source, rank, offsets?, extents?)
@@ -415,10 +446,16 @@ bool TensorOpsLowering::lower_slice() {
     TensorView src;
     nir_def *code = nullptr;
     if (from_global) {
-        if (maybe_packed(args[1].ptr)) return unsupported("packed element");
         if (!global_view(args[1].ptr, rank, TensorElem::None, src)) return false;
-        if (src.elem == TensorElem::None) return unsupported("element type of the source is unknown");
-        code = nir_imm_int64(&b, static_cast<uint32_t>(src.elem));
+        if (src.elem != TensorElem::None) {
+            code = nir_imm_int64(&b, static_cast<uint32_t>(src.elem));
+        } else {
+            // A handle from an argument buffer: later accesses only need the element size.
+            code = nir_imm_int64(&b, static_cast<uint32_t>(TensorElem::I4));
+            for (TensorElem e : {TensorElem::U8, TensorElem::F16, TensorElem::F32})
+                code = nir_bcsel(&b, nir_ieq_imm(&b, src.elem_bytes, tensor_elem_bits(e) / 8),
+                                 nir_imm_int64(&b, static_cast<uint32_t>(e)), code);
+        }
     } else {
         nir_variable *from, *to;
         nir_def *from_off, *to_off;
@@ -436,30 +473,49 @@ bool TensorOpsLowering::lower_slice() {
     nir_def *offsets[kGmAirTensorDescMaxRank] = {}, *wanted[kGmAirTensorDescMaxRank] = {};
     if (!null_operand(3) && !read_indices(3, rank, index_bytes, is_signed, offsets)) return false;
     if (!null_operand(4) && !read_indices(4, rank, index_bytes, is_signed, wanted)) return false;
-    nir_def *address = src.base, *zero = nir_imm_int64(&b, 0);
+    nir_def *address = src.base, *zero = nir_imm_int64(&b, 0), *odd = src.odd;
     nir_def *extents[kGmAirTensorDescMaxRank], *strides[kGmAirTensorDescMaxRank];
     for (uint32_t d = 0; d < rank; ++d) {
         // A slice never reaches past its source, even when it asks for a larger tile.
         nir_def *room = src.extent[d];
         if (offsets[d]) {
-            address = nir_iadd(&b, address, nir_imul(&b, offsets[d], src.stride[d]));
+            address = nir_iadd(&b, address, axis_offset(src, d, offsets[d]));
+            if (!d) odd = nir_iadd(&b, odd, offsets[d]);
             room = nir_bcsel(&b, nir_ult(&b, offsets[d], room), nir_isub(&b, room, offsets[d]), zero);
         }
         extents[d] = wanted[d] ? nir_imax(&b, nir_imin(&b, wanted[d], room), zero) : room;
         strides[d] = stride_elements(src, d);
     }
+    odd = nir_iand(&b, nir_iand_imm(&b, odd, 1), nir_b2i64(&b, nir_ieq_imm(&b, src.elem_bytes, 0)));
+    code = nir_ior(&b, code, nir_imul_imm(&b, odd, kHeaderOdd));
     return write_private(args[0].ptr, rank, code, index_bytes, address, src.valid, extents, strides);
 }
 
-// air.get_{extent,stride}_{global,private}_tensor.iN(tensor, rank, dim)
+// air.get_{extent,stride}_{global,private}_tensor.iN(tensor, rank, dim[, plane 0])
+// air.get_tensor_{extent,stride}[.iN](tensor, dim)
 bool TensorOpsLowering::lower_query(bool is_extent) {
+    if (starts_with(name, "air.get_tensor_")) {
+        if (args.size() != 2 || !args[0].is_ptr || !args[1].ssa) return unsupported("form");
+        const GmAirTensorSlotInfo *slot = args[0].ptr.kind == PtrKind::DeviceBuffer ? l.find_tensor_slot(args[0].ptr.metal_index) : nullptr;
+        if (!slot || !slot->rank_known) return unsupported("rank of the tensor is unknown");
+        TensorView view;
+        if (!global_view(args[0].ptr, slot->rank, TensorElem::None, view)) return false;
+        const bool long_index = name.size() > 4 && name.compare(name.size() - 4, 4, ".i64") == 0;
+        nir_def *result = nir_imm_int64(&b, 0), *wanted = l.as_u32(args[1].ssa);
+        for (uint32_t d = 0; d < slot->rank; ++d)
+            result = nir_bcsel(&b, nir_ieq_imm(&b, wanted, d), is_extent ? view.extent[d] : stride_elements(view, d), result);
+        out.ssa = long_index ? result : nir_u2u32(&b, result);
+        return true;
+    }
     const auto parts = split_name(name);
     unsigned index_bytes = 0;
     bool is_signed = true;
     uint64_t rank = 0, dim = 0;
-    if (parts.size() < 3 || !index_format(parts[2], index_bytes, is_signed) || args.size() != 3 ||
+    if (parts.size() < 3 || !index_format(parts[2], index_bytes, is_signed) || (args.size() != 3 && args.size() != 4) ||
         !args[0].is_ptr || !constant(1, rank) || rank > kGmAirTensorDescMaxRank || !args[2].ssa)
         return unsupported("form");
+    uint64_t plane = 0;
+    if (args.size() == 4 && (!constant(3, plane) || plane)) return unsupported("scale factors");
     TensorView view;
     if (contains(name, "_global_tensor")
             ? !global_view(args[0].ptr, rank, TensorElem::None, view)
@@ -489,9 +545,8 @@ bool TensorOpsLowering::lower_data_pointer() {
         args.size() != 4 || !args[0].is_ptr || !constant(3, code))
         return unsupported("form");
     if (!constant(1, rank) || rank > kGmAirTensorDescMaxRank) return unsupported("rank is not a constant up to 16");
-    if (code > static_cast<uint32_t>(TensorElem::U32)) return unsupported("packed element");
-    if (contains(name, "_global_tensor") && maybe_packed(args[0].ptr)) return unsupported("packed element");
-    const auto elem = static_cast<TensorElem>(code);
+    const TensorElem elem = elem_from_code(code);
+    if (elem == TensorElem::None) return unsupported("element type");
     TensorView view;
     if (contains(name, "_global_tensor") ? !global_view(args[0].ptr, rank, elem, view)
                                          : !private_view(args[0].ptr, rank, elem, space, index_bytes, view))
@@ -520,7 +575,6 @@ bool TensorOpsLowering::lower_vector_access(bool is_store) {
     if (parts.size() < 6 || !index_format(parts[3], index_bytes, is_signed) || !parse_space(parts[4], space) ||
         args.size() < least || !args[0].is_ptr || !constant(1, rank) || rank > kGmAirTensorDescMaxRank)
         return unsupported("form");
-    if (contains(name, "_global_tensor") && maybe_packed(args[0].ptr)) return unsupported("packed element");
     const auto &types = l.cur_mod_->types;
     const uint32_t type = is_store ? args[4].type_id : inst.type_id;
     if (type >= types.size() || (is_store && !args[4].ssa)) return unsupported("value type");
@@ -528,18 +582,20 @@ bool TensorOpsLowering::lower_vector_access(bool is_store) {
     const uint32_t scalar = vector ? types[type].elem_type : type;
     const uint32_t count = vector ? types[type].count : 1u;
     const unsigned bytes = l.cur_mod_->type_size_bytes(scalar);
-    if (!count || count > 4 || (count > 1 && !rank)) return unsupported("value type");
+    if (!count || count > 16 || (count > 1 && !rank)) return unsupported("value type");
     TensorView view;
     if (contains(name, "_global_tensor")
             ? !global_view(args[0].ptr, rank, TensorElem::None, view)
             : !private_view(args[0].ptr, rank, TensorElem::None, space, index_bytes, view))
         return false;
-    view.valid = nir_iand(&b, view.valid, nir_ieq_imm(&b, view.elem_bytes, bytes));
-    nir_def *coords[kGmAirTensorDescMaxRank], *lanes[4];
+    // Vectors of a packed tensor are its bytes.
+    nir_def *packed = bytes == 1 ? nir_ieq_imm(&b, view.elem_bytes, 0) : nir_imm_false(&b);
+    view.valid = nir_iand(&b, view.valid, nir_ior(&b, packed, nir_ieq_imm(&b, view.elem_bytes, bytes)));
+    nir_def *coords[kGmAirTensorDescMaxRank], *lanes[16];
     if (!read_indices(2, rank, index_bytes, is_signed, coords)) return false;
     nir_def *first = rank ? coords[0] : nullptr;
     for (uint32_t i = 0; i < count; ++i) {
-        if (i) coords[0] = nir_iadd_imm(&b, first, i);
+        if (i) coords[0] = nir_iadd(&b, first, nir_bcsel(&b, packed, nir_imm_int64(&b, 2 * i), nir_imm_int64(&b, i)));
         const PointerRef p = element_pointer(view, coords, scalar);
         AirVal v;
         v.type_id = scalar;
@@ -555,8 +611,59 @@ bool TensorOpsLowering::lower_vector_access(bool is_store) {
     return true;
 }
 
+// air.read_tensor.<type>(tensor, rank, coords), air.write_tensor.<type>(tensor, rank, coords, value):
+// single elements of a bound tensor, also of a packed one.
+bool TensorOpsLowering::lower_element_access(bool is_store) {
+    const std::string type = name.substr(name.rfind('.') + 1);
+    static constexpr std::pair<const char *, TensorElem> names[] = {
+        {"f32", TensorElem::F32}, {"f16", TensorElem::F16}, {"bf16", TensorElem::BF16}, {"i32", TensorElem::I32},
+        {"u32", TensorElem::U32}, {"i16", TensorElem::I16}, {"u16", TensorElem::U16},   {"i8", TensorElem::I8},
+        {"u8", TensorElem::U8},   {"i4", TensorElem::I4},   {"u4", TensorElem::U4},
+    };
+    TensorElem elem = TensorElem::None;
+    for (const auto &[text, e] : names)
+        if (type == text) elem = e;
+    uint64_t rank = 0;
+    if (elem == TensorElem::None || args.size() != (is_store ? 4u : 3u) || !args[0].is_ptr || !constant(1, rank) ||
+        !rank || rank > kGmAirTensorDescMaxRank || (is_store && !args[3].ssa))
+        return unsupported("form");
+    TensorView view;
+    nir_def *coords[kGmAirTensorDescMaxRank];
+    if (!global_view(args[0].ptr, rank, elem, view) || !read_indices(2, rank, 4, true, coords)) return false;
+    nir_def *in = view.valid, *address = view.base;
+    for (uint32_t d = 0; d < rank; ++d) {
+        in = nir_iand(&b, in, nir_ult(&b, coords[d], view.extent[d]));
+        address = nir_iadd(&b, address, axis_offset(view, d, coords[d]));
+    }
+    const unsigned bits = tensor_elem_bits(elem), width = std::max(8u, bits);
+    nir_if *access = nir_push_if(&b, in);
+    nir_def *value = nullptr;
+    if (bits >= 8) {
+        if (is_store) nir_store_global(&b, args[3].ssa, address, .write_mask = 1, .align_mul = bits / 8);
+        else value = nir_load_global(&b, 1, bits, address, .align_mul = bits / 8);
+    } else if (is_store) {
+        // Threads may write the other half of the byte at the same time.
+        nir_def *bit = nir_iadd(&b, nir_ishl_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, address), 3), 3),
+                                nir_ishl_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, coords[0]), 1), 2));
+        nir_def *word = nir_iand_imm(&b, address, ~3ull);
+        nir_def *nibble = nir_iand_imm(&b, nir_u2u32(&b, args[3].ssa), 15);
+        nir_global_atomic(&b, 32, word, nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, 15), bit)), .atomic_op = nir_atomic_op_iand);
+        nir_global_atomic(&b, 32, word, nir_ishl(&b, nibble, bit), .atomic_op = nir_atomic_op_ior);
+    } else {
+        nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, coords[0]), 1), 2);
+        value = nir_iand_imm(&b, nir_ushr(&b, nir_u2u32(&b, nir_load_global(&b, 1, 8, address, .align_mul = 1)), shift), 15);
+        if (elem == TensorElem::I4) value = nir_ishr_imm(&b, nir_ishl_imm(&b, value, 28), 28);
+        value = nir_u2u8(&b, value);
+    }
+    nir_push_else(&b, access);
+    nir_def *zero = is_store ? nullptr : nir_imm_zero(&b, 1, width);
+    nir_pop_if(&b, access);
+    if (!is_store) out.ssa = nir_if_phi(&b, value, zero);
+    return true;
+}
+
 bool TensorOpsLowering::lower_view_intrinsic(bool &handled) {
-    if (!starts_with(name, "air.") || !contains(name, "_tensor")) return true;
+    if (!starts_with(name, "air.") || !contains(name, "_tensor")) return true; // also get_tensor_extent, read_tensor
     handled = true;
     if (starts_with(name, "air.get_descriptor_size_tensor")) {
         uint64_t rank = 0, bytes = 0;
@@ -566,6 +673,10 @@ bool TensorOpsLowering::lower_view_intrinsic(bool &handled) {
     }
     if (starts_with(name, "air.init_strided_private_tensor.")) return lower_init();
     if (starts_with(name, "air.slice_private_tensor_")) return lower_slice();
+    if (starts_with(name, "air.read_tensor.")) return lower_element_access(false);
+    if (starts_with(name, "air.write_tensor.")) return lower_element_access(true);
+    if (starts_with(name, "air.get_tensor_extent")) return lower_query(true);
+    if (starts_with(name, "air.get_tensor_stride")) return lower_query(false);
     if (starts_with(name, "air.get_extent_")) return lower_query(true);
     if (starts_with(name, "air.get_stride_")) return lower_query(false);
     if (starts_with(name, "air.get_data_pointer_typed_")) return lower_data_pointer();
@@ -589,8 +700,9 @@ bool TensorOpsLowering::lower_view_intrinsic(bool &handled) {
     return unsupported("intrinsic");
 }
 
-bool TensorOpsLowering::fold_alloca_count(const AirModule &mod, const AirFunction &fn, uint32_t value_id,
+bool TensorOpsLowering::fold_alloca_count(AirToNirLowerer &l, const AirFunction &fn, uint32_t value_id,
                                           uint64_t &result, int depth) {
+    const AirModule &mod = *l.cur_mod_;
     if (depth > 12) return false;
     if (const AirConstant *c = mod.lookup_constant(&fn, value_id)) {
         if (c->kind != ValueKind::ConstInt && c->kind != ValueKind::ConstNull) return false;
@@ -600,7 +712,7 @@ bool TensorOpsLowering::fold_alloca_count(const AirModule &mod, const AirFunctio
     const AirInst *i = fn.get_inst(value_id);
     if (!i) return false;
     auto operand = [&](size_t index, uint64_t &v) {
-        return index < i->operands.size() && fold_alloca_count(mod, fn, i->operands[index], v, depth + 1);
+        return index < i->operands.size() && fold_alloca_count(l, fn, i->operands[index], v, depth + 1);
     };
     uint64_t x = 0, y = 0;
     if (i->kind == InstKind::Cast && i->opcode <= 1u) { // trunc, zext
@@ -622,7 +734,7 @@ bool TensorOpsLowering::fold_alloca_count(const AirModule &mod, const AirFunctio
         if (callee->blocks.size() != 1 || !callee->arg_value_ids.empty()) return false;
         for (const auto &r : callee->blocks.front().insts)
             if (r.kind == InstKind::Ret && r.operands.size() == 1)
-                return fold_alloca_count(mod, *callee, r.operands[0], result, depth + 1);
+                return fold_alloca_count(l, *callee, r.operands[0], result, depth + 1);
         return false;
     }
     if (starts_with(callee->name, "air.get_simdgroup_size")) {
@@ -634,11 +746,13 @@ bool TensorOpsLowering::fold_alloca_count(const AirModule &mod, const AirFunctio
         result = (8 + y * (1 + 3 * x) + 7) & ~7ull;
         return true;
     }
-    return fold_cooperative_size(callee->name, operand, result);
+    return fold_cooperative_size(callee->name, operand, result) ||
+           fold_convolution_size(l, fn, *i, callee->name, depth, result);
 }
 
 bool TensorOpsLowering::lower(bool &handled) {
     if (!lower_view_intrinsic(handled) || handled) return !handled || l.status_ == GM_AIR_OK;
+    if (!lower_convolution(handled) || handled) return !handled || l.status_ == GM_AIR_OK;
     return lower_matmul(handled);
 }
 

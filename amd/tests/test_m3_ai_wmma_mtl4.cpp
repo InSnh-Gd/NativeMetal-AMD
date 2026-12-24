@@ -1050,7 +1050,7 @@ test_tensor_abi()
    expect_lower_fail("rank_mismatch", "rank mismatch");
    expect_lower_fail("local_wrapper_rank", "local tensor wrapper");
    expect_classify_fail("bad_address_space", "device address space 1");
-   expect_lower_fail("packed_tensor", "packed element");
+   expect_lower_fail("packed_tensor", "element type mismatch");
 }
 
 void test_mpp(const char *path, bool fixture)
