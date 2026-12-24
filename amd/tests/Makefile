@@ -211,7 +211,7 @@ test_compute_m1_features_release: test_compute_m1_features.cpp $(AIR_FRONTEND_SR
 features-release: test_compute_m1_features_release
 	ACO_DEBUG=validateir,validatera ./test_compute_m1_features_release --bc fixtures/air_e2e_kernels.bc --icb-bc fixtures/air_icb_compute_commands.bc --icb-render-bc fixtures/air_icb_render_commands.bc --icb-bad-bc fixtures/air_icb_compute_commands_bad.bc
 
-test_graphics_gfx12_debug: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc
+test_graphics_gfx12_debug: test_graphics_gfx12.cpp test_ngg_cull_state.h nir_host_eval.h $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc
 	$(CXX) -std=gnu++20 -O0 -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
@@ -223,7 +223,7 @@ test_graphics_gfx12_debug: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE
 graphics-debug: test_graphics_gfx12_debug
 	ACO_DEBUG=validateir,validatera ./test_graphics_gfx12_debug
 
-test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc
+test_graphics_gfx12_release: test_graphics_gfx12.cpp test_ngg_cull_state.h nir_host_eval.h $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_GFX_SRC) fixtures/air_binding_regressions.bc
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \

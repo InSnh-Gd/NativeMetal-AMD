@@ -593,10 +593,21 @@ effective_link_opt_varyings(bool opt_val)
 bool
 effective_ngg_culling(bool opt_val)
 {
-   if (opt_val)
-      return true;
    const char *env = std::getenv("GARNET_NGGC");
-   return env && std::strcmp(env, "1") == 0;
+   if (env && std::strcmp(env, "0") == 0)
+      return false;
+   return opt_val || (env && std::strcmp(env, "1") == 0);
+}
+
+/* The vertex shaders that may run a second time with fewer vertices, after RADV's
+ * radv_consider_culling: only triangles are culled; a shader that writes memory or reads the lane
+ * it runs in would behave differently; and with many outputs the repacking costs more than it saves. */
+static bool
+vs_allows_ngg_culling(const nir_shader *nir, uint32_t verts_per_prim, uint32_t param_exports)
+{
+   return verts_per_prim == 3u && !nir->info.writes_memory &&
+          !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_INVOCATION) &&
+          param_exports <= 12u;
 }
 
 bool
@@ -1270,7 +1281,8 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       nir_shader_gather_info(vs_nir, nir_shader_get_entrypoint(vs_nir));
 
       const bool use_ngg_culling =
-          effective_ngg_culling(opts.enable_ngg_culling) && (opts.num_vertices_per_primitive >= 2u);
+          effective_ngg_culling(opts.enable_ngg_culling) &&
+          vs_allows_ngg_culling(vs_nir, opts.num_vertices_per_primitive, pipe.io_link.vs_out_count);
       pipe.io_link.ngg_culling_enabled = use_ngg_culling;
 
       ac_nir_lower_ngg_options ngg_opts = {};
@@ -1328,6 +1340,27 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       if (!pipe.vs.ok) {
          pipe.error = pipe.vs.error;
          return pipe;
+      }
+      if (use_ngg_culling) {
+         /* Culling keeps each vertex in LDS until the surviving primitives are known, so the
+          * subgroup is sized by that and no longer by the fixed passthrough limits. */
+         ac_ngg_subgroup_info sub = {};
+         if (!ac_ngg_compute_subgroup_info(rad_info->gfx_level, MESA_SHADER_VERTEX, false,
+                                           MESA_PRIM_TRIANGLES, 0, 1, ngg_wg_size, 256, vs_wave_size,
+                                           0, pipe.io_link.ngg_lds_vertex_size,
+                                           pipe.io_link.ngg_lds_scratch_size, false, 0, &sub)) {
+            pipe.error = "no NGG subgroup layout fits this culling vertex shader";
+            return pipe;
+         }
+         pipe.io_link.ngg_max_esverts = sub.hw_max_esverts;
+         pipe.io_link.ngg_max_gsprims = sub.max_gsprims;
+         pipe.io_link.ngg_max_out_verts = sub.max_out_verts;
+         pipe.vs.config.lds_size =
+             std::max<uint32_t>(
+             pipe.vs.config.lds_size,
+             (pipe.io_link.ngg_lds_scratch_size +
+              pipe.io_link.ngg_lds_vertex_size * sub.hw_max_esverts + 1023u) &
+                 ~1023u);
       }
       pipe.vs.inline_buffer_mask = vs_args.inline_buffer_mask;
       for (uint8_t i = 0; i < kGmGfx12MaxVsInlineBuffers; ++i)

@@ -701,8 +701,10 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    lower_gfx_stage_table_descriptors(tes_nir, &ac, stage_table_va, tier2_heap_va,
                                      0u, nullptr, nullptr, 0u, opts.tier2_desc_heap_count);
 
-   const bool use_ngg_culling =
-       effective_ngg_culling(opts.enable_ngg_culling) && (opts.num_vertices_per_primitive >= 2u);
+   /* No caller sets up culling state or subgroup limits for this stage yet, so the environment
+    * alone cannot turn it on. */
+   const bool use_ngg_culling = opts.enable_ngg_culling && effective_ngg_culling(true) &&
+                                opts.num_vertices_per_primitive == 3u;
    pipe.io_link.ngg_culling_enabled = use_ngg_culling;
 
    ac_nir_lower_ngg_options ngg_opts = {};

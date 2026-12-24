@@ -46,12 +46,15 @@ public:
         nir_index_ssa_defs(impl_);
     }
 
+    std::map<std::pair<unsigned, unsigned>, uint32_t> args;
+
     bool run(uint32_t invocation) {
         invocation_ = invocation;
         defs_.assign(impl_->ssa_alloc, Value{});
         derefs_.assign(impl_->ssa_alloc, nullptr);
         vars_.clear();
         ok_ = true;
+        prev_ = nullptr;
         list(&impl_->body);
         return ok_ && !mem_.fault;
     }
@@ -76,13 +79,18 @@ private:
             if (!ok_ || mem_.fault)
                 return true;
             if (node->type == nir_cf_node_block) {
+                phis(nir_cf_node_as_block(node));
                 nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+                    if (instr->type == nir_instr_type_phi)
+                        continue;
                     if (instr->type == nir_instr_type_jump) {
+                        prev_ = nir_cf_node_as_block(node);
                         ok_ &= nir_instr_as_jump(instr)->type == nir_jump_break;
                         return true;
                     }
                     exec(instr);
                 }
+                prev_ = nir_cf_node_as_block(node);
             } else if (node->type == nir_cf_node_if) {
                 nir_if *nif = nir_cf_node_as_if(node);
                 if (list(scalar(nif->condition) ? &nif->then_list : &nif->else_list))
@@ -98,6 +106,19 @@ private:
             }
         }
         return false;
+    }
+
+    /* All phis of a block read the values from before any of them is written. */
+    void phis(nir_block *block) {
+        std::vector<std::pair<unsigned, Value>> next;
+        nir_foreach_phi(phi, block) {
+            nir_foreach_phi_src(src, phi) {
+                if (src->pred == prev_)
+                    next.push_back({phi->def.index, defs_[src->src.ssa->index]});
+            }
+        }
+        for (const auto &n : next)
+            defs_[n.first] = n.second;
     }
 
     void load(Value &out, const uint8_t *p, const nir_def &def) {
@@ -158,6 +179,18 @@ private:
         switch (in->intrinsic) {
         case nir_intrinsic_vulkan_resource_index:
             break;
+        case nir_intrinsic_load_scalar_arg_amd:
+        case nir_intrinsic_load_vector_arg_amd: {
+            /* Shader arguments the test set, by argument index and component. */
+            const unsigned base = nir_intrinsic_base(in);
+            for (unsigned c = 0; c < in->def.num_components; ++c) {
+                const auto it = args.find({base, c});
+                ok_ &= it != args.end();
+                out[c] = nir_const_value{};
+                out[c].u32 = it != args.end() ? it->second : 0u;
+            }
+            break;
+        }
         case nir_intrinsic_load_global_invocation_id:
             out[0].u32 = invocation_;
             break;
@@ -203,6 +236,7 @@ private:
     HostMemory &mem_;
     const uint8_t *ssbo_;
     size_t ssbo_bytes_;
+    nir_block *prev_ = nullptr;
     uint32_t invocation_ = 0u;
     bool ok_ = true;
     std::vector<Value> defs_;
