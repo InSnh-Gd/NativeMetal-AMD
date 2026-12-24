@@ -506,6 +506,8 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                            : (s >= gm::air::kGmFbFetchSlotBase && s < gm::air::kGmFbFetchSlotBase + 8u)
                                ? (gm::air::kGmStageTableColorFetchBase + (s - gm::air::kGmFbFetchSlotBase) * 32u)
                                : (kExtDescBase + s * 32u);
+            if (off + 32u > gm::air::kGmStageTableAllocBytes)
+               return nir_imm_zero(&b, comps, 32); /* a null descriptor, never memory past the table */
             byte_off = nir_imm_int(&b, off);
          } else {
             /* Texture array element chosen at run time: same table area as a constant slot. */

@@ -968,12 +968,13 @@ test_sample_positions_and_order(const struct radeon_info &rad, const nir_shader_
       GM_CHECK(exp != std::string::npos && exp > store && d.find("s_wait_storecnt", store) < exp,
                "the writes complete before the export that ends the section");
    }
-   /* A color input reads its descriptor from the reserved area of the stage table. */
-   {
+   /* A color input reads its descriptor from the reserved area of the stage table; a slot without a
+    * place in the table reads none. */
+   for (uint32_t slot : {gm::air::kGmFbFetchSlotBase, gm::air::kGmFbFetchSlotBase + 7u, 300u}) {
       nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "color_input_fs");
       struct _nir_vulkan_resource_index_indices ri = {};
       nir_def *handle = _nir_build_vulkan_resource_index(
-         &fb, 1, 32, nir_imm_int(&fb, static_cast<int>(gm::air::kGmFbFetchSlotBase + 2u)), ri);
+         &fb, 1, 32, nir_imm_int(&fb, static_cast<int>(slot)), ri);
       nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 3u);
       tex->op = nir_texop_txf;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -994,8 +995,10 @@ test_sample_positions_and_order(const struct radeon_info &rad, const nir_shader_
       ralloc_free(vs);
       ralloc_free(fb.shader);
       GM_CHECK(pipe.ok, pipe.error.c_str());
-      GM_CHECK(pipe.fs.uses_stage_table, "color inputs need the stage table");
-      GM_CHECK(contains(pipe.fs.disasm, "0x1d40"), "slot 194 is at byte 7424 + 2 * 32");
+      const bool bound = slot != 300u;
+      const char *where = slot == gm::air::kGmFbFetchSlotBase ? "0x1d00" : "0x1de0"; /* 7424 and 7648 of 8192 */
+      GM_CHECK(contains(pipe.fs.disasm, "s_load_dwordx8") == bound, "descriptor load");
+      GM_CHECK(!bound || contains(pipe.fs.disasm, where), "descriptor offset inside the table");
    }
    return true;
 }

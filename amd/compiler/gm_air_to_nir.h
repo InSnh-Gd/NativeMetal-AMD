@@ -136,6 +136,10 @@ inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
 inline constexpr uint32_t kGmStageTableSamplePositionsBase = 7168u;
 /* Fragment stage: eight 32-byte image descriptors, the color targets that [[color(n)]] inputs read. */
 inline constexpr uint32_t kGmStageTableColorFetchBase = 7424u;
+/* What the driver allocates for the table of a graphics stage. */
+inline constexpr uint32_t kGmStageTableAllocBytes = 8192u;
+static_assert(kGmStageTableColorFetchBase >= kGmStageTableSamplePositionsBase + 64u &&
+              kGmStageTableColorFetchBase + 8u * 32u <= kGmStageTableAllocBytes);
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;
