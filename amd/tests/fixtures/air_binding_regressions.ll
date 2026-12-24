@@ -8,10 +8,13 @@ target triple = "air64-apple-macosx15.0.0"
 %struct._texture_2d_t = type opaque
 %struct._texture_1d_t = type opaque
 %struct._sampler_t = type opaque
+%struct._texture_cube_t = type opaque
 %struct.Args = type { i32 addrspace(1)* }
 
-declare float @air.calculate_clamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>)
-declare float @air.calculate_unclamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>)
+declare float @air.calculate_clamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i32)
+declare float @air.calculate_unclamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i32)
+declare { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(%struct._texture_cube_t addrspace(1)*, <2 x i32>, i32, i32, i32, i32)
+declare i32 @air.get_array_size_texture_cube_array(%struct._texture_cube_t addrspace(1)*, i32)
 declare i32 @air.get_num_mip_levels_texture_1d(%struct._texture_1d_t addrspace(1)*)
 
 define void @argbuf_write_kernel(%struct.Args addrspace(1)* %args, i64 addrspace(1)* %src, i32 addrspace(1)* %out) {
@@ -35,8 +38,8 @@ entry:
 
 define <4 x float> @lod_query_fs(<2 x float> %uv, %struct._texture_2d_t addrspace(1)* %t, %struct._sampler_t addrspace(2)* %s) {
 entry:
-  %c = call float @air.calculate_clamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)* %t, %struct._sampler_t addrspace(2)* %s, <2 x float> %uv)
-  %u = call float @air.calculate_unclamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)* %t, %struct._sampler_t addrspace(2)* %s, <2 x float> %uv)
+  %c = call float @air.calculate_clamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)* %t, %struct._sampler_t addrspace(2)* %s, <2 x float> %uv, i32 0)
+  %u = call float @air.calculate_unclamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)* %t, %struct._sampler_t addrspace(2)* %s, <2 x float> %uv, i32 0)
   %r0 = insertelement <4 x float> undef, float %c, i32 0
   %r = insertelement <4 x float> %r0, float %u, i32 1
   ret <4 x float> %r
@@ -49,9 +52,20 @@ entry:
   ret void
 }
 
+define void @cube_read_kernel(%struct._texture_cube_t addrspace(1)* %t, <4 x float> addrspace(1)* %out) {
+entry:
+  %r = call { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(%struct._texture_cube_t addrspace(1)* %t, <2 x i32> <i32 2, i32 1>, i32 2, i32 1, i32 0, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %r, 0
+  %n = call i32 @air.get_array_size_texture_cube_array(%struct._texture_cube_t addrspace(1)* %t, i32 0)
+  %f = uitofp i32 %n to float
+  %w = insertelement <4 x float> %v, float %f, i32 3
+  store <4 x float> %w, <4 x float> addrspace(1)* %out, align 16
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40}
+!air.kernel = !{!10, !40, !50}
 !air.fragment = !{!20, !30}
 
 !0 = !{i32 2, i32 7, i32 0}
@@ -74,7 +88,7 @@ entry:
 
 !30 = !{ptr @lod_query_fs, !3, !31}
 !31 = !{!32, !33, !34}
-!32 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.interpolation_function", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!32 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
 !33 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
 !34 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 
@@ -82,3 +96,8 @@ entry:
 !41 = !{!42, !43}
 !42 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture1d<float, sample>", !"air.arg_name", !"t"}
 !43 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+
+!50 = !{ptr @cube_read_kernel, !2, !51}
+!51 = !{!52, !53}
+!52 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube_array<float, sample>", !"air.arg_name", !"t"}
+!53 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}

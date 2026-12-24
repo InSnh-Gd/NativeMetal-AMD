@@ -86,6 +86,7 @@ scan_stage_resource_usage(const nir_shader *nir,
                out_uses_stage_table = true;
                break;
             case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_bindless_image_store:
             case nir_intrinsic_bindless_image_size:
             case nir_intrinsic_bindless_image_samples:

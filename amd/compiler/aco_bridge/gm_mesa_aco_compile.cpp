@@ -193,6 +193,7 @@ icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *ou
                *out_reason = "buffer length query (+512) is outside ICB 448-byte stage-table ABI";
                return true;
             case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_bindless_image_store:
             case nir_intrinsic_bindless_image_atomic:
             case nir_intrinsic_bindless_image_atomic_swap:
