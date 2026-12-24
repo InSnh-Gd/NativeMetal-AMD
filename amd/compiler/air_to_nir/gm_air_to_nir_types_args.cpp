@@ -417,21 +417,21 @@ bool AirToNirLowerer::finalize_dynamic_threadgroup_layout() {
             }
             uses_buffer_va_table_ = true;
             meta_.uses_bindless = true;
+            meta_.dynamic_threadgroup_table = true;
             for (size_t k = 0; k < dyn_tg_base_lcs_.size(); ++k) {
                 nir_load_const_instr *lc = dyn_tg_base_lcs_[k];
-                if (k == 0u) {
-                    lc->value[0].u32 = static_cast<uint32_t>(static_shared);
-                    continue;
-                }
+                if (dyn_tg_locations_[k] >= 31u)
+                    return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "[[threadgroup(N)]] index out of range");
                 b_.cursor = nir_before_instr(&lc->instr);
                 nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
-                nir_def *off = nir_imm_int(&b_, static_cast<int>(256u + k * 4u));
+                nir_def *off = nir_imm_int(&b_, static_cast<int>(kGmStageTableDynTgOffBase + dyn_tg_locations_[k] * 4u));
                 struct _nir_load_ubo_indices idx{};
                 idx.align_mul = 4u;
                 idx.align_offset = 0u;
                 idx.range_base = 0u;
                 idx.range = 384u;
-                nir_def *dyn_base = _nir_build_load_ubo(&b_, 1, 32, tbl, off, idx);
+                nir_def *dyn_base = nir_iadd_imm(&b_, _nir_build_load_ubo(&b_, 1, 32, tbl, off, idx),
+                                                 static_cast<int>(static_shared));
                 nir_def_rewrite_uses(&lc->def, dyn_base);
                 nir_instr_remove(&lc->instr);
             }
@@ -998,6 +998,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                         nir_builder_instr_insert(&b_, &base_lc->instr);
                         av.ptr.dyn_shared_base = &base_lc->def;
                         dyn_tg_base_lcs_.push_back(base_lc);
+                        dyn_tg_locations_.push_back(arg.location_index);
                     }
                     meta_.uses_shared_mem = true;
                     record_binding(GM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);

@@ -641,6 +641,7 @@ private:
     uint32_t mesh_max_prims_total_ = 0;
     uint32_t mesh_verts_per_prim_ = 3;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
+    std::vector<uint32_t> dyn_tg_locations_; /* [[threadgroup(N)]] of each entry above */
     nir_builder b_{};
     GmAirReflectionMeta meta_;
     std::vector<GmAirTensorSlotInfo> tensor_slots_;

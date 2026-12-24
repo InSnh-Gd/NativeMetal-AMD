@@ -22,6 +22,9 @@ constexpr uint32_t kIcbDrawStageLenOffset       = 512u;
 constexpr uint32_t kIcbBoundBufferLength        = 0x7FFFFFFFu;
 constexpr uint32_t kIcbChainTailDw              = 8u;
 constexpr uint32_t kIcbMaxLdsBytes              = 65536u;
+constexpr uint32_t kIcbSlotTgLengths            = 336u;
+constexpr uint32_t kIcbMaxTgLengths             = 12u;
+constexpr uint32_t kStageTableTgOffsetsDw       = 64u;
 
 constexpr uint32_t kFlagInheritPipe             = 1u << 0;
 constexpr uint32_t kFlagInheritBufs             = 1u << 1;
@@ -752,6 +755,16 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                                              inherit_bufs, parent_bufs, parent_buf_cnt,
                                              zero_page_va, grid_x, grid_y, grid_z, dx, dy, dz,
                                              tx, ty, tz);
+                  nir_if *has_tg = nir_push_if(&b, nir_ine_imm(&b, tg_bytes, 0));
+                  {
+                     nir_def *tg_offset = nir_imm_int(&b, 0);
+                     for (uint32_t t = 0u; t < kIcbMaxTgLengths; ++t) {
+                        store_dw(b, auto_stage, nir_imm_int(&b, static_cast<int>(kStageTableTgOffsetsDw + t)),
+                                 tg_offset);
+                        tg_offset = nir_iadd(&b, tg_offset, load32(b, s_va, kIcbSlotTgLengths + 4u * t));
+                     }
+                  }
+                  nir_pop_if(&b, has_tg);
                }
                nir_pop_if(&b, stage_fill_if);
                /* The CPU may preset s2_s3; GPU-encoded commands take the resource heap. */
