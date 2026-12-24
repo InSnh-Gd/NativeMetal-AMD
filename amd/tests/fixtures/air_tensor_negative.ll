@@ -26,7 +26,7 @@ entry:
   ret void
 }
 
-define void @data_va_conflict(ptr addrspace(1) %t, <2 x i32> %gid) local_unnamed_addr {
+define void @wrapped_and_direct(ptr addrspace(1) %t, <2 x i32> %gid) local_unnamed_addr {
 entry:
   %wrapper = alloca %view, align 8
   %ap = getelementptr %view, ptr %wrapper, i32 0, i32 1
@@ -131,7 +131,7 @@ entry:
 !11 = !{!12, !13}
 !12 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 2>>", !"air.arg_name", !"t"}
 !13 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
-!20 = !{ptr @data_va_conflict, !2, !21}
+!20 = !{ptr @wrapped_and_direct, !2, !21}
 !21 = !{!22, !23}
 !22 = !{i32 0, !"air.tensor", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"tensor<float, dextents<int, 2>>", !"air.arg_name", !"t"}
 !23 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}

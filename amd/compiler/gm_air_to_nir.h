@@ -208,6 +208,10 @@ struct GmAirBinding {
     uint32_t tensor_element_type = 0;
 };
 
+// element_type of packed 4-bit tensors, beside the GmAirFcBaseType values.
+inline constexpr uint32_t kGmAirTensorInt4 = 0x40u;
+inline constexpr uint32_t kGmAirTensorUint4 = 0x41u;
+
 struct GmAirTensorSlotInfo {
     uint32_t metal_index = 0;
     uint32_t kind = GM_AIR_TENSOR_SLOT_UNKNOWN;
@@ -215,7 +219,8 @@ struct GmAirTensorSlotInfo {
     uint32_t element_bytes = 0;
     uint32_t arg_index = 0;
     uint32_t arg_value_id = 0;
-    uint32_t element_type = 0; // GmAirFcBaseType, zero for packed or unspecified elements
+    uint32_t element_type = 0; // GmAirFcBaseType or kGmAirTensor*, zero when unspecified
+    bool rank_known = false; // false when the argument carries no type name
 };
 
 struct GmAirIoSlot {

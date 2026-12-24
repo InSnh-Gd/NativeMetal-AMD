@@ -2,6 +2,7 @@
 // Copyright (c) 2026, UniXNU contributors
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_to_nir_internal.h"
+#include "gm_air_to_nir_tensor_ops.h"
 
 namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
@@ -824,10 +825,12 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 }
                 uint32_t alloc_count = 1u;
                 if (!inst.operands.empty()) {
-                    const AirConstant *nc = cur_mod_->lookup_constant(&fn, inst.operands[0]);
-                    if (nc && nc->kind == ValueKind::ConstInt && nc->int_val > 1u && nc->int_val <= 65536u) {
-                        alloc_count = static_cast<uint32_t>(nc->int_val);
-                    }
+                    uint64_t count = 0;
+                    if (!TensorOpsLowering::fold_alloca_count(*cur_mod_, fn, inst.operands[0], count))
+                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "stack allocation of variable size");
+                    if (count > 65536u)
+                        return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "stack allocation exceeds 65536 elements");
+                    alloc_count = std::max(1u, static_cast<uint32_t>(count));
                 }
                 if (alloc_count == 1u && atid < cur_mod_->types.size()) {
                     const AirType &at = cur_mod_->types[atid];
@@ -1022,7 +1025,8 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                         return true;
                     }
-                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
+                        starts_with(callee->name, "__tensorops_impl_")) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
