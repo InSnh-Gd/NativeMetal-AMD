@@ -564,6 +564,9 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       out_link->fs_writes_sample_mask =
           (fs_nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
       out_link->fs_early_z = fs_nir->info.fs.early_fragment_tests;
+      out_link->fs_writes_memory = fs_nir->info.writes_memory;
+      out_link->fs_ordered = fs_nir->info.fs.pixel_interlock_ordered;
+      out_link->fs_ordered_per_sample = out_link->fs_ordered && opts.sample_shading;
       out_link->fs_dual_src_blend =
           opts.dual_src_blend ||
           ((fs_nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND)) != 0);
@@ -642,6 +645,9 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
             z_order = V_02806C_LATE_Z;
          }
       }
+      /* Memory writes must only happen for fragments that pass the depth test's late position. */
+      if (out_link->fs_writes_memory)
+         z_order = V_02806C_LATE_Z;
       if (out_link->fs_early_z) {
          z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
       }
@@ -655,6 +661,14 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       db_ctrl |= S_02806C_DEPTH_BEFORE_SHADER(out_link->fs_early_z ? 1u : 0u);
       db_ctrl |= S_02806C_CONSERVATIVE_Z_EXPORT(cons_z);
       db_ctrl |= S_02806C_ALPHA_TO_MASK_DISABLE(out_link->fs_alpha_to_coverage ? 0u : 1u);
+      db_ctrl |= S_02806C_EXEC_ON_HIER_FAIL(out_link->fs_writes_memory ? 1u : 0u);
+      db_ctrl |= S_02806C_EXEC_ON_NOOP(out_link->fs_writes_memory ? 1u : 0u);
+      if (out_link->fs_ordered) {
+         db_ctrl |= S_02806C_PRIMITIVE_ORDERED_PIXEL_SHADER(1u) |
+                    S_02806C_OVERRIDE_INTRINSIC_RATE_ENABLE(1u) |
+                    S_02806C_OVERRIDE_INTRINSIC_RATE(
+                        out_link->fs_ordered_per_sample ? util_logbase2(opts.raster_sample_count) : 0u);
+      }
       out_link->db_shader_control = db_ctrl;
    }
 

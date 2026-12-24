@@ -132,6 +132,8 @@ inline constexpr uint32_t kGmStageTableLocalSizeBase = 432u; /* runtime [tx,ty,t
 inline constexpr uint32_t kGmStageTableTotalBytes = 448u;
 /* Graphics-only slot for vertex amplification [[amplification_id]] (after NGGC viewport [448..463], before buffer lengths [512..1023]). */
 inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
+/* Fragment stage: eight float2 sample positions of the render pass, in pixels from the top left. */
+inline constexpr uint32_t kGmStageTableSamplePositionsBase = 7168u;
 inline constexpr uint32_t kGmTexSlotBase = 32u;
 inline constexpr uint32_t kGmSamplerSlotBase = 160u;
 inline constexpr uint32_t kGmInlineSamplerSlotBase = 176u;

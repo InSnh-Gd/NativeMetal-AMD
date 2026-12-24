@@ -744,7 +744,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                        : ((entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 1u)
                               ? opts_.local_size_override[0]
                               : 1u));
-            const uint32_t ns = (raw_ns == 2u || raw_ns == 4u) ? raw_ns : 1u;
+            const uint32_t ns = (raw_ns == 2u || raw_ns == 4u || raw_ns == 8u) ? raw_ns : 1u;
             out.ssa = (name == "air.get_num_samples.i16")
                 ? nir_imm_intN_t(&b_, ns, 16)
                 : nir_imm_int(&b_, static_cast<int>(ns));

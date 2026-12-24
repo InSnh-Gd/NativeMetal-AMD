@@ -71,6 +71,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_gfx_internal.h` | Internal graphics callback struct and VS/PS argument/lowering helpers. |
 | `gm_mesa_gfx_abi_io.cpp` | ACO binary callback, GFX12 NGG VS / PS argument layouts, `SPI_SHADER_COL_FORMAT` mapping, and VS-to-PS I/O linking. |
 | `gm_mesa_gfx_lower.cpp` | GFX12 NGG vertex & pixel shader NIR lowering and full paired `gm_mesa_compile_graphics_gfx12()` compilation (`wgp_mode = false`). |
+| `gm_mesa_gfx_ordered.cpp` | Ordered section of pixel shaders with raster order groups. |
 | `gm_mesa_gfx_mesh_tess.cpp` | GFX12 Task (`ac_nir_lower_task_outputs_to_mem`), NGG Mesh (`ac_nir_lower_mesh_inputs_to_mem` + `ac_nir_lower_ngg_mesh`, 256-prim cap), and NGG TES (`ac_nir_lower_tes_inputs_to_mem`) compilation. |
 | `gm_mesa_gfx_parts.cpp` | Standalone GFX12 VS prolog, PS prolog, and PS epilog part compilation. |
 

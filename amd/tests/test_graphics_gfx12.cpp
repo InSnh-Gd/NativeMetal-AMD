@@ -884,6 +884,93 @@ test_meta_gfx_shaders(enum radeon_family family)
    return true;
 }
 
+/* Positions chosen by the pass, and raster order groups. */
+bool
+test_sample_positions_and_order(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   auto simple_vs = [&]() {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "order_vs");
+      emit_store_out(vb, nir_imm_vec4(&vb, 0.0f, 0.0f, 0.0f, 1.0f), 0, VARYING_SLOT_POS);
+      emit_store_out(vb, nir_imm_vec4(&vb, 0.0f, 0.5f, 1.0f, 1.0f), 1, VARYING_SLOT_VAR0);
+      vb.shader->num_outputs = 2;
+      return vb.shader;
+   };
+
+   {
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "at_sample_fs");
+      struct _nir_load_barycentric_at_sample_indices si = {};
+      si.interp_mode = INTERP_MODE_SMOOTH;
+      nir_def *bary = _nir_build_load_barycentric_at_sample(&fb, 32, nir_imm_int(&fb, 3), si);
+      struct _nir_load_interpolated_input_indices ii = {};
+      ii.dest_type = nir_type_float32;
+      ii.io_semantics.location = VARYING_SLOT_VAR0;
+      ii.io_semantics.num_slots = 1;
+      fb.shader->num_inputs = 1;
+      emit_store_out(fb, _nir_build_load_interpolated_input(&fb, 4, 32, bary, nir_imm_int(&fb, 0), ii),
+                     0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.raster_sample_count = 4;
+      opts.enable_link_opt_varyings = false;
+      nir_shader *vs = simple_vs();
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vs, fb.shader, &rad, opts);
+      ralloc_free(vs);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.fs.uses_stage_table, "an arbitrary sample position comes from the stage table");
+      GM_CHECK(!(pipe.io_link.db_shader_control & S_02806C_PRIMITIVE_ORDERED_PIXEL_SHADER(1)),
+               "a shader without order groups is not ordered");
+      GM_CHECK(!contains(pipe.fs.disasm, "s_wait_event"), "and does not wait");
+   }
+
+   /* fragment memory read-modify-write: 0 = pixel order, 1 = sample order, 2 = no color target, 3 = early tests */
+   for (int mode = 0; mode < 4; ++mode) {
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "ordered_fs");
+      nir_def *fc = nir_load_frag_coord(&fb);
+      nir_def *addr = nir_iadd(&fb, nir_imm_int64(&fb, 0x100000000ull),
+                               nir_u2u64(&fb, nir_imul_imm(&fb, nir_f2u32(&fb, nir_channel(&fb, fc, 0)), 4)));
+      nir_push_if(&fb, nir_flt_imm(&fb, nir_channel(&fb, fc, 1), 7.0f));
+      nir_def *old = nir_load_global(&fb, 1, 32, addr, .align_mul = 4);
+      nir_store_global(&fb, nir_iadd_imm(&fb, nir_imul_imm(&fb, old, 3), 1), addr, .align_mul = 4);
+      nir_pop_if(&fb, nullptr);
+      if (mode != 2) {
+         emit_store_out(fb, nir_imm_vec4(&fb, 1.0f, 0.0f, 0.0f, 1.0f), 0, FRAG_RESULT_DATA0);
+         fb.shader->num_outputs = 1;
+      }
+      fb.shader->info.fs.pixel_interlock_ordered = true;
+      fb.shader->info.fs.early_fragment_tests = mode == 3;
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.raster_sample_count = mode == 1 ? 4 : 1;
+      opts.sample_shading = mode == 1;
+      if (mode == 2)
+         opts.color_formats[0] = GM_COLOR_FMT_NONE;
+      nir_shader *vs = simple_vs();
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vs, fb.shader, &rad, opts);
+      ralloc_free(vs);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      const uint32_t db = pipe.io_link.db_shader_control;
+      GM_CHECK(G_02806C_PRIMITIVE_ORDERED_PIXEL_SHADER(db) && G_02806C_OVERRIDE_INTRINSIC_RATE_ENABLE(db),
+               "ordered shaders set the ordered bit and the overlap rate");
+      GM_CHECK(G_02806C_OVERRIDE_INTRINSIC_RATE(db) == (mode == 1 ? 2u : 0u), "overlap rate");
+      GM_CHECK(G_02806C_EXEC_ON_HIER_FAIL(db) && G_02806C_EXEC_ON_NOOP(db), "memory writes always run");
+      GM_CHECK(G_02806C_Z_ORDER(db) == (mode == 3 ? V_02806C_EARLY_Z_THEN_LATE_Z : V_02806C_LATE_Z), "z order");
+      const std::string &d = pipe.fs.disasm;
+      const size_t wait = d.find("s_wait_event"), load = d.find("global_load"), store = d.find("global_store"),
+                   branch = d.find("s_and_saveexec"), exp = d.rfind("exp");
+      GM_CHECK(wait != std::string::npos && load != std::string::npos && wait < load && load < store,
+               "the wait precedes the first access");
+      GM_CHECK(branch == std::string::npos || wait < branch, "the wait is outside control flow");
+      GM_CHECK(d.substr(load, d.find('\n', load) - load).find(" device") != std::string::npos,
+               "ordered loads bypass the first level cache");
+      GM_CHECK(exp != std::string::npos && exp > store && d.find("s_wait_storecnt", store) < exp,
+               "the writes complete before the export that ends the section");
+   }
+   return true;
+}
+
 /* 8. Real macOS .metallib VS/FS corpus compilation (when --metallib-dir is given). */
 bool
 test_metallib_corpus(const fs::path &dir,
@@ -1244,6 +1331,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_meta_gfx_shaders(family))
       return false;
    std::printf("  [PASS] meta_gfx_shaders (fullscreen tri + 9 MSAA resolves + color/depth clear)\n");
+   ++g_pass;
+
+   if (!test_sample_positions_and_order(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] sample_positions_and_order (stage-table positions, ordered pixel shaders)\n");
    ++g_pass;
 
    if (!test_link_opt_varyings_and_nggc(rad, nir_opts))

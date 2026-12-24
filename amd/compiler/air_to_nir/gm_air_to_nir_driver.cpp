@@ -71,6 +71,8 @@ GmAirNirOutput AirToNirLowerer::run() {
         b_.shader->info.shared_size = 0;
         if (stage == MESA_SHADER_FRAGMENT) {
             b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
+            for (const AirArgMeta &in : entry_.inputs)
+                b_.shader->info.fs.pixel_interlock_ordered |= in.raster_order_group;
         }
         apply_stage_info_post_init(stage);
 
