@@ -391,6 +391,34 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* [[color(n)]] reads the layer being drawn, so the fetch is an array access. */
+    {
+        GmAirNirOutput fout;
+        if (lower_fs(ctx, "fb_fetch_fs", fout, "fb_fetch")) {
+            unsigned fetches = 0, arrayed = 0;
+            nir_foreach_function_impl (impl, fout.nir) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_tex) continue;
+                        const nir_tex_instr *tex = nir_instr_as_tex(instr);
+                        ++fetches;
+                        arrayed += tex->is_array && tex->coord_components == 3;
+                    }
+                }
+            }
+            check(fetches == 1 && arrayed == 1, "fb_fetch: one arrayed fetch");
+            check(scan_intrinsic(fout.nir, nir_intrinsic_load_layer_id).count == 1,
+                  "fb_fetch: the layer comes from the layer id");
+            check(fout.meta.fb_fetch_mask == 1u, "fb_fetch: color 0 in the fetch mask");
+        }
+        if (fout.nir) ralloc_free(fout.nir);
+        GmGfxCompiledPipeline p = {};
+        if (compile_pair(ctx, "fb_fetch_fs", 1, false, p, "fb_fetch")) {
+            check((p.io_link.spi_ps_input_ena & S_02865C_ANCILLARY_ENA(1)) != 0,
+                  "fb_fetch: the fragment stage receives the layer (ANCILLARY_ENA)");
+        }
+    }
+
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

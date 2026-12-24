@@ -1224,7 +1224,10 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 3u : 2u);
                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
                 tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
-                tex->coord_components = 2;
+                /* Always an array access: a layered pass reads the layer it draws to, and every
+                 * other pass has layer 0. */
+                tex->is_array = true;
+                tex->coord_components = 3;
                 tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
                                     : static_cast<nir_alu_type>(nir_type_uint | bs);
                 unsigned si = 0;
@@ -1235,7 +1238,9 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     tex->texture_index = fb_slot;
                     tex->sampler_index = 0u;
                 }
-                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
+                tex->src[si++] = nir_tex_src_for_ssa(
+                    nir_tex_src_coord, nir_vec3(&b_, nir_channel(&b_, px, 0), nir_channel(&b_, px, 1),
+                                                nir_load_layer_id(&b_)));
                 if (is_ms_fb) {
                     tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b_));
                 } else {
