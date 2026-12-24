@@ -268,6 +268,18 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::PatchId;
         } else if (key == "air.position_in_patch") {
             arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_control_point_input") {
+            arg.kind = AirArgKind::PatchControlPoint;
+            /* Then the accessor function and one location node per member of T. */
+            for (; i < node.operands.size(); ++i) {
+                const AirMetadata *m = get_md(mod, node.operands[i]);
+                if (!m || m->kind != MdKind::Node || m->operands.size() < 2) continue;
+                std::string tag;
+                uint64_t loc = 0;
+                if (md_is_string(mod, m->operands[0], tag) && tag == "air.location_index" &&
+                    md_is_uint(mod, m->operands[1], loc))
+                    arg.control_point_locations.push_back(static_cast<uint32_t>(loc));
+            }
         } else if (key == "air.patch_control_point" || key == "air.patch_input") {
             arg.kind = AirArgKind::PatchControlPoint;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {

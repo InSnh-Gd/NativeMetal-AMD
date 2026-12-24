@@ -547,6 +547,24 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
             }
         }
 
+        /* An ICB kernel reads texture and sampler descriptors from its full stage table. */
+        if (std::strcmp(kc.name, "texture_feedback") == 0) {
+            nir_shader *clone = nir_shader_clone(nullptr, nir);
+            gm_mesa_cleanup_air_nir(clone);
+            gm_aco_compute_compile_options icb;
+            icb.family = rad_info.family;
+            icb.dynamic_workgroup_size = true;
+            icb.enable_inline_buffer_sgprs = true;
+            const GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(clone, &rad_info, icb);
+            ralloc_free(clone);
+            if (!res.ok || !res.uses_stage_table) {
+                std::fprintf(stderr, "FAIL: %s ICB texture kernel: %s\n", family_name,
+                             res.error.c_str());
+                ralloc_free(nir);
+                return 1;
+            }
+        }
+
         // Verify K$ coherence invariant before Stage Binding Table lowering.
         unsigned ssbo_loads = 0, ubo_loads = 0;
         if (!verify_kcache_coherence_pre_lowering(nir, ssbo_loads, ubo_loads)) {

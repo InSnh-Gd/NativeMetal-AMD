@@ -276,6 +276,12 @@ lower_vs_vertex_inputs(nir_shader *vs_nir,
          stride = nir_imm_int(&b, static_cast<int>(layout.stride));
       }
 
+      if (layout.step_function == GM_VERTEX_STEP_PER_PATCH ||
+          layout.step_function == GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT) {
+         out_err = "per-patch vertex buffer layout needs a post-tessellation vertex function";
+         return false;
+      }
+
       /* Step function & stepRate divisor index computation. */
       nir_def *elem_idx = nullptr;
       if (layout.step_function == GM_VERTEX_STEP_CONSTANT) {
@@ -298,18 +304,7 @@ lower_vs_vertex_inputs(nir_shader *vs_nir,
 
       nir_def *byte_off64 = nir_iadd_imm(&b, nir_imul(&b, nir_u2u64(&b, elem_idx), nir_u2u64(&b, stride)),
                                          attr->offset);
-      nir_def *end_off64 = nir_iadd_imm(&b, byte_off64, elem_bytes);
-      nir_def *in_bounds = nir_uge(&b, nir_u2u64(&b, buf_len), end_off64);
-
-      nir_if *bounds_if = nir_push_if(&b, in_bounds);
-      nir_def *loaded_v4 = emit_vertex_format_load_vec4(b, attr->format, nir_iadd(&b, buf_va, byte_off64));
-      nir_push_else(&b, bounds_if);
-      nir_def *fallback_v4 = enc.integer()
-                                 ? nir_imm_ivec4(&b, 0, 0, 0, 1)
-                                 : nir_vec4(&b, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
-                                            nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
-      nir_pop_if(&b, bounds_if);
-      nir_def *val = nir_if_phi(&b, loaded_v4, fallback_v4);
+      nir_def *val = emit_bounded_vertex_fetch(b, attr->format, buf_va, buf_len, byte_off64);
 
       const unsigned comp_off = nir_intrinsic_component(intr);
       const unsigned nc = intr->def.num_components;
@@ -438,6 +433,28 @@ lower_vs_ngg_abi_intrinsics(nir_shader *vs_nir,
 } // namespace
 
 namespace gm::gfx_detail {
+
+nir_def *
+emit_bounded_vertex_fetch(nir_builder &b, GmVertexFormat fmt, nir_def *buf_va, nir_def *buf_len,
+                          nir_def *byte_off64)
+{
+   const VertexEncoding enc = vertex_encoding(fmt);
+   const uint32_t elem_bytes = enc.components * enc.bits / 8;
+   if (elem_bytes == 0u)
+      return nullptr;
+   nir_def *end_off64 = nir_iadd_imm(&b, byte_off64, elem_bytes);
+   nir_def *in_bounds = nir_uge(&b, nir_u2u64(&b, buf_len), end_off64);
+
+   nir_if *bounds_if = nir_push_if(&b, in_bounds);
+   nir_def *loaded_v4 = emit_vertex_format_load_vec4(b, fmt, nir_iadd(&b, buf_va, byte_off64));
+   nir_push_else(&b, bounds_if);
+   nir_def *fallback_v4 = enc.integer()
+                              ? nir_imm_ivec4(&b, 0, 0, 0, 1)
+                              : nir_vec4(&b, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
+                                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_pop_if(&b, bounds_if);
+   return nir_if_phi(&b, loaded_v4, fallback_v4);
+}
 
 void
 lower_fs_metal_pre_link_intrinsics(nir_shader *fs_nir, bool &out_uses_barycentric_coord)

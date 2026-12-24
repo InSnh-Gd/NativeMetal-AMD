@@ -94,6 +94,11 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
                          uint8_t &out_is_int8,
                          uint8_t &out_is_int10);
 
+/* Bounds-checked fetch of one vertex attribute as a vec4; nullptr if the format is unknown. */
+nir_def *
+emit_bounded_vertex_fetch(nir_builder &b, GmVertexFormat fmt, nir_def *buf_va, nir_def *buf_len,
+                          nir_def *byte_off64);
+
 void
 lower_gfx_stage_table_descriptors(nir_shader *nir,
                                   const struct ac_shader_args *args,
