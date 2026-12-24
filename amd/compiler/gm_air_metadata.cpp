@@ -915,7 +915,8 @@ bool is_simdgroup_intrinsic_name(const std::string &name) {
     return name == "air.simdgroup.barrier" ||
            name.rfind("air.simd_", 0) == 0 ||
            name.rfind("air.simdgroup_", 0) == 0 ||
-           name.rfind("air.quad_", 0) == 0;
+           name.rfind("air.quad_", 0) == 0 ||
+           (name.rfind("__tensorops_impl_", 0) == 0 && name.find("_run_single_thread_") == std::string::npos);
 }
 
 bool is_rt_intrinsic_name(const std::string &name) {

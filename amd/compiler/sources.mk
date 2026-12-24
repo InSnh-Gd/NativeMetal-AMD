@@ -19,6 +19,8 @@ AIR_TO_NIR_SRCS := \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_intrinsics.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_icb_render.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_wmma_tensor.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_tensor_ops.cpp \
+	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_tensor_matmul.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt.cpp \
 	$(COMPILER_DIR)/air_to_nir/gm_air_to_nir_rt_cm.cpp \

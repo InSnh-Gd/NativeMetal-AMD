@@ -45,7 +45,7 @@ fixtures/air_e2e_kernels.bc: fixtures/air_e2e_kernels.ll
 fixtures/air_section1_intrinsics.bc: fixtures/air_section1_intrinsics.ll
 	$(LLVM_AS) $< -o $@
 
-TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc)
+TENSOR_FIXTURES := $(addprefix fixtures/air_tensor_,read_3d.bc write_2d.bc copy_2d.bc strided.bc negative.bc ops.bc fused_mlp.bc)
 
 fixtures/air_tensor_%.bc: fixtures/air_tensor_%.ll
 	$(LLVM_AS) $< -o $@
@@ -235,24 +235,24 @@ test_graphics_gfx12_release: test_graphics_gfx12.cpp $(AIR_FRONTEND_SRCS) $(BRID
 graphics-release: test_graphics_gfx12_release
 	ACO_DEBUG=validateir,validatera ./test_graphics_gfx12_release
 
-test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
+test_m3_ai_wmma_mtl4_debug: test_m3_ai_wmma_mtl4.cpp test_tensor_ops.cpp nir_group_eval.h nir_host_eval.h $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
 	$(CXX) -std=gnu++20 -O0 -U_FORTIFY_SOURCE -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
 		-Wl,--gc-sections -Wl,-Map=$@.map \
-		-o $@ test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-o $@ test_m3_ai_wmma_mtl4.cpp test_tensor_ops.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
 		-Wl,--start-group $$(cat $(MESA_BUILD_DEBUG)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
 		$(MESA_SYS_LIBS)
 
 ai-wmma-debug: test_m3_ai_wmma_mtl4_debug
 	ACO_DEBUG=validateir,validatera ./test_m3_ai_wmma_mtl4_debug --bc fixtures/air_m3_ai_wmma_mtl4.bc
 
-test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
+test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp test_tensor_ops.cpp nir_group_eval.h nir_host_eval.h $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_mpp_matmul.bc $(TENSOR_FIXTURES)
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \
 		-Wl,--gc-sections -Wl,-Map=$@.map \
-		-o $@ test_m3_ai_wmma_mtl4.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
+		-o $@ test_m3_ai_wmma_mtl4.cpp test_tensor_ops.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(META_SRC) \
 		-Wl,--start-group $$(cat $(MESA_BUILD_RELEASE)/garnet_mesa_compiler_libs.txt) -Wl,--end-group \
 		$(MESA_SYS_LIBS)
 

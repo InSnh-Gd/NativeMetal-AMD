@@ -628,6 +628,7 @@ public:
     GmAirNirOutput run();
 
 private:
+    friend struct TensorOpsLowering;
     const GmAirCompilerOptions &compiler_opts_;
     const AirModule *cur_mod_;
     const AirEntryPointMeta &entry_;
@@ -645,6 +646,8 @@ private:
     nir_builder b_{};
     GmAirReflectionMeta meta_;
     std::vector<GmAirTensorSlotInfo> tensor_slots_;
+    // Thread array behind each inline tensor object in thread memory.
+    std::unordered_map<const nir_variable *, nir_variable *> tensor_thread_data_;
     std::unordered_map<uint32_t, FragInputHandleInfo> frag_input_handles_;
     GmAirStatus status_ = GM_AIR_OK;
     std::string err_;
@@ -1285,6 +1288,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out);
     bool lower_wmma_or_tensor_intrinsic(const std::string &name, const std::string &op, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out, bool &handled);
+    bool lower_tensor_ops_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args,
+                               AirVal &out, bool &handled);
     bool validate_rt_options();
     bool bind_rt_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
     bool lower_rt_intrinsic(const std::string &name, const std::string &op, const AirInst &inst,

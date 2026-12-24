@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+void test_tensor_ops(int &pass, int &fail); // test_tensor_ops.cpp
+
 namespace {
 
 int g_pass = 0;
@@ -1035,7 +1037,14 @@ test_tensor_abi()
    };
 
    expect_lower_fail("local_wrapper_desc", "local tensor wrapper");
-   expect_classify_fail("data_va_conflict", "both data VA and 272-byte descriptor");
+   {
+      // Outside a whole-kernel product, a wrapper on the stack holds the same descriptor.
+      const AirEntryPointMeta *e = find_entry(neg.entries, "wrapped_and_direct");
+      CHECK(e != nullptr, "wrapped_and_direct");
+      std::vector<GmAirTensorSlotInfo> slots;
+      CHECK(classify_entry_tensor_slots(neg, *e, slots, nullptr) && slots.size() == 1u &&
+            slots[0].kind == GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272, "wrapped tensor keeps its descriptor");
+   }
    expect_lower_fail("buffer_as_descriptor", "not a 272-byte GPU descriptor");
    expect_lower_fail("dynamic_rank", "rank");
    expect_lower_fail("rank_mismatch", "rank mismatch");
@@ -1213,6 +1222,9 @@ main(int argc, char **argv)
    test_wmma_coalesce_switch();
    test_lds_read_b128_coalesce_safety(CHIP_GFX1200, "gfx1200");
    test_lds_read_b128_coalesce_safety(CHIP_GFX1201, "gfx1201");
+
+   std::printf("=== Tensor views and matmul2d, host reference ===\n");
+   test_tensor_ops(g_pass, g_fail);
 
    std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
    return (g_fail == 0) ? 0 : 1;

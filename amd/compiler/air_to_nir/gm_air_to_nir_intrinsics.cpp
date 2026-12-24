@@ -2083,6 +2083,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         const bool icb_ok = lower_icb_compute_intrinsic(name, op, inst, args, out, icb_handled);
         if (icb_handled) return icb_ok;
 
+        bool tensor_handled = false;
+        const bool tensor_ok = lower_tensor_ops_call(name, inst, args, out, tensor_handled);
+        if (tensor_handled) return tensor_ok;
+
         bool wmma_or_tensor_handled = false;
         const bool wmma_or_tensor_ok = lower_wmma_or_tensor_intrinsic(name, op, inst, args, out, wmma_or_tensor_handled);
         if (wmma_or_tensor_handled) return wmma_or_tensor_ok;
