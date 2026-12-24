@@ -211,6 +211,8 @@ struct GmAirBinding {
 // element_type of packed 4-bit tensors, beside the GmAirFcBaseType values.
 inline constexpr uint32_t kGmAirTensorInt4 = 0x40u;
 inline constexpr uint32_t kGmAirTensorUint4 = 0x41u;
+inline constexpr uint32_t kGmAirTensorFp8E4M3 = 0x42u; // 8-bit floats
+inline constexpr uint32_t kGmAirTensorFp8E5M2 = 0x43u;
 
 struct GmAirTensorSlotInfo {
     uint32_t metal_index = 0;

@@ -826,7 +826,7 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 uint32_t alloc_count = 1u;
                 if (!inst.operands.empty()) {
                     uint64_t count = 0;
-                    if (!TensorOpsLowering::fold_alloca_count(*cur_mod_, fn, inst.operands[0], count))
+                    if (!TensorOpsLowering::fold_alloca_count(*this, fn, inst.operands[0], count))
                         return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "stack allocation of variable size");
                     if (count > 65536u)
                         return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "stack allocation exceeds 65536 elements");
