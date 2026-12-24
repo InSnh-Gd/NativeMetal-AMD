@@ -108,6 +108,82 @@ void check_icb_draw_expander_parity(const nir_shader_compiler_options &nir_opts)
           detail);
 }
 
+/* One concurrentDispatchThreads command whose sizes live at an address, expanded for a
+ * pipeline that allows `max_threads` threads per threadgroup (0: the device limit).
+ * Returns the group counts of the emitted dispatch, or zeros when nothing was emitted. */
+bool expand_indirect_sizes(nir_shader *nir, const uint32_t (&sizes)[6], uint32_t max_threads,
+                           uint32_t (&groups)[3]) {
+    constexpr uint64_t kSlotsVA = 0x100000000ull, kTableVA = 0x110000000ull;
+    constexpr uint64_t kSizesVA = 0x120000000ull, kIbVA = 0x130000000ull, kZeroVA = 0x140000000ull;
+    uint8_t params[144] = {}, slot[384] = {}, pso[64] = {}, ib[256] = {};
+    auto put32 = [](uint8_t *at, uint32_t v) { std::memcpy(at, &v, sizeof(v)); };
+    auto put64 = [](uint8_t *at, uint64_t v) { std::memcpy(at, &v, sizeof(v)); };
+    put32(params + 0, 0x4E494342u); /* magic */
+    put32(params + 4, 1u | 2u | 16u); /* inherit pipeline and buffers, indirect sizes */
+    put32(params + 12, 1u);          /* direct length */
+    put32(params + 16, 1u);          /* max commands */
+    put32(params + 20, 1u);          /* commands per IB */
+    put32(params + 24, 1u);          /* pipelines */
+    put32(params + 36, 1u);          /* IB chunks */
+    put32(params + 40, 56u);
+    put32(params + 44, 1u << 6);     /* concurrentDispatchThreads */
+    put64(params + 48, kSlotsVA);
+    put64(params + 56, kTableVA);
+    put64(params + 64, kSizesVA);
+    put64(params + 72, kIbVA);
+    put64(params + 96, kZeroVA);
+    put32(params + 112, 2u);
+    put32(params + 116, 16u);
+    put32(slot + 0, 2u); /* concurrentDispatchThreads, sizes in the slot left zero */
+    put64(pso + 0, 0x200000000ull);
+    put32(pso + 24, 64u); /* wave size */
+    put32(pso + 28, 4u);  /* user SGPRs */
+    put32(pso + 36, 65536u);
+    put32(pso + 52, 1u | (max_threads << 16));
+
+    gm_test::HostMemory mem;
+    mem.add(kSlotsVA, slot, sizeof(slot));
+    mem.add(kTableVA, pso, sizeof(pso));
+    mem.add(kSizesVA, sizes, sizeof(sizes));
+    mem.add(kIbVA, ib, sizeof(ib));
+    gm_test::NirHostEval eval(nir, mem, params, sizeof(params));
+    for (uint32_t k = 0u; k < 64u; ++k) {
+        if (!eval.run(k)) return false;
+    }
+    const uint8_t *out = mem.at(kIbVA, 224u);
+    groups[0] = groups[1] = groups[2] = 0u;
+    for (uint32_t dw = 0u; dw + 4u < 56u; ++dw) {
+        uint32_t word = 0u;
+        std::memcpy(&word, out + dw * 4u, sizeof(word));
+        if ((word & 0xC000FF00u) != 0xC0001500u) continue; /* DISPATCH_DIRECT */
+        std::memcpy(groups, out + (dw + 1u) * 4u, sizeof(groups));
+        break;
+    }
+    return true;
+}
+
+void check_icb_compute_indirect_sizes(const nir_shader_compiler_options &nir_opts) {
+    nir_shader *nir = gm_meta_build_icb_expand_compute_nir(&nir_opts);
+    if (!nir) {
+        check(false, "icb_expand_compute NIR for indirect sizes");
+        return;
+    }
+    const uint32_t sizes[6] = {100u, 9u, 1u, 16u, 4u, 1u};
+    uint32_t groups[3] = {};
+    bool ran = expand_indirect_sizes(nir, sizes, 0u, groups);
+    check(ran && groups[0] == 7u && groups[1] == 3u && groups[2] == 1u,
+          "indirect sizes are read from their address and rounded up to groups");
+    ran = expand_indirect_sizes(nir, sizes, 64u, groups);
+    check(ran && groups[0] == 7u, "a threadgroup at the pipeline limit dispatches");
+    ran = expand_indirect_sizes(nir, sizes, 63u, groups);
+    check(ran && groups[0] == 0u && groups[1] == 0u,
+          "a threadgroup above the pipeline limit dispatches nothing");
+    const uint32_t empty[6] = {100u, 0u, 1u, 16u, 4u, 1u};
+    ran = expand_indirect_sizes(nir, empty, 0u, groups);
+    check(ran && groups[0] == 0u, "an empty grid dispatches nothing");
+    ralloc_free(nir);
+}
+
 constexpr bool fsr3_buffer_slots_are_unique() {
     uint32_t used = 0u;
     for (uint32_t binding = 0u; binding < 192u; ++binding) {
@@ -944,8 +1020,10 @@ int main(int argc, char **argv) {
     {
         struct radeon_info rad_info = {};
         nir_shader_compiler_options nir_opts = {};
-        if (gm_mesa_init_gfx12_target(CHIP_GFX1201, &rad_info, &nir_opts))
+        if (gm_mesa_init_gfx12_target(CHIP_GFX1201, &rad_info, &nir_opts)) {
             check_icb_draw_expander_parity(nir_opts);
+            check_icb_compute_indirect_sizes(nir_opts);
+        }
         else
             check(false, "icb_expand_draw parity: target");
     }
