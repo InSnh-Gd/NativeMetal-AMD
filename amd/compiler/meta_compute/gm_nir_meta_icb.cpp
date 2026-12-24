@@ -29,6 +29,9 @@ constexpr uint32_t kStageTableTgOffsetsDw       = 64u;
 constexpr uint32_t kFlagInheritPipe             = 1u << 0;
 constexpr uint32_t kFlagInheritBufs             = 1u << 1;
 constexpr uint32_t kFlagUseIndirectRange        = 1u << 2;
+/* The range address holds MTLDispatchThreadsIndirectArguments instead: they replace
+ * the sizes of the command. */
+constexpr uint32_t kFlagIndirectSizes           = 1u << 4;
 
 constexpr uint32_t kSlotFlagPipelineSet         = 1u << 0;
 constexpr uint32_t kSlotFlagInvalid             = 1u << 1;
@@ -568,12 +571,14 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
          nir_def *sflags = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 4), .align_mul = 4);
          nir_def *pso_id = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 8), .align_mul = 4);
          nir_def *tg_bytes = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 20), .align_mul = 4);
-         nir_def *gx = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 24), .align_mul = 4);
-         nir_def *gy = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 28), .align_mul = 4);
-         nir_def *gz = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 32), .align_mul = 4);
-         nir_def *tx = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 36), .align_mul = 4);
-         nir_def *ty = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 40), .align_mul = 4);
-         nir_def *tz = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, s_va, 44), .align_mul = 4);
+         nir_def *sizes_va = nir_bcsel(
+             &b, nir_ine_imm(&b, nir_iand_imm(&b, flags, kFlagIndirectSizes), 0), ind_range_va,
+             nir_iadd_imm(&b, s_va, 24));
+         auto size_word = [&](uint32_t i) {
+            return nir_load_global(&b, 1, 32, nir_iadd_imm(&b, sizes_va, i * 4u), .align_mul = 4);
+         };
+         nir_def *gx = size_word(0), *gy = size_word(1), *gz = size_word(2);
+         nir_def *tx = size_word(3), *ty = size_word(4), *tz = size_word(5);
          nir_def *s_stage = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, s_va, 72), .align_mul = 8);
 
          nir_def *is_k1 = nir_ieq_imm(&b, kind, 1);
@@ -633,6 +638,11 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
             nir_def *max_lds = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 36), .align_mul = 4);
             nir_def *pflags = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, m_va, 52), .align_mul = 4);
 
+            /* maxTotalThreadsPerThreadgroup of the pipeline; zero means the device limit. */
+            nir_def *own_threads = nir_ushr_imm(&b, pflags, 16);
+            nir_def *max_threads = nir_bcsel(&b, nir_ieq_imm(&b, own_threads, 0),
+                                             nir_imm_int(&b, 1024), own_threads);
+
             nir_def *mirror_lds_blocks = nir_iand_imm(&b, nir_ushr_imm(&b, rsrc2, 15), 0x1FF);
             nir_def *dyn_lds_blocks = nir_udiv(&b, nir_iadd_imm(&b, tg_bytes, 511),
                                                nir_imm_int(&b, 512));
@@ -642,7 +652,8 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                 nir_iand(&b, nir_ule_imm(&b, dyn_lds_blocks, 128),
                          nir_ule_imm(&b, total_lds_blocks, 128)));
             nir_def *pso_ok = nir_iand(
-                &b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kPsoFlagValid), 0),
+                &b, nir_iand(&b, nir_ine_imm(&b, nir_iand_imm(&b, pflags, kPsoFlagValid), 0),
+                             nir_uge(&b, max_threads, tg_prod)),
                 nir_iand(&b, nir_ine_imm(&b, code_va, 0),
                          nir_iand(&b, nir_ieq_imm(&b, nir_iand_imm(&b, nir_u2u32(&b, code_va), 255), 0),
                                   nir_iand(&b, lds_ok,
