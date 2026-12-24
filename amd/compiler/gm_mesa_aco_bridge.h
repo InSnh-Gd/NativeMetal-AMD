@@ -297,6 +297,10 @@ bool gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                                               const gm_gfx12_compute_args *gargs,
                                               uint32_t tier2_desc_heap_count = 0);
 
+/* Replaces descriptor queries (left by ac_nir_lower_image_tex and ac_nir_lower_resinfo)
+ * with the T#/V#/S# values that Stage Table lowering already loaded. */
+void gm_mesa_resolve_descriptor_ops(nir_shader *nir);
+
 bool gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
                                            const struct ac_shader_args *args,
                                            struct ac_arg stage_table_va_arg);
@@ -352,7 +356,7 @@ bool gm_mesa_opt_wmma_coalesce(nir_shader *nir,
  *     handles matching NativeMetal-AMD's GFX12 descriptor layout
  */
 struct gm_fsr3_stage_table_map {
-   uint32_t ubo_ssbo_binding_offset = 128u; /* Bindings >= 128 map to buffer slots (bind - 128) */
+   /* Buffer slots come from gm_fsr3_buffer_slot(), shared with the runtime. */
    uint32_t sampled_image_slot_base = 32u;  /* Stage Table texture base slot (32 + bind) */
    uint32_t storage_image_slot_base = 32u;  /* Stage Table storage image base slot (32 + bind) */
    uint32_t sampler_binding_base = 192u;    /* Sampler bindings >= 192 map to sampler slots */

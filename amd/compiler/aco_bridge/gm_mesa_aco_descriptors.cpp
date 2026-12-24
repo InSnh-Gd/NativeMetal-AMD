@@ -170,6 +170,33 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
 }
 
 /*
+ * A sample in a one-ID-at-a-time loop runs with part of its quad switched off, so an implicit LOD
+ * would come from stale neighbours. Take the derivatives before the loop instead.
+ */
+static bool
+make_derivatives_explicit(nir_tex_instr *tex)
+{
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb)
+      return false;
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   if (!coord || nir_get_tex_src(tex, nir_tex_src_ddx))
+      return false;
+   nir_builder b = nir_builder_at(nir_before_instr(&tex->instr));
+   const unsigned comps = tex->coord_components - (tex->is_array ? 1u : 0u);
+   coord = nir_trim_vector(&b, coord, comps);
+   nir_def *dx = nir_ddx(&b, coord), *dy = nir_ddy(&b, coord);
+   if (nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias)) {
+      nir_def *scale = nir_fexp2(&b, nir_f2fN(&b, bias, coord->bit_size));
+      dx = nir_fmul(&b, dx, scale);
+      dy = nir_fmul(&b, dy, scale);
+   }
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
+   tex->op = nir_texop_txd;
+   return true;
+}
+
+/*
  * Tier-2 resource IDs come from memory, so lanes of one wave may name different descriptors, while
  * the image instructions take one descriptor per wave. Wrap every such access in a loop that runs
  * once per distinct ID. The loop compares the 32-bit ID instead of the loaded descriptor.
@@ -214,6 +241,40 @@ lower_divergent_descriptor_slots(nir_shader *nir)
 
    NIR_PASS(_, nir, nir_convert_to_lcssa, true, true);
    nir_divergence_analysis(nir);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      std::vector<nir_tex_instr *> split;
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; ++i) {
+                  uint32_t set = 0;
+                  nir_def *slot = is_handle(tex->src[i].src_type)
+                                     ? dynamic_slot(tex->src[i].src.ssa, set) : nullptr;
+                  if (slot && slot->divergent) {
+                     split.push_back(tex);
+                     break;
+                  }
+               }
+            }
+         }
+      }
+      bool changed = false;
+      for (nir_tex_instr *tex : split)
+         changed |= make_derivatives_explicit(tex);
+      if (changed) {
+         nir_foreach_function_impl (impl, nir)
+            nir_progress(true, impl, nir_metadata_control_flow);
+         nir_lower_tex_options tex_opts = {};
+         tex_opts.lower_txd_cube_map = true;
+         NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
+         NIR_PASS(_, nir, nir_convert_to_lcssa, true, true);
+         nir_divergence_analysis(nir);
+      }
+   }
 
    /* Expose the bare slot to the loop pass, and remember which descriptor set it indexes. */
    struct slot_use {
@@ -283,6 +344,11 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
 
    const struct ac_shader_args *args = &gargs->ac;
    const struct ac_arg stage_table_va_arg = gargs->stage_table_va;
+
+   /* Cube gradients have no hardware form; this turns them into an explicit LOD. */
+   nir_lower_tex_options tex_opts = {};
+   tex_opts.lower_txd_cube_map = true;
+   NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
 
    lower_divergent_descriptor_slots(nir);
 
@@ -688,4 +754,45 @@ gm_mesa_lower_stage_table_descriptors(nir_shader *nir,
    compat.ac = *args;
    compat.stage_table_va = stage_table_va_arg;
    return gm_mesa_lower_stage_table_descriptors_ex(nir, &compat, 0u);
+}
+
+void
+gm_mesa_resolve_descriptor_ops(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            nir_def *query = nullptr;
+            nir_def *desc = nullptr;
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->op != nir_texop_descriptor_amd &&
+                   tex->op != nir_texop_sampler_descriptor_amd)
+                  continue;
+               const int idx = nir_tex_instr_src_index(
+                   tex, tex->op == nir_texop_sampler_descriptor_amd ? nir_tex_src_sampler_handle
+                                                                    : nir_tex_src_texture_handle);
+               if (idx < 0)
+                  continue;
+               query = &tex->def;
+               desc = tex->src[idx].src.ssa;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_descriptor_amd)
+                  continue;
+               query = &intr->def;
+               desc = intr->src[0].ssa;
+            }
+            if (!query || desc->num_components < query->num_components)
+               continue;
+            if (desc->num_components != query->num_components) {
+               b.cursor = nir_before_instr(instr);
+               desc = nir_trim_vector(&b, desc, query->num_components);
+            }
+            nir_def_rewrite_uses(query, desc);
+            nir_instr_remove(instr);
+         }
+      }
+   }
 }

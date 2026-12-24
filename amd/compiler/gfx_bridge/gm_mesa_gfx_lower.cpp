@@ -563,37 +563,6 @@ lower_fs_provoking_vtx_arg(nir_shader *fs_nir, const gm_gfx12_fs_args &fs_args)
    }
 }
 
-void
-resolve_amd_tex_descriptor_ops(nir_shader *nir)
-{
-   nir_foreach_function_impl (impl, nir) {
-      nir_builder b = nir_builder_create(impl);
-      nir_foreach_block (block, impl) {
-         nir_foreach_instr_safe (instr, block) {
-            if (instr->type != nir_instr_type_tex)
-               continue;
-            nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->op != nir_texop_descriptor_amd &&
-                tex->op != nir_texop_sampler_descriptor_amd)
-               continue;
-            const nir_tex_src_type want =
-                (tex->op == nir_texop_sampler_descriptor_amd) ? nir_tex_src_sampler_handle
-                                                              : nir_tex_src_texture_handle;
-            int idx = nir_tex_instr_src_index(tex, want);
-            if (idx < 0)
-               continue;
-            nir_def *desc = tex->src[idx].src.ssa;
-            if (desc->num_components != tex->def.num_components) {
-               b.cursor = nir_before_instr(instr);
-               desc = nir_trim_vector(&b, desc, tex->def.num_components);
-            }
-            nir_def_rewrite_uses(&tex->def, desc);
-            nir_instr_remove(instr);
-         }
-      }
-   }
-}
-
 bool
 effective_link_opt_varyings(bool opt_val)
 {
@@ -728,13 +697,15 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 
    ac_nir_lower_tex_coords_options tex_coord_opts = {};
    tex_coord_opts.lower_array_layer_round_even = !rad_info->compiler_info.conformant_trunc_coord;
+   tex_coord_opts.fix_derivs_in_divergent_cf = nir->info.stage == MESA_SHADER_FRAGMENT;
+   tex_coord_opts.max_wqm_vgprs = 64;
    NIR_PASS(_, nir, ac_nir_lower_tex_coords, &tex_coord_opts);
 
    ac_nir_lower_image_tex_options img_tex_opts = {};
    img_tex_opts.gfx_level = rad_info->gfx_level;
    NIR_PASS(_, nir, ac_nir_lower_image_tex, &img_tex_opts);
    NIR_PASS(_, nir, ac_nir_lower_resinfo, rad_info->gfx_level);
-   resolve_amd_tex_descriptor_ops(nir);
+   gm_mesa_resolve_descriptor_ops(nir);
 
    nir_lower_subgroups_options subgroup_opts = {};
    subgroup_opts.subgroup_size = wave_size;

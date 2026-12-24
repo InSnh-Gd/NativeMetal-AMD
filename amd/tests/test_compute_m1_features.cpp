@@ -8,8 +8,8 @@
 //      s[4:15] up to 6 inline 64-bit buffer VAs + K$ coherence)
 //   3. Tier-1/Tier-2 argument buffer clamping and Metal 2 compute textures/samplers
 //      (1D, 2D, 2DArray, 3D, Cube, Buffer-Texture)
-//   4. Built-in nir_builder compute meta shaders (buffer copy/fill, buf<->tex2d,
-//      tex2d copy) on both CHIP_GFX1200 and CHIP_GFX1201.
+//   4. Built-in nir_builder compute meta shaders (buffer copy/fill, image copy)
+//      on both CHIP_GFX1200 and CHIP_GFX1201.
 
 #include "gm_mesa_aco_bridge.h"
 #include "gm_nir_meta_compute.h"
@@ -1128,12 +1128,6 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
        {"buffer_fill", gm_meta_compile_buffer_fill, 5u, {64, 1, 1},
         {{"global_store_dwordx4", "global_store_b128"},
          {"global_store_byte", "global_store_b8"}}},
-       {"buf_to_tex2d", gm_meta_compile_buf_to_tex2d, 9u, {8, 8, 1},
-        {{"s_load_dwordx8", "s_load_b256"}, {"image_store"}}},
-       {"tex2d_to_buf", gm_meta_compile_tex2d_to_buf, 9u, {8, 8, 1},
-        {{"s_load_dwordx8", "s_load_b256"}, {"image_load"}}},
-       {"tex2d_copy", gm_meta_compile_tex2d_copy, 7u, {8, 8, 1},
-        {{"image_load"}, {"image_store"}}},
    };
 
    gm_meta_compile_options mopts;
@@ -1171,6 +1165,36 @@ test_meta_shaders(enum radeon_family family, const char *family_name)
                   res.num_user_sgprs, res.config.num_vgprs, res.config.num_sgprs,
                   res.config.spilled_vgprs, res.code.size());
    }
+
+   /* Every image copy variant compiles without scratch, LDS or spills. */
+   for (uint8_t src = GM_META_COPY_MEM; src <= GM_META_COPY_IMG_MSAA; ++src) {
+      for (uint8_t dst = GM_META_COPY_MEM; dst <= GM_META_COPY_IMG_MSAA; ++dst) {
+         const bool msaa = src == GM_META_COPY_IMG_MSAA || dst == GM_META_COPY_IMG_MSAA;
+         if ((src == GM_META_COPY_MEM && dst == GM_META_COPY_MEM) || (msaa && src != dst))
+            continue;
+         for (unsigned bpe = 1; bpe <= 16; bpe *= 2) {
+            for (int bytes = 0; bytes < 2; ++bytes) {
+               gm_meta_image_copy_key key;
+               key.src = src;
+               key.dst = dst;
+               key.bpe = static_cast<uint8_t>(bpe);
+               key.src_bytes = key.dst_bytes = bytes != 0;
+               GmAcoComputeResult res = gm_meta_compile_image_copy(family, key, mopts);
+               const bool isa_ok =
+                   (src == GM_META_COPY_MEM || res.disasm.find("image_load") != std::string::npos) &&
+                   (dst == GM_META_COPY_MEM || res.disasm.find("image_store") != std::string::npos);
+               if (!res.ok || res.config.lds_size != 0u || res.config.scratch_bytes_per_wave != 0u ||
+                   res.config.spilled_vgprs != 0u || res.num_user_sgprs != 2u ||
+                   res.lowered_workgroup_size[0] != 8u || res.lowered_workgroup_size[1] != 8u || !isa_ok) {
+                  std::fprintf(stderr, "FAIL: %s image copy %u->%u bpe %u bytes %d: %s\n%s\n", family_name,
+                               src, dst, bpe, bytes, res.error.c_str(), res.disasm.c_str());
+                  return 1;
+               }
+            }
+         }
+      }
+   }
+   std::printf("PASS [%s meta image_copy variants]\n", family_name);
 
    /* Verify direct NIR builder entrypoint produces valid NIR with zero spills ABI. */
    {

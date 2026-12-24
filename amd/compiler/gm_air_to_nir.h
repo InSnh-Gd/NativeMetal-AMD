@@ -235,7 +235,9 @@ struct GmAirInlineSamplerInfo {
     uint32_t min_filter = 0;
     uint32_t mip_filter = 0;
     uint32_t unnormalized_coords = 0;
-    uint32_t compare_func = 0;
+    uint32_t compare_func = 0; /* 1 less, 2 less-equal, 3 greater, 4 greater-equal, 5 equal, 6 not-equal, 7 always, 8 never */
+    uint32_t reduction_mode = 0;
+    float lod_bias = 0.0f;
     uint32_t max_anisotropy = 1;
     uint32_t border_color = 0;
     float lod_min = 0.0f;

@@ -2,7 +2,7 @@
 // Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
 //
 // Built-in GFX12 compute meta shaders constructed directly with Mesa nir_builder
-// and compiled through ACO (buffer copy, buffer fill, buffer<->tex2d, tex2d copy).
+// and compiled through ACO (buffer copy, buffer fill, image copy).
 
 #ifndef GM_NIR_META_COMPUTE_H
 #define GM_NIR_META_COMPUTE_H
@@ -98,52 +98,42 @@ gm_aco_compiled_shader gm_meta_compile_buffer_fill(enum radeon_family family,
                                                    const gm_meta_compile_options &opts = {});
 
 /*
- * Staging buffer -> 2D texture blit using destination SQ_IMG_RSRC (8 DW T#).
- * Supports 1, 2, 4, 8, and 16 bytes/pixel via uniform SGPR bytes_per_pixel.
- * Workgroup: [8, 8, 1] (Wave64, 0 LDS, 0 scratch).
- * Dispatch:  num_wg = {ceil(width / 8), ceil(height / 8), 1}.
- * User SGPRs (9):
- *   s[0:1] : 64-bit descriptor VA holding dst SQ_IMG_RSRC (32B at offset 0)
- *   s[2:3] : 64-bit src staging buffer GPU VA
- *   s[4]   : dst_origin_xy (x | (y << 16))
- *   s[5]   : extent_wh (width | (height << 16))
- *   s[6]   : src_row_pitch_bytes
- *   s[7]   : bytes_per_pixel (1, 2, 4, 8, or 16)
- *   s[8]   : dst_slice_and_lod (slice | (lod << 16))
+ * Generic element copy between linear memory and raw (UINT) image views, or between
+ * two views: 2D arrays, 3D and multisampled 2D arrays. Coordinates are elements (blocks
+ * for block-compressed formats).
+ *
+ * WG = [8, 8, 1], dispatch = (ceil(width/8), ceil(height/8), depth or sample count).
+ * User SGPRs (2): descriptor table VA. Table: src SQ_IMG_RSRC @ +0, dst SQ_IMG_RSRC @ +32,
+ * gm_meta_image_copy_params @ +64.
  */
-gm_aco_compiled_shader gm_meta_compile_buf_to_tex2d(enum radeon_family family,
-                                                    const gm_meta_compile_options &opts = {});
+enum gm_meta_copy_end : uint8_t {
+   GM_META_COPY_MEM = 0,
+   GM_META_COPY_IMG_2D_ARRAY,
+   GM_META_COPY_IMG_3D,
+   GM_META_COPY_IMG_MSAA, /* both ends must be multisampled */
+};
 
-/*
- * 2D texture -> staging buffer readback blit using source SQ_IMG_RSRC (8 DW T#).
- * Supports 1, 2, 4, 8, and 16 bytes/pixel via uniform SGPR bytes_per_pixel.
- * Workgroup: [8, 8, 1] (Wave64, 0 LDS, 0 scratch).
- * Dispatch:  num_wg = {ceil(width / 8), ceil(height / 8), 1}.
- * User SGPRs (9):
- *   s[0:1] : 64-bit descriptor VA holding src SQ_IMG_RSRC (32B at offset 0)
- *   s[2:3] : 64-bit dst staging buffer GPU VA
- *   s[4]   : src_origin_xy (x | (y << 16))
- *   s[5]   : extent_wh (width | (height << 16))
- *   s[6]   : dst_row_pitch_bytes
- *   s[7]   : bytes_per_pixel (1, 2, 4, 8, or 16)
- *   s[8]   : src_slice_and_lod (slice | (lod << 16))
- */
-gm_aco_compiled_shader gm_meta_compile_tex2d_to_buf(enum radeon_family family,
-                                                    const gm_meta_compile_options &opts = {});
+struct gm_meta_image_copy_key {
+   uint8_t src = GM_META_COPY_MEM;
+   uint8_t dst = GM_META_COPY_MEM;
+   uint8_t bpe = 4;          /* 1, 2, 4, 8 or 16 */
+   bool src_bytes = false;   /* memory source not aligned to min(bpe, 4) */
+   bool dst_bytes = false;
+};
 
-/*
- * 2D texture -> 2D texture copy using src and dst SQ_IMG_RSRC descriptors.
- * Workgroup: [8, 8, 1] (Wave64, 0 LDS, 0 scratch).
- * Dispatch:  num_wg = {ceil(width / 8), ceil(height / 8), 1}.
- * User SGPRs (7):
- *   s[0:1] : 64-bit descriptor table VA (src SQ_IMG_RSRC @ +0, dst SQ_IMG_RSRC @ +32)
- *   s[2]   : src_origin_xy (x | (y << 16))
- *   s[3]   : dst_origin_xy (x | (y << 16))
- *   s[4]   : extent_wh (width | (height << 16))
- *   s[5]   : src_slice_and_lod (slice | (lod << 16))
- *   s[6]   : dst_slice_and_lod (slice | (lod << 16))
- */
-gm_aco_compiled_shader gm_meta_compile_tex2d_copy(enum radeon_family family,
+struct gm_meta_image_copy_params {
+   uint64_t src_va, dst_va;              /* memory ends */
+   uint32_t src_x, src_y, src_z, pad0;   /* image ends */
+   uint32_t dst_x, dst_y, dst_z, pad1;
+   uint32_t width, height, src_row_pitch, dst_row_pitch;
+   uint64_t src_slice_pitch, dst_slice_pitch;
+};
+static_assert(sizeof(gm_meta_image_copy_params) == 80, "image copy parameter ABI");
+
+inline constexpr uint32_t GM_META_IMAGE_COPY_PARAMS_OFFSET = 64;
+
+gm_aco_compiled_shader gm_meta_compile_image_copy(enum radeon_family family,
+                                                  const gm_meta_image_copy_key &key,
                                                   const gm_meta_compile_options &opts = {});
 
 /* ---- Class A & Class B Pure nir_builder Shaders (Zero SPIR-V Even at Build Time) ---- */

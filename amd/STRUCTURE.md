@@ -62,7 +62,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_mesa_aco_target_partial.cpp` | GFX12 target init (`glsl_type_singleton_init_or_ref`), ABI snapshot, wave-size policy, post-AIR NIR cleanup, and software partial-threadgroup lowering. |
 | `gm_mesa_aco_descriptors.cpp` | 16-SGPR compute argument ABI builder and Stage Table / inline-SGPR / Tier-2 clamped descriptor lowering (preserving K$ coherence). |
 | `gm_mesa_aco_compile.cpp` | Compute NIR optimization & ACO lowering pipeline, `nir_serialize`/`nir_deserialize`, and `gm_mesa_opt_wmma_coalesce()`. |
-| `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. |
+| `gm_mesa_aco_fsr3.cpp` | Reusable FSR 3.1.6 pre-ACO deref-to-Stage-Table lowering adapter (`gm_mesa_lower_fsr3_nir_for_gfx12()`) with zero `libvtn` / zero SPIR-V. `gm_fsr3_slots.h` maps buffer bindings to Stage Table slots for both compiler and runtime. |
 | `gm_mesa_aco_rt.cpp` | GFX12 BVH8 dual-stack ray query lowering (single-level HW LDS `bvh_stack_rtn_amd` vs multi-level MLAS software scratch/LDS stack) and ACO native indirect-call IFT/VFT validator & builder. |
 
 ### 5. Mesa NIR/ACO GFX12 Graphics Bridge (`amd/compiler/gfx_bridge/`)
@@ -78,7 +78,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | Unit | Responsibilities |
 | --- | --- |
 | `meta_compute/gm_nir_meta_internal.h` | Shared Stage-Table slot handle, SSBO helper, and workgroup/subgroup shared-memory barrier builders. |
-| `meta_compute/gm_nir_meta_blit.cpp` | Vectorized `buffer_copy`, `buffer_fill`, `buf_to_tex2d`, `tex2d_to_buf`, and `tex2d_copy` compute meta shaders. |
+| `meta_compute/gm_nir_meta_blit.cpp` | Vectorized `buffer_copy`, `buffer_fill`, and generic `image_copy` compute meta shaders. |
 | `meta_compute/gm_nir_meta_mtl4.cpp` | Metal 4 `mtl4_indirect_threads` (24B -> 12B) and `arg_summary` canonical `nir_builder` shaders. |
 | `meta_compute/gm_nir_meta_ai_fx.cpp` | GFX12 Wave32 16x16x16 WMMA `mlx_gemm_wmma` (FP16/BF16/INT8/UINT8/FP8 E4M3/FP8 E5M2, NN/NT/TN/TT, bias+ReLU), `mlfg_wmma_block`, `spatial_denoise`, `temporal_denoise`, and `mps_conv2d_wmma`. |
 | `meta_compute/gm_nir_meta_icb.cpp` | Class A pure `nir_builder` GPU ICB PM4 expanders (`icb_expand_compute` 56-dw / `icb_expand_draw` 96-dw, `PARTIAL_TG_EN=0`, multi-dw `NOP` fail-closed slots, IB chain tail). |

@@ -460,6 +460,31 @@ void emit_lower_rq_init(nir_builder *b, nir_intrinsic_instr *intr,
    rq_st(b, rq, RQ_INCOMPLETE, non_null);
 }
 
+/* Leave a single-level instance: when the stack says so, or when the parent walk that follows a
+ * stack overflow has reached the root of the bottom-level structure. The instance node becomes
+ * the previous node, so the parent walk continues in the top-level structure. */
+void emit_instance_exit(nir_builder *b, const LoweredRqInfo &info, nir_deref_instr *rq,
+                        nir_def *stack_exit) {
+   nir_def *root_exit =
+       nir_iand(b, nir_ieq_imm(b, rq_ld(b, rq, RQ_TRAV_CUR_NODE), kGfx12BvhInvalidNode),
+                nir_ieq(b, rq_ld(b, rq, RQ_TRAV_PREV_NODE), rq_ld(b, rq, RQ_TRAV_INST_BOT)));
+   nir_if *nif = nir_push_if(b, nir_ior(b, stack_exit, root_exit));
+   nif->control = nir_selection_control_dont_flatten;
+   {
+      if (info.use_bvh_stack_rtn)
+         rq_st(b, rq, RQ_TRAV_STACK,
+               nir_ior_imm(b, rq_ld(b, rq, RQ_TRAV_STACK), kGfx12BvhStackFlagTlasPop));
+      else
+         rq_st(b, rq, RQ_TRAV_TOP_STACK, nir_imm_int(b, -1));
+      rq_st(b, rq, RQ_TRAV_PREV_NODE, rq_ld(b, rq, RQ_TRAV_INST_TOP));
+      rq_st(b, rq, RQ_TRAV_INST_BOT, nir_imm_int(b, kGfx12BvhNoInstanceRoot));
+      rq_st(b, rq, RQ_TRAV_BVH, rq_ld(b, rq, RQ_ROOT_BVH));
+      rq_st(b, rq, RQ_TRAV_ORIGIN, rq_ld(b, rq, RQ_ORIGIN));
+      rq_st(b, rq, RQ_TRAV_DIR, rq_ld(b, rq, RQ_DIR));
+   }
+   nir_pop_if(b, nullptr);
+}
+
 nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                                      nir_deref_instr *rq) {
    assert(!info.allow_mlas || !info.use_bvh_stack_rtn);
@@ -474,6 +499,7 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
       nir_store_var(b, break_flag, nir_imm_false(b), 1);
       nir_variable *intrin_res = nir_local_variable_create(b->impl, glsl_uvec_type(8), "bvh_res");
       nir_variable *last_node = nir_local_variable_create(b->impl, glsl_uint_type(), "last_node");
+      nir_variable *test_tmax = nir_local_variable_create(b->impl, glsl_float_type(), "test_tmax");
 
       nir_def *flags = rq_ld(b, rq, RQ_FLAGS);
       nir_def *force_opaque = nir_test_mask(b, flags, kRayFlagForceOpaque);
@@ -500,18 +526,12 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
             }
             nir_pop_if(b, nullptr);
 
-            /* Single-level HW LDS stack TLAS pop */
-            nir_push_if(b, nir_test_mask(b, rq_ld(b, rq, RQ_TRAV_STACK), kGfx12BvhStackFlagTlasPop));
-            {
-               rq_st(b, rq, RQ_TRAV_BVH, rq_ld(b, rq, RQ_ROOT_BVH));
-               rq_st(b, rq, RQ_TRAV_ORIGIN, rq_ld(b, rq, RQ_ORIGIN));
-               rq_st(b, rq, RQ_TRAV_DIR, rq_ld(b, rq, RQ_DIR));
-               rq_st(b, rq, RQ_TRAV_INST_BOT, nir_imm_int(b, kGfx12BvhNoInstanceRoot));
-            }
-            nir_pop_if(b, nullptr);
+            emit_instance_exit(b, info, rq,
+                               nir_test_mask(b, rq_ld(b, rq, RQ_TRAV_STACK),
+                                             kGfx12BvhStackFlagTlasPop));
          }
 
-         nir_def *test_tmax = is_ld(b, closest, ISEC_T);
+         nir_store_var(b, test_tmax, is_ld(b, closest, ISEC_T), 1);
 
          nir_push_if(b, nir_ieq_imm(b, rq_ld(b, rq, RQ_TRAV_CUR_NODE), kGfx12BvhInvalidNode));
          {
@@ -534,8 +554,11 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                          b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_TOP_STACK0),
                          nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_TOP_STACK1),
                                    rq_ld(b, rq, RQ_LVL_TOP_STACK2)));
+                     nir_def *root_exit =
+                         nir_ieq_imm(b, rq_ld(b, rq, RQ_TRAV_PREV_NODE), kGfx12BvhRootNode);
                      nir_def *should_pop = nir_iand(
-                         b, nir_inot(b, at_root), nir_ige(b, top_s, rq_ld(b, rq, RQ_TRAV_STACK)));
+                         b, nir_inot(b, at_root),
+                         nir_ior(b, root_exit, nir_ige(b, top_s, rq_ld(b, rq, RQ_TRAV_STACK))));
                      nir_push_if(b, nir_inot(b, should_pop));
                      nir_jump(b, nir_jump_break);
                      nir_pop_if(b, nullptr);
@@ -552,6 +575,11 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                          b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_DIR0),
                          nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_DIR1),
                                    rq_ld(b, rq, RQ_LVL_DIR2)));
+                     nir_def *p_top = nir_bcsel(
+                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_INST_TOP0),
+                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_INST_TOP1),
+                                   rq_ld(b, rq, RQ_LVL_INST_TOP2)));
+                     rq_st(b, rq, RQ_TRAV_PREV_NODE, p_top);
                      rq_st(b, rq, RQ_TRAV_BVH, p_bvh);
                      rq_st(b, rq, RQ_TRAV_ORIGIN, p_orig);
                      rq_st(b, rq, RQ_TRAV_DIR, p_dir);
@@ -559,15 +587,9 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                   }
                   nir_pop_loop(b, nullptr);
                } else {
-                  nir_push_if(b, nir_ige(b, rq_ld(b, rq, RQ_TRAV_TOP_STACK),
-                                         rq_ld(b, rq, RQ_TRAV_STACK)));
-                  {
-                     rq_st(b, rq, RQ_TRAV_BVH, rq_ld(b, rq, RQ_ROOT_BVH));
-                     rq_st(b, rq, RQ_TRAV_ORIGIN, rq_ld(b, rq, RQ_ORIGIN));
-                     rq_st(b, rq, RQ_TRAV_DIR, rq_ld(b, rq, RQ_DIR));
-                     rq_st(b, rq, RQ_TRAV_TOP_STACK, nir_imm_int(b, -1));
-                  }
-                  nir_pop_if(b, nullptr);
+                  emit_instance_exit(b, info, rq,
+                                     nir_ige(b, rq_ld(b, rq, RQ_TRAV_TOP_STACK),
+                                             rq_ld(b, rq, RQ_TRAV_STACK)));
                }
             }
 
@@ -602,6 +624,12 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                }
                nir_pop_if(b, nullptr);
                rq_st(b, rq, RQ_TRAV_CUR_NODE, parent);
+
+               /* The parent walk finds the next child by its position after the previous one, and
+                * midpoint sorting orders children by the tested range. Use the original range, or
+                * the order changes once a hit shortens the ray and siblings are skipped. */
+               nir_store_var(b, test_tmax,
+                             nir_bcsel(b, no_mid, is_ld(b, closest, ISEC_T), rq_ld(b, rq, RQ_TMAX)), 1);
             }
             nir_push_else(b, nullptr);
             {
@@ -637,7 +665,7 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
          /* GFX12 hardware 8-wide BVH ray intersection instruction (image_bvh8_intersect_ray) */
          nir_def *res = nir_bvh8_intersect_ray_amd(
              b, 32, desc, nir_unpack_64_2x32(b, cur_bvh), cull_shift,
-             test_tmax, pre_orig, pre_dir, node);
+             nir_load_var(b, test_tmax), pre_orig, pre_dir, node);
          nir_store_var(b, intrin_res, nir_channels(b, res, 0xFF), 0xFF);
          rq_st(b, rq, RQ_TRAV_ORIGIN, nir_channels(b, res, 0x7u << 10));
          rq_st(b, rq, RQ_TRAV_DIR, nir_channels(b, res, 0x7u << 13));

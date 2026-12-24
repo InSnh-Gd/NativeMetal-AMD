@@ -13,6 +13,7 @@
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
+#include "gm_fsr3_slots.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_nir_meta_compute.h"
@@ -71,10 +72,24 @@ const AirEntryPointMeta *find_entry(const AirModule &mod, const char *name) {
     return nullptr;
 }
 
+constexpr bool fsr3_buffer_slots_are_unique() {
+    uint32_t used = 0u;
+    for (uint32_t binding = 0u; binding < 192u; ++binding) {
+        const uint32_t slot = gm_fsr3_buffer_slot(binding);
+        if (slot == kGmFsr3InvalidSlot) continue;
+        if (slot >= kGmFsr3BufferSlots || (used & (1u << slot))) return false;
+        used |= 1u << slot;
+    }
+    return used == (1u << kGmFsr3BufferSlots) - 1u;
+}
+static_assert(fsr3_buffer_slots_are_unique(), "FSR3 buffer bindings must not share a Stage Table slot");
+static_assert(kGmFsr3BufferSlots == kGmStageTableSlot, "FSR3 buffers must fit below the Stage Table slot");
+
 /* Build a synthetic deref-based compute shader matching FSR 3.1.6 NIR conventions:
  * UBO (binding 128), SSBO (binding 129), workgroup shared mem, SampledImage2D (binding 0),
  * Sampler (binding 192), StorageImage2D (binding 64). */
-nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options *nir_opts) {
+nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options *nir_opts,
+                                               uint32_t ssbo_binding = 129u) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts,
                                                    "fsr3_deref_smoke");
     b.shader->info.workgroup_size[0] = 8;
@@ -93,7 +108,7 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
     ubo_var->data.descriptor_set = 0;
     ubo_var->data.binding = 128;
 
-    /* SSBO struct { float data[64]; } at binding 129 -> Stage Table buffer slot 1 */
+    /* SSBO struct { float data[64]; }; 129 -> Stage Table buffer slot 1 */
     const struct glsl_type *ssbo_arr = glsl_array_type(glsl_float_type(), 64, 4);
     struct glsl_struct_field ssbo_field = {};
     ssbo_field.type = ssbo_arr;
@@ -103,7 +118,7 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
         glsl_interface_type(&ssbo_field, 1, GLSL_INTERFACE_PACKING_STD430, false, "rwBuf");
     nir_variable *ssbo_var = nir_variable_create(b.shader, nir_var_mem_ssbo, ssbo_type, "ssbo0");
     ssbo_var->data.descriptor_set = 0;
-    ssbo_var->data.binding = 129;
+    ssbo_var->data.binding = ssbo_binding;
 
     /* Shared array float lds[64] */
     nir_variable *sh_var =
@@ -164,7 +179,7 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
 
     /* Write SSBO via deref + storage image via image_deref_store */
     nir_def *ssbo_vri = nir_vulkan_resource_index(
-        &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 129,
+        &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = ssbo_binding,
         .desc_type = static_cast<nir_descriptor_type>(7u));
     nir_def *ssbo_desc = nir_load_vulkan_descriptor(&b, 2, 32, ssbo_vri);
     nir_deref_instr *ssbo_deref =
@@ -173,7 +188,12 @@ nir_shader *build_fsr3_style_deref_compute_nir(const nir_shader_compiler_options
         nir_build_deref_array(&b, nir_build_deref_struct(&b, ssbo_deref, 0), lid);
     nir_store_deref(&b, ssbo_el, sh_v, 1);
 
-    nir_def *out_col = nir_fmul(&b, &tex->def, scale);
+    /* The storage image size query reads the descriptor itself. */
+    nir_def *img_size = nir_image_deref_size(
+        &b, 2, 32, &nir_build_deref_var(&b, img_var)->def, nir_imm_int(&b, 0),
+        .image_dim = GLSL_SAMPLER_DIM_2D);
+    nir_def *out_col = nir_fmul(&b, nir_fmul(&b, &tex->def, scale),
+                                nir_u2f32(&b, nir_channel(&b, img_size, 0)));
     nir_def *coord4 = nir_vec4(&b, nir_channel(&b, gid, 0), nir_channel(&b, gid, 1),
                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
     nir_image_deref_store(&b, &nir_build_deref_var(&b, img_var)->def, coord4,
@@ -698,6 +718,38 @@ int main(int argc, char **argv) {
                 }
                 ralloc_free(fsr_deser);
             }
+        }
+
+        /* Counter buffers of the interpolation passes sit in the SRV and UAV banks. */
+        for (const uint32_t binding : {8u, 64u, 69u, 14u, 79u, 130u}) {
+            nir_shader *nir = build_fsr3_style_deref_compute_nir(&nir_opts, binding);
+            const uint32_t want = gm_fsr3_buffer_slot(binding);
+            const std::string tag = " binding " + std::to_string(binding) + " " + ftag;
+            std::string lerr;
+            const bool lowered = gm_mesa_lower_fsr3_nir_for_gfx12(nir, {}, &lerr);
+            check(lowered == (want != kGmFsr3InvalidSlot),
+                  ("FSR3 storage buffer range check" + tag).c_str(), lerr);
+            if (lowered) {
+                bool found = false;
+                nir_foreach_function_impl (impl, nir) {
+                    nir_foreach_block (block, impl) {
+                        nir_foreach_instr (instr, block) {
+                            if (instr->type != nir_instr_type_intrinsic) continue;
+                            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                            if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                                nir_intrinsic_desc_type(intr) == static_cast<nir_descriptor_type>(7u) &&
+                                nir_src_is_const(intr->src[0]) && nir_src_as_uint(intr->src[0]) == want)
+                                found = true;
+                        }
+                    }
+                }
+                check(found, ("FSR3 storage buffer slot" + tag).c_str());
+                gm_aco_compute_compile_options aco_opts;
+                aco_opts.family = fam;
+                auto res = gm_mesa_compile_compute_nir_gfx12(nir, &rad_info, aco_opts);
+                check(res.ok && !res.code.empty(), ("ACO compile FSR3 storage buffer" + tag).c_str(), res.error);
+            }
+            ralloc_free(nir);
         }
 
         /* 8. Fail-closed GFX12 64 KiB per-workgroup LDS ceiling guard */
