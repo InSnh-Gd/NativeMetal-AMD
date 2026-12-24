@@ -154,62 +154,18 @@ gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
    return progress;
 }
 
-/* Argument buffer members (descriptor set 2 and up) are fetched from the resource
- * heap, not from the stage table. */
-bool
-icb_handle_is_heap_resource(nir_def *handle)
-{
-   uint32_t desc_set = 0;
-   nir_def *slot = nullptr;
-   return decode_vulkan_res_index(handle, desc_set, slot) && desc_set >= 2u;
-}
-
-/* ICB Stage Binding Tables are 512-byte strided but only 448 bytes (buffer VAs,
- * grid/workgroup/local-size metadata) are populated. Reject NIR that would read
- * buffer lengths (+512) or directly bound image/sampler descriptors (+1024/+5120)
- * before the descriptor pass rewrites them. */
+/* An ICB command's stage table holds buffer VAs, dispatch sizes and, for kernels that
+ * read them, texture and sampler descriptors. It does not hold buffer lengths. */
 bool
 icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *out_reason)
 {
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *tex = nir_instr_as_tex(instr);
-               for (unsigned i = 0; i < tex->num_srcs; ++i) {
-                  if ((tex->src[i].src_type == nir_tex_src_texture_handle ||
-                       tex->src[i].src_type == nir_tex_src_sampler_handle) &&
-                      !icb_handle_is_heap_resource(tex->src[i].src.ssa)) {
-                     *out_reason = "directly bound or constexpr texture/sampler does not fit the ICB stage table";
-                     return true;
-                  }
-               }
-               continue;
-            }
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-            case nir_intrinsic_get_ssbo_size:
-               *out_reason = "buffer length query (+512) is outside ICB 448-byte stage-table ABI";
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_get_ssbo_size) {
+               *out_reason = "buffer length query (+512) is outside the ICB stage table";
                return true;
-            case nir_intrinsic_bindless_image_load:
-            case nir_intrinsic_bindless_image_store:
-            case nir_intrinsic_bindless_image_atomic:
-            case nir_intrinsic_bindless_image_atomic_swap:
-            case nir_intrinsic_bindless_image_size:
-            case nir_intrinsic_bindless_image_samples:
-            case nir_intrinsic_image_load:
-            case nir_intrinsic_image_store:
-            case nir_intrinsic_image_atomic:
-            case nir_intrinsic_image_atomic_swap:
-            case nir_intrinsic_image_size:
-            case nir_intrinsic_image_samples:
-               if (icb_handle_is_heap_resource(nir_instr_as_intrinsic(instr)->src[0].ssa))
-                  break;
-               *out_reason = "directly bound image does not fit the ICB stage table";
-               return true;
-            default:
-               break;
             }
          }
       }
