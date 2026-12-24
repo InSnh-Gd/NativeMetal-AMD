@@ -337,7 +337,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseInstance;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
-        } else if (key == "air.vertex_input") {
+        } else if (key == "air.vertex_input" || key == "air.stage_in") {
             arg.kind = AirArgKind::VertexInput;
             uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
@@ -405,6 +405,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::QuadgroupsPerThreadgroup;
         } else if (key == "air.threads_per_grid") {
             arg.kind = AirArgKind::GridSize;
+        } else if (key == "air.stage_in_grid_origin") {
+            arg.kind = AirArgKind::StageInputOrigin;
+        } else if (key == "air.stage_in_grid_size") {
+            arg.kind = AirArgKind::StageInputSize;
         } else if (key == "air.render_target_array_index") {
             arg.kind = AirArgKind::LayerId;
         } else if (key == "air.viewport_array_index") {

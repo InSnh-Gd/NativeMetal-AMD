@@ -16,6 +16,8 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir.h` | Backend-neutral AIR-to-NIR lowering interface, Stage Binding Table slot contract, reflection metadata, and lowering options. |
 | `gm_mesa_aco_bridge.h` | Compile-time Mesa 27 C++20 struct ABI locks, GFX12 16-SGPR compute ABI, software partial-threadgroup lowering, NIR/ACO compilation, `nir_serialize`/`nir_deserialize`, and WMMA coalescing. |
 | `gm_mesa_gfx_bridge.h` | GFX12 NGG vertex and pixel shader I/O linking, attribute ring ABI, VS/FS ACO compilation, and standalone VS prolog / PS prolog / PS epilog parts. |
+| `gm_vertex_format.h` | The vertex format enum shared by the graphics bridge and kernel stage input. |
+| `gm_vertex_fetch.h` | Vertex format decoding and the bounded buffer fetch, inline NIR builders shared by vertex, tessellation and kernel stage input. |
 | `gm_nir_meta_compute.h` | Pure `nir_builder` compute meta shaders (blit/copy/fill, Metal 4 indirect/arg-summary, WMMA GEMM, MLFG, denoisers, MPS Conv2D). |
 | `gm_nir_meta_gfx.h` | Pure `nir_builder` graphics meta shaders (fullscreen triangle, MSAA resolves, color/depth clears). |
 | `sources.mk` | Canonical Make/shell-consumable source lists (`AIR_FRONTEND_SRCS`, `ACO_BRIDGE_SRCS`, `GFX_BRIDGE_SRCS`, `META_COMPUTE_SRCS`, `META_GFX_SRCS`). |
@@ -51,7 +53,7 @@ Public headers stay flat under `amd/compiler/gm_*.h`, and the canonical compilat
 | `gm_air_to_nir_tensor_matmul.cpp` | `mpp::tensor_ops::matmul2d` over those views: tile split between simdgroups, WMMA and scalar paths, cooperative tensors and their reductions. |
 | `gm_air_to_nir_tensor_products.cpp` | Products without a matrix instruction (FP32, mixed floats, wide integers), and cooperative operands that move between threads. |
 | `gm_air_to_nir_tensor_conv.cpp` | `mpp::tensor_ops::convolution2d` over tensor views and its cooperative results. |
-| `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), and `!air.tile` LDS imageblock lowering. |
+| `gm_air_to_nir_mesh_tess_tile.cpp` | Metal 3 `!air.object` (`MESA_SHADER_TASK`), `!air.mesh` (`MESA_SHADER_MESH`, 512->256 primitive split/limit contract), Post-Tessellation Vertex (`MESA_SHADER_TESS_EVAL`), `!air.tile` LDS imageblock lowering, and kernel `[[stage_in]]` attributes. |
 | `gm_air_to_nir_rt.cpp` | Metal Hardware Ray Tracing frontend (`air.ray_*`, `air.intersector_*`, `air.intersect_*`, `air.acceleration_structure_*`, IFT/VFT dual-strategy inline vs ACO indirect call lowering). |
 | `gm_air_to_nir_rt_cm.cpp` | Analytic sidecar ray-curve and ray-motion-blur intersection emitters (`'RTCV'`, `'RTMG'`, `'RTMT'`). |
 | `gm_air_to_nir_insts.cpp` | Stage output emission and non-terminator LLVM instruction lowering (`BinOp`, `UnOp`, `Cast`, `Cmp`, `Select`, `Shuffle`, `Extract`/`Insert`, `Call`). |

@@ -65,6 +65,9 @@ fixtures/air_m4b_rt.bc: fixtures/air_m4b_rt.ll
 fixtures/air_tess_stage_in.bc: fixtures/air_tess_stage_in.ll
 	$(LLVM_AS) $< -o $@
 
+fixtures/air_kernel_stage_in.bc: fixtures/air_kernel_stage_in.ll
+	$(LLVM_AS) $< -o $@
+
 fixtures/air_icb_render_commands.bc: fixtures/air_icb_render_commands.ll
 	$(LLVM_AS) $< -o $@
 
@@ -80,7 +83,7 @@ fixtures/air_bary_pull.bc: fixtures/air_bary_pull.ll
 fixtures/air_binding_regressions.bc: fixtures/air_binding_regressions.ll
 	$(LLVM_AS) $< -o $@
 
-fixtures: fixtures/air_mpp_matmul.bc fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc fixtures/air_icb_compute_commands.bc fixtures/air_icb_compute_commands_bad.bc fixtures/air_icb_render_commands.bc fixtures/air_tess_stage_in.bc fixtures/air_bary_pull.bc fixtures/air_binding_regressions.bc $(TENSOR_FIXTURES)
+fixtures: fixtures/air_mpp_matmul.bc fixtures/air_e2e_kernels.bc fixtures/air_section1_intrinsics.bc fixtures/air_m3_ai_wmma_mtl4.bc fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_m4b_rt.bc fixtures/air_icb_compute_commands.bc fixtures/air_icb_compute_commands_bad.bc fixtures/air_icb_render_commands.bc fixtures/air_tess_stage_in.bc fixtures/air_kernel_stage_in.bc fixtures/air_bary_pull.bc fixtures/air_binding_regressions.bc $(TENSOR_FIXTURES)
 
 test_air_parser: test_air_parser.cpp $(AIR_FRONTEND_SRCS)
 	$(CXX) $(CXXFLAGS) $(SAN_FLAGS) -I$(COMPILER_DIR) -o $@ test_air_parser.cpp $(AIR_FRONTEND_SRCS)
@@ -259,7 +262,7 @@ test_m3_ai_wmma_mtl4_release: test_m3_ai_wmma_mtl4.cpp test_tensor_ops.cpp nir_g
 ai-wmma-release: test_m3_ai_wmma_mtl4_release
 	ACO_DEBUG=validateir,validatera ./test_m3_ai_wmma_mtl4_release --bc fixtures/air_m3_ai_wmma_mtl4.bc
 
-test_m4a_mesh_tess_tile_icb_debug: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_SRC) fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_tess_stage_in.bc
+test_m4a_mesh_tess_tile_icb_debug: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_SRC) fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_tess_stage_in.bc fixtures/air_kernel_stage_in.bc
 	$(CXX) -std=gnu++20 -O0 -U_FORTIFY_SOURCE -g -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		$(E2E_SAN_FLAGS) -DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_DEBUG)) \
@@ -271,7 +274,7 @@ test_m4a_mesh_tess_tile_icb_debug: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONTEN
 m4a-debug: test_m4a_mesh_tess_tile_icb_debug
 	ACO_DEBUG=validateir,validatera ./test_m4a_mesh_tess_tile_icb_debug --bc fixtures/air_m4a_mesh_tess_tile.bc
 
-test_m4a_mesh_tess_tile_icb_release: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_SRC) fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_tess_stage_in.bc
+test_m4a_mesh_tess_tile_icb_release: test_m4a_mesh_tess_tile_icb.cpp $(AIR_FRONTEND_SRCS) $(BRIDGE_SRC) $(GFX_BRIDGE_SRC) $(META_SRC) fixtures/air_m4a_mesh_tess_tile.bc fixtures/air_tess_stage_in.bc fixtures/air_kernel_stage_in.bc
 	$(CXX) -std=gnu++20 -O2 -DNDEBUG -fvisibility=hidden $(MESA_WARN_FLAGS) \
 		-DGM_AIR_HAS_MESA -DGM_AIR_USE_MESA_ABI_FLAGS \
 		-I$(COMPILER_DIR) $(call MESA_INC_FLAGS,$(MESA_BUILD_RELEASE)) \

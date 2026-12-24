@@ -24,7 +24,9 @@ constexpr uint32_t kIcbChainTailDw              = 8u;
 constexpr uint32_t kIcbMaxLdsBytes              = 65536u;
 constexpr uint32_t kIcbSlotTgLengths            = 336u;
 constexpr uint32_t kIcbMaxTgLengths             = 12u;
+constexpr uint32_t kIcbSlotStageInRegion        = 48u;
 constexpr uint32_t kStageTableTgOffsetsDw       = 64u;
+constexpr uint32_t kStageTableStageInRegionDw   = 160u;
 
 constexpr uint32_t kFlagInheritPipe             = 1u << 0;
 constexpr uint32_t kFlagInheritBufs             = 1u << 1;
@@ -758,6 +760,10 @@ gm_meta_build_icb_expand_compute_nir(const nir_shader_compiler_options *nir_opts
                                       nir_uge(&b, stage_stride, tmpl_bytes)));
                      {
                         emit_copy_dwords(b, auto_stage, tmpl_va, nir_ushr_imm(&b, tmpl_bytes, 2));
+                        /* The command's stage-in region; only kernels with stage input read it. */
+                        for (uint32_t d = 0u; d < 6u; ++d)
+                           store_dw(b, auto_stage, nir_imm_int(&b, static_cast<int>(kStageTableStageInRegionDw + d)),
+                                    load32(b, s_va, kIcbSlotStageInRegion + 4u * d));
                      }
                      nir_pop_if(&b, own);
                   }

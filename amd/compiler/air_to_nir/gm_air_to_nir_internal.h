@@ -1272,6 +1272,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     bool configure_mesh_object_tess_tile_stage(mesa_shader_stage &stage);
     void apply_stage_info_post_init(mesa_shader_stage stage);
     bool bind_mesh_tess_tile_arg(const AirArgMeta &arg, uint32_t tid, AirVal &av);
+    nir_def *stage_input_word(uint32_t table_offset);
+    bool bind_kernel_stage_input(uint32_t attribute, uint32_t tid, AirVal &av);
     bool lower_mesh_object_call(const std::string &name, const AirInst &inst,
                                 const std::vector<AirVal> &args, AirVal &out, bool &handled);
     bool lower_tile_imageblock_ext(const std::string &name, const AirInst &inst,

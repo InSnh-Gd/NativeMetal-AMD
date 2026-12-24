@@ -2,8 +2,11 @@
 // Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
 //
 // Modular AIR-to-NIR lowering for Metal 3 Mesh/Object stages, Post-Tessellation
-// Vertex (MESA_SHADER_TESS_EVAL), and Tile / Imageblock compute shaders.
+// Vertex (MESA_SHADER_TESS_EVAL), Tile / Imageblock compute shaders, and kernel stage input.
 #include "gm_air_to_nir_internal.h"
+#ifdef GM_AIR_HAS_MESA
+#include "../gm_vertex_fetch.h"
+#endif
 
 namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
@@ -32,6 +35,87 @@ mesa_prim mesh_topology_to_mesa_prim(AirMeshTopology topo) {
 }
 
 } // namespace
+
+/* A word of the kernel's stage table; the driver then fills in its stage input part. */
+nir_def *AirToNirLowerer::stage_input_word(uint32_t table_offset) {
+    uses_buffer_va_table_ = true;
+    meta_.uses_stage_input = true;
+    struct _nir_load_ubo_indices idx{};
+    idx.align_mul = 4u;
+    idx.range = table_offset + 4u;
+    return _nir_build_load_ubo(&b_, 1, 32, make_bindless_handle(stage_desc_set(), kGmStageTableSlot),
+                               nir_imm_int(&b_, static_cast<int>(table_offset)), idx);
+}
+
+/* One [[attribute(n)]] of a kernel's [[stage_in]]: fetched from its buffer at the thread's
+ * position in the stage-in region, through the index buffer for the indexed steps. */
+bool AirToNirLowerer::bind_kernel_stage_input(uint32_t attribute, uint32_t tid, AirVal &av) {
+    const GmAirStageInput &input = opts_.stage_input;
+    auto refuse = [&](const char *why) {
+        return fail(GM_AIR_ERR_INVALID_ARGUMENT,
+                    "[[stage_in]] attribute " + std::to_string(attribute) + ": " + why);
+    };
+    const GmAirStageInput::Attribute *attr = nullptr;
+    for (const auto &a : input.attributes)
+        if (a.index == attribute) attr = &a;
+    if (!attr) return refuse("missing from the stage input descriptor");
+    const GmAirStageInput::Layout *layout = nullptr;
+    for (const auto &l : input.layouts)
+        if (l.buffer_index == attr->buffer_index) layout = &l;
+    if (!layout || attr->buffer_index >= 31u) return refuse("no layout for its buffer");
+    uint32_t nc = 1, bs = 32;
+    bool fp = false;
+    get_vec_info(tid, nc, bs, fp);
+    const gfx_detail::VertexEncoding enc = gfx_detail::vertex_encoding(attr->format);
+    if (enc.components == 0u) return refuse("unsupported format");
+    if (enc.integer() == fp) return refuse("the format does not convert to the argument type");
+
+    auto table_word = [&](uint32_t offset) { return stage_input_word(offset); };
+    auto buffer_va = [&](uint32_t slot) {
+        return nir_pack_64_2x32_split(&b_, table_word(slot * 8u), table_word(slot * 8u + 4u));
+    };
+    auto buffer_length = [&](uint32_t slot) {
+        return table_word(kGmStageTableBufferLengthBase + slot * 4u);
+    };
+
+    nir_def *element = nir_imm_int(&b_, 0);
+    const GmAirStageInputStep step = layout->step;
+    if (step != GM_AIR_STAGE_INPUT_CONSTANT) {
+        const uint32_t axis = (step == GM_AIR_STAGE_INPUT_GRID_Y ||
+                               step == GM_AIR_STAGE_INPUT_GRID_Y_INDEXED) ? 1u : 0u;
+        element = nir_iadd(&b_, nir_channel(&b_, nir_load_global_invocation_id(&b_, 32), axis),
+                           table_word(kGmStageTableStageInputOriginBase + axis * 4u));
+        if (layout->step_rate > 1u) element = nir_udiv_imm(&b_, element, layout->step_rate);
+        if (step == GM_AIR_STAGE_INPUT_GRID_X_INDEXED || step == GM_AIR_STAGE_INPUT_GRID_Y_INDEXED) {
+            const uint32_t slot = input.index_buffer_index;
+            if (slot >= 31u) return refuse("invalid index buffer");
+            const uint32_t bytes = input.index_u32 ? 4u : 2u;
+            nir_def *at = nir_imul_imm(&b_, nir_u2u64(&b_, element), bytes);
+            nir_def *first = nir_imm_int(&b_, 0);
+            nir_if *inside = nir_push_if(&b_, nir_uge(&b_, nir_u2u64(&b_, buffer_length(slot)),
+                                                      nir_iadd_imm(&b_, at, bytes)));
+            nir_def *index = nir_u2u32(&b_, nir_load_global(&b_, 1, bytes * 8u,
+                                                           nir_iadd(&b_, buffer_va(slot), at),
+                                                           .align_mul = bytes));
+            nir_pop_if(&b_, inside);
+            element = nir_if_phi(&b_, index, first);
+        }
+    }
+    nir_def *stride = layout->dynamic_stride
+                          ? table_word(kGmStageTableStageInputStrideBase + attr->buffer_index * 4u)
+                          : nir_imm_int(&b_, static_cast<int>(layout->stride));
+    nir_def *offset = nir_iadd_imm(
+        &b_, nir_imul(&b_, nir_u2u64(&b_, element), nir_u2u64(&b_, stride)), attr->offset);
+    nir_def *value = gfx_detail::emit_bounded_vertex_fetch(b_, attr->format, buffer_va(attr->buffer_index),
+                                                           buffer_length(attr->buffer_index), offset);
+    value = nir_trim_vector(&b_, value, std::min(nc, 4u));
+    if (bs != 32u)
+        value = fp ? nir_f2fN(&b_, value, bs)
+                   : enc.kind == gfx_detail::VertexKind::Sint ? nir_i2iN(&b_, value, bs)
+                                                               : nir_u2uN(&b_, value, bs);
+    av.ssa = value;
+    return true;
+}
 
 bool AirToNirLowerer::configure_mesh_object_tess_tile_stage(mesa_shader_stage &stage) {
     if (entry_.stage == AirStage::Vertex) {

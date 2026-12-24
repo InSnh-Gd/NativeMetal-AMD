@@ -47,6 +47,8 @@ public:
     }
 
     std::map<std::pair<unsigned, unsigned>, uint32_t> args;
+    uint64_t stage_table_va = 0u; /* where load_ubo reads; its buffer addresses back store_ssbo */
+    uint32_t invocation_y = 0u;
 
     bool run(uint32_t invocation) {
         invocation_ = invocation;
@@ -178,6 +180,15 @@ private:
         Value out{};
         switch (in->intrinsic) {
         case nir_intrinsic_vulkan_resource_index:
+            out = defs_[in->src[0].ssa->index];
+            break;
+        case nir_intrinsic_load_ubo:
+            load(out, mem_.at(stage_table_va + scalar(in->src[1]),
+                              in->def.num_components * in->def.bit_size / 8u), in->def);
+            break;
+        case nir_intrinsic_load_num_workgroups:
+        case nir_intrinsic_load_workgroup_size:
+            out[0].u32 = out[1].u32 = out[2].u32 = 1u;
             break;
         case nir_intrinsic_load_scalar_arg_amd:
         case nir_intrinsic_load_vector_arg_amd: {
@@ -193,6 +204,7 @@ private:
         }
         case nir_intrinsic_load_global_invocation_id:
             out[0].u32 = invocation_;
+            out[1].u32 = invocation_y;
             break;
         case nir_intrinsic_load_ssbo: {
             const uint64_t off = scalar(in->src[1]);
@@ -208,13 +220,22 @@ private:
             load(out, mem_.at(scalar(in->src[0]), in->def.num_components * in->def.bit_size / 8u),
                  in->def);
             break;
+        case nir_intrinsic_store_ssbo:
         case nir_intrinsic_store_global: {
             const nir_def *v = in->src[0].ssa;
+            uint64_t va = 0u;
+            if (in->intrinsic == nir_intrinsic_store_global) {
+                va = scalar(in->src[1]);
+            } else {
+                if (const uint8_t *p = mem_.at(stage_table_va + scalar(in->src[1]) * 8u, 8u))
+                    std::memcpy(&va, p, sizeof(va));
+                va += scalar(in->src[2]);
+            }
             const unsigned size = v->bit_size / 8u;
             for (unsigned c = 0; c < v->num_components; ++c) {
                 if (!(nir_intrinsic_write_mask(in) & (1u << c)))
                     continue;
-                if (uint8_t *p = mem_.at(scalar(in->src[1]) + c * size, size))
+                if (uint8_t *p = mem_.at(va + c * size, size))
                     std::memcpy(p, &defs_[v->index][c], size);
             }
             return;

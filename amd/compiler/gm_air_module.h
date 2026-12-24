@@ -251,6 +251,8 @@ enum class AirArgKind : uint8_t {
     ThreadsPerQuadgroup,
     QuadgroupsPerThreadgroup,
     GridSize,
+    StageInputOrigin,
+    StageInputSize,
     LayerId,
     ViewportIndex,
     PrimitiveId,

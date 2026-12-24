@@ -4,6 +4,7 @@
 // GFX12 (Navi 44 / Navi 48) Task (Metal Object), NGG Mesh, and Post-Tessellation
 // Vertex (NGG TES) lowering & ACO compilation bridge.
 #include "gm_mesa_gfx_internal.h"
+#include "../gm_vertex_fetch.h"
 
 #include "amd/common/ac_shader_util.h"
 #include "compiler/nir/nir_tcs_info.h"

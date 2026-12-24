@@ -4,6 +4,7 @@
 #pragma once
 
 #include "gm_air_module.h"
+#include "gm_vertex_format.h"
 
 #include <cstdint>
 #include <memory>
@@ -130,6 +131,12 @@ inline constexpr uint32_t kGmStageTableTier2HeapCountBase = 412u;
 inline constexpr uint32_t kGmStageTableNumWorkgroupsBase = 416u;
 inline constexpr uint32_t kGmStageTableLocalSizeBase = 432u; /* runtime [tx,ty,tz] for ICB dynamic-WG */
 inline constexpr uint32_t kGmStageTableTotalBytes = 448u;
+/* Byte length of each bound buffer, one uint per slot. */
+inline constexpr uint32_t kGmStageTableBufferLengthBase = 512u;
+/* Kernels with stage input: region origin [x,y,z] and size [x,y,z], then the stride of each buffer. */
+inline constexpr uint32_t kGmStageTableStageInputOriginBase = 640u;
+inline constexpr uint32_t kGmStageTableStageInputSizeBase = 652u;
+inline constexpr uint32_t kGmStageTableStageInputStrideBase = 664u;
 /* Graphics-only slot for vertex amplification [[amplification_id]] (after NGGC viewport [448..463], before buffer lengths [512..1023]). */
 inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
 /* Fragment stage: eight float2 sample positions of the render pass, in pixels from the top left. */
@@ -308,6 +315,36 @@ struct GmAirCompilerOptions {
     uint64_t max_block_def_budget = 256000000ull;
 };
 
+/* MTLStepFunction of a kernel's stage input; the values are Metal's. */
+enum GmAirStageInputStep : uint8_t {
+    GM_AIR_STAGE_INPUT_CONSTANT = 0,
+    GM_AIR_STAGE_INPUT_GRID_X = 5,
+    GM_AIR_STAGE_INPUT_GRID_Y = 6,
+    GM_AIR_STAGE_INPUT_GRID_X_INDEXED = 7,
+    GM_AIR_STAGE_INPUT_GRID_Y_INDEXED = 8,
+};
+
+/* What MTLStageInputOutputDescriptor says about the [[stage_in]] argument of a kernel. */
+struct GmAirStageInput {
+    struct Attribute {
+        uint32_t index = 0;
+        uint32_t buffer_index = 0;
+        uint32_t offset = 0;
+        GmVertexFormat format = GM_VTX_FMT_INVALID;
+    };
+    struct Layout {
+        uint32_t buffer_index = 0;
+        uint32_t stride = 0;
+        uint32_t step_rate = 1;
+        GmAirStageInputStep step = GM_AIR_STAGE_INPUT_GRID_X;
+        bool dynamic_stride = false;
+    };
+    std::vector<Attribute> attributes;
+    std::vector<Layout> layouts;
+    uint32_t index_buffer_index = 0;
+    bool index_u32 = false;
+};
+
 struct GmAirLoweringOptions {
     bool allow_fp16 = true;
     bool bindless = true;
@@ -349,6 +386,7 @@ struct GmAirLoweringOptions {
     std::unordered_map<std::string, GmAirStitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0;
+    GmAirStageInput stage_input;
 };
 
 using GmAirCompileOptions = GmAirLoweringOptions;
@@ -390,6 +428,7 @@ struct GmAirReflectionMeta {
     uint32_t imageblock_stride = 0;
     /* The stage table holds, per [[threadgroup(N)]], the bytes the lower indices take. */
     bool dynamic_threadgroup_table = false;
+    bool uses_stage_input = false; /* reads buffer lengths, the region origin and strides from the table */
     // Hardware Ray Tracing reflection metadata
     bool uses_rt = false;
     uint32_t ray_query_count = 0;

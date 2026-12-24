@@ -1315,6 +1315,16 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
                 break;
             }
+            case AirArgKind::StageInputOrigin:
+            case AirArgKind::StageInputSize: {
+                nir_def *words[3];
+                for (uint32_t d = 0; d < 3u; ++d)
+                    words[d] = stage_input_word((arg.kind == AirArgKind::StageInputOrigin
+                                                     ? kGmStageTableStageInputOriginBase
+                                                     : kGmStageTableStageInputSizeBase) + d * 4u);
+                av.ssa = cast_sysval_to_type(nir_vec(&b_, words, 3), tid);
+                break;
+            }
             case AirArgKind::GridSize: {
                 meta_.uses_grid_size = true;
                 nir_def *grid_sz = nullptr;
@@ -1421,6 +1431,10 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 get_vec_info(tid, nc, bs, fp);
                 const uint32_t loc = arg.has_location_index ? arg.location_index : next_vert_attr;
                 next_vert_attr = std::max(next_vert_attr, loc + 1);
+                if (entry_.stage == AirStage::Compute) {
+                    if (!bind_kernel_stage_input(loc, tid, av)) return false;
+                    break;
+                }
                 // On 32-bit I/O backends, 32-bit vertex fetch widens sub-32-bit attributes;
                 // unpacks vertex attributes into 32-bit full registers (rN.c). Always load 32-bit
                 // in NIR and narrow to the target AIR type afterwards .

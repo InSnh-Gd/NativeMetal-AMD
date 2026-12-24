@@ -336,6 +336,108 @@ unsigned count_intrinsic(nir_shader *s, nir_intrinsic_op op, int location = -1) 
     return n;
 }
 
+/* Runs the lowered kernel on the host: each attribute comes from its buffer at the thread's place
+ * in the stage-in region, with the descriptor's format, step, index buffer and stride. */
+void check_kernel_stage_in(const nir_shader_compiler_options &nir_opts) {
+    std::vector<uint8_t> bc;
+    AirModule mod;
+    std::string perr;
+    check(read_file_bytes("fixtures/air_kernel_stage_in.bc", bc) &&
+              parse_air_bitcode(bc.data(), bc.size(), mod, perr) && parse_air_metadata(mod, perr),
+          "kernel stage_in: load fixture", perr);
+    const AirEntryPointMeta *ep = find_entry(mod, "stagein_region");
+    check(ep != nullptr, "kernel stage_in: entry");
+    if (!ep) return;
+    GmAirCompilerOptions copts;
+    copts.nir_options = &nir_opts;
+    GmAirLoweringOptions lopts;
+    GmAirStageInput &in = lopts.stage_input;
+    in.attributes = {{1, 0, 4, GM_VTX_FMT_UCHAR3_NORM}, {2, 3, 0, GM_VTX_FMT_SHORT2},
+                     {4, 4, 0, GM_VTX_FMT_UINT}};
+    in.layouts = {{0, 0, 1, GM_AIR_STAGE_INPUT_GRID_X, true},
+                  {3, 4, 1, GM_AIR_STAGE_INPUT_GRID_X_INDEXED, false},
+                  {4, 4, 2, GM_AIR_STAGE_INPUT_GRID_Y, false}};
+    in.index_buffer_index = 5;
+
+    auto refused = [&](GmAirLoweringOptions bad, const char *what) {
+        auto out = lower_air_to_nir(copts, mod, *ep, bad);
+        check(out.status == GM_AIR_ERR_INVALID_ARGUMENT, what, out.error_detail);
+        if (out.nir) ralloc_free(out.nir);
+    };
+    GmAirLoweringOptions bad = lopts;
+    bad.stage_input.attributes.pop_back();
+    refused(bad, "kernel stage_in: a missing attribute is refused");
+    bad = lopts;
+    bad.stage_input.layouts.erase(bad.stage_input.layouts.begin());
+    refused(bad, "kernel stage_in: a missing layout is refused");
+    bad = lopts;
+    bad.stage_input.attributes[0].format = GM_VTX_FMT_UCHAR3;
+    refused(bad, "kernel stage_in: an integer format for a float attribute is refused");
+
+    auto out = lower_air_to_nir(copts, mod, *ep, lopts);
+    check(out.status == GM_AIR_OK && out.nir && out.meta.uses_stage_input, "kernel stage_in: lower",
+          out.error_detail);
+    if (!out.nir) return;
+
+    constexpr uint64_t kTable = 0x100000000ull, kBuf = 0x200000000ull;
+    constexpr uint32_t kW = 8u, kH = 4u, kStride = 12u;
+    uint8_t table[1024] = {}, colors[kStride * 12] = {};
+    int16_t pairs[16 * 2];
+    uint16_t indices[10]; /* two short of the last thread */
+    uint32_t words[4], result[kW * kH * 3][4] = {};
+    for (uint32_t i = 0; i < 12u; ++i)
+        for (uint32_t c = 0; c < 3u; ++c) colors[i * kStride + 4u + c] = uint8_t(20u * i + c);
+    for (int i = 0; i < 16; ++i) { pairs[2 * i] = int16_t(-3 * i); pairs[2 * i + 1] = int16_t(100 + i); }
+    for (uint32_t i = 0; i < 10u; ++i) indices[i] = uint16_t(15u - i);
+    for (uint32_t i = 0; i < 4u; ++i) words[i] = 1000u + i;
+    gm_test::HostMemory mem;
+    auto bind = [&](uint32_t slot, const void *data, uint32_t bytes) {
+        const uint64_t va = kBuf + (uint64_t{slot} << 20);
+        mem.add(va, data, bytes);
+        std::memcpy(table + slot * 8u, &va, 8u);
+        std::memcpy(table + kGmStageTableBufferLengthBase + slot * 4u, &bytes, 4u);
+    };
+    bind(0, colors, sizeof(colors));
+    bind(1, result, sizeof(result));
+    bind(3, pairs, sizeof(pairs));
+    bind(4, words, sizeof(words));
+    bind(5, indices, sizeof(indices));
+    const uint32_t region[6] = {4u, 1u, 0u, kW, kH, 1u}, grid[3] = {kW, kH, 1u};
+    std::memcpy(table + kGmStageTableStageInputOriginBase, region, sizeof(region));
+    std::memcpy(table + kGmStageTableStageInputStrideBase, &kStride, 4u);
+    std::memcpy(table + kGmStageTableGridSizeBase, grid, sizeof(grid));
+    mem.add(kTable, table, sizeof(table));
+
+    gm_test::NirHostEval eval(out.nir, mem, nullptr, 0u);
+    eval.stage_table_va = kTable;
+    bool ran = true;
+    for (uint32_t y = 0; ran && y < kH; ++y) {
+        eval.invocation_y = y;
+        for (uint32_t x = 0; ran && x < kW; ++x) ran = eval.run(x);
+    }
+    ralloc_free(out.nir);
+    check(ran, "kernel stage_in: host evaluation");
+    if (!ran) return;
+    std::memcpy(result, mem.at(kBuf + (1ull << 20), sizeof(result)), sizeof(result));
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const uint32_t(*r)[4] = result + (y * kW + x) * 3u;
+            const uint32_t at = x + 4u, index = at < 10u ? 15u - at : 0u;
+            for (uint32_t c = 0; c < 3u; ++c) {
+                const double v = at < 12u ? (20u * at + c) / 255.0 * 1000.0 : 0.0;
+                wrong += std::abs(double(r[0][c]) - v) > 1.5;
+            }
+            wrong += r[0][3] != ((y + 1u) / 2u < 4u ? 1000u + (y + 1u) / 2u : 0u);
+            wrong += r[1][0] != uint32_t(int32_t(pairs[2 * index])) || r[1][1] != uint32_t(pairs[2 * index + 1]);
+            wrong += r[1][2] != 4u || r[1][3] != 1u;
+            wrong += r[2][0] != kW || r[2][1] != kH || r[2][2] != 1u || r[2][3] != x;
+        }
+    }
+    check(wrong == 0u, "kernel stage_in: every thread reads its own elements",
+          std::to_string(wrong) + " wrong values");
+}
+
 void check_tess_stage_in(enum radeon_family fam, const struct radeon_info &rad_info,
                          const nir_shader_compiler_options &nir_opts) {
     std::vector<uint8_t> bc;
@@ -1031,8 +1133,10 @@ int main(int argc, char **argv) {
     for (enum radeon_family fam : {CHIP_GFX1200, CHIP_GFX1201}) {
         struct radeon_info rad_info = {};
         nir_shader_compiler_options nir_opts = {};
-        if (gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts))
+        if (gm_mesa_init_gfx12_target(fam, &rad_info, &nir_opts)) {
+            check_kernel_stage_in(nir_opts);
             check_tess_stage_in(fam, rad_info, nir_opts);
+        }
         else
             check(false, "tess stage_in: target");
     }
