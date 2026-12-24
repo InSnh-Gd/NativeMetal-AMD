@@ -25,6 +25,7 @@
 
 #include "amd/common/amdgfxregs.h"
 
+#include <regex>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -623,6 +624,124 @@ test_color_formats_dual_src_a2c_kcache(const struct radeon_info &rad,
       GM_CHECK(pipe.fs.uses_stage_table,
                "desc_set=1 buffer must keep uses_stage_table=true");
    }
+   return true;
+}
+
+/* Constant sampler words, a sample with a divergent descriptor, and AIR binding cases. */
+bool
+test_binding_regressions(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts)
+{
+   /* Compare functions count from less (1) to never (8); bias and reduction share the words. */
+   for (uint32_t compare = 1; compare <= 8; ++compare) {
+      gm::air::GmAirInlineSamplerInfo info;
+      const uint64_t raw0 = (uint64_t{compare} << 16) | (uint64_t{2} << 58);
+      gm::air::decode_air_sampler_state(raw0, 0x3E00u /* fp16 1.5 */, info);
+      GM_CHECK(info.compare_func == compare && info.reduction_mode == 2u && info.lod_bias == 1.5f,
+               "constexpr sampler compare/bias/reduction decoding");
+   }
+
+   /* A sample whose texture differs between lanes runs in a one-descriptor loop, so its
+    * derivatives must be taken before the loop. A uniform texture keeps the implicit LOD. */
+   for (const bool divergent : {false, true}) {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "wf_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      nir_def *pos = nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+      emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
+      emit_store_out(vb, pos, 1, VARYING_SLOT_VAR0);
+      emit_store_out(vb, nir_load_vertex_id(&vb), 2, VARYING_SLOT_VAR1, nir_type_uint32);
+      vb.shader->num_outputs = 3;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "wf_fs");
+      nir_def *uv = nir_trim_vector(
+         &fb, emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_SMOOTH), 2);
+      nir_def *id = divergent ? emit_load_fs_flat(fb, 1, VARYING_SLOT_VAR1, 1)
+                              : nir_load_ssbo(&fb, 1, 32,
+                                              nir_vulkan_resource_index(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                                                        .desc_set = 0u, .binding = 0u),
+                                              nir_imm_int(&fb, 0),
+                                              .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_def *tex_h = nir_vulkan_resource_index(&fb, 1, 32, id, .desc_set = 2u, .binding = 0u);
+      nir_def *samp_h = nir_vulkan_resource_index(&fb, 1, 32, nir_imm_int(&fb, 1), .desc_set = 3u,
+                                                  .binding = 0u);
+      nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&fb, &tex->instr);
+      emit_store_out(fb, &tex->def, 0, FRAG_RESULT_DATA0);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      /* The loop samples from a whole-quad copy of the coordinates made before it: one vector
+       * operand, instead of the interpolated registers that only live lanes would update. */
+      const size_t at = pipe.fs.disasm.find("image_sample");
+      GM_CHECK(at != std::string::npos, "sample instruction");
+      const std::string sample = pipe.fs.disasm.substr(at, pipe.fs.disasm.find('\n', at) - at);
+      const bool quad_copy = std::regex_search(sample, std::regex("undef, +%[0-9]+:v\\[[0-9]+-[0-9]+\\]"));
+      GM_CHECK(quad_copy == divergent, "quad derivatives exactly when the descriptor diverges");
+   }
+   return true;
+}
+
+/* AIR functions of fixtures/air_binding_regressions.bc. */
+bool
+test_binding_air(const nir_shader_compiler_options &nir_opts, const fs::path &bc)
+{
+   std::vector<uint8_t> raw;
+   GM_CHECK(read_file_bytes(bc, raw), "read air_binding_regressions.bc");
+   gm::air::AirModule mod;
+   std::string err;
+   GM_CHECK(gm::air::parse_air_bitcode(raw.data(), raw.size(), mod, err), err.c_str());
+   GM_CHECK(gm::air::parse_air_metadata(mod, err), err.c_str());
+
+   gm::air::GmAirCompilerOptions copts;
+   copts.nir_options = &nir_opts;
+   gm::air::GmAirLoweringOptions lopts;
+   lopts.bindless = true;
+   lopts.tier2_argbuf = true;
+   unsigned seen = 0;
+   for (const auto &ep : mod.entries) {
+      gm::air::GmAirNirOutput out = gm::air::lower_air_to_nir(copts, mod, ep, lopts);
+      GM_CHECK(out.status == gm::air::GM_AIR_OK && out.nir, out.error_detail.c_str());
+      unsigned stores = 0, size_queries = 0, lod_queries = 0, level_queries = 0;
+      nir_foreach_function_impl (impl, out.nir) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+               if (ins->type == nir_instr_type_tex) {
+                  const nir_texop op = nir_instr_as_tex(ins)->op;
+                  lod_queries += op == nir_texop_lod;
+                  level_queries += op == nir_texop_query_levels;
+               } else if (ins->type == nir_instr_type_intrinsic) {
+                  const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+                  stores += op == nir_intrinsic_store_global || op == nir_intrinsic_store_ssbo;
+                  size_queries += op == nir_intrinsic_get_ssbo_size;
+               }
+            }
+         }
+      }
+      ralloc_free(out.nir);
+      if (ep.func_name == "argbuf_write_kernel")
+         GM_CHECK(stores == 2u, "a writable argument buffer takes stores like any device buffer");
+      else if (ep.func_name == "null_buffer_fs")
+         GM_CHECK(size_queries == 1u, "graphics null test reads the buffer length");
+      else if (ep.func_name == "lod_query_fs")
+         GM_CHECK(lod_queries == 2u, "clamped and unclamped LOD queries");
+      else if (ep.func_name == "mips_1d_kernel")
+         GM_CHECK(level_queries == 0u, "1D textures report zero mip levels");
+      ++seen;
+   }
+   GM_CHECK(seen == 4u, "all binding regression entry points");
    return true;
 }
 
@@ -1229,6 +1348,16 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_discard_depth_and_early_z(rad, nir_opts))
       return false;
    std::printf("  [PASS] discard_depth_and_early_z (any/greater/less + early-Z + RGB10A2)\n");
+   ++g_pass;
+
+   if (!test_binding_regressions(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] binding_regressions (sampler words + divergent sample derivatives)\n");
+   ++g_pass;
+
+   if (!test_binding_air(nir_opts, "fixtures/air_binding_regressions.bc"))
+      return false;
+   std::printf("  [PASS] binding_air (argbuf writes + null test + LOD query + 1D levels)\n");
    ++g_pass;
 
    if (!test_color_formats_dual_src_a2c_kcache(rad, nir_opts))
