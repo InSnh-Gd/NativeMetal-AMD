@@ -166,28 +166,6 @@ icb_nir_uses_unsupported_stage_table_descriptor(nir_shader *nir, std::string *ou
                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_get_ssbo_size) {
                *out_reason = "buffer length query (+512) is outside the ICB stage table";
                return true;
-<<<<<<< HEAD
-=======
-            case nir_intrinsic_bindless_image_load:
-            case nir_intrinsic_bindless_image_sparse_load:
-            case nir_intrinsic_bindless_image_store:
-            case nir_intrinsic_bindless_image_atomic:
-            case nir_intrinsic_bindless_image_atomic_swap:
-            case nir_intrinsic_bindless_image_size:
-            case nir_intrinsic_bindless_image_samples:
-            case nir_intrinsic_image_load:
-            case nir_intrinsic_image_store:
-            case nir_intrinsic_image_atomic:
-            case nir_intrinsic_image_atomic_swap:
-            case nir_intrinsic_image_size:
-            case nir_intrinsic_image_samples:
-               if (icb_handle_is_heap_resource(nir_instr_as_intrinsic(instr)->src[0].ssa))
-                  break;
-               *out_reason = "directly bound image does not fit the ICB stage table";
-               return true;
-            default:
-               break;
->>>>>>> 22ae993effaf7803ecf4fb656e30e5a01f1e5f5e
             }
          }
       }
