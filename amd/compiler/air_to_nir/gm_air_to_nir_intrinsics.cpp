@@ -382,13 +382,15 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 oi.interp_mode = imode;
                 bary = _nir_build_load_barycentric_at_offset(&b_, 32, args[1].ssa, oi);
             }
+            const uint32_t load_bs = (compiler_opts_.widen_io_to_32 && bs < 32u) ? 32u : bs;
             struct _nir_load_interpolated_input_indices idx{};
             idx.base = static_cast<int>(h.loc);
             idx.component = 0;
-            idx.dest_type = nir_alu_type_for(inst.type_id);
+            idx.dest_type = static_cast<nir_alu_type>(nir_type_float | load_bs);
             idx.io_semantics.location = h.vslot;
             idx.io_semantics.num_slots = 1;
-            out.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, bary, nir_imm_int(&b_, 0), idx);
+            nir_def *raw = _nir_build_load_interpolated_input(&b_, nc, load_bs, bary, nir_imm_int(&b_, 0), idx);
+            out.ssa = (load_bs != bs) ? nir_f2f16(&b_, raw) : raw;
             b_.shader->num_inputs = std::max(b_.shader->num_inputs, h.loc + 1u);
             return true;
         }

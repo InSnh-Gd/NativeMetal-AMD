@@ -87,6 +87,19 @@ IntrinsicScan scan_intrinsic(nir_shader *nir, nir_intrinsic_op op) {
     return out;
 }
 
+bool has_alu_op(nir_shader *nir, nir_op op) {
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == op) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool lower_fs(const Ctx &c, const char *fs_name, GmAirNirOutput &out,
               const std::string &label) {
     const AirEntryPointMeta *fep = find_entry(*c.mod, fs_name);
@@ -268,10 +281,20 @@ int main(int argc, char **argv) {
         GmAirNirOutput o = {};
         if (lower_fs(ctx, "pull_half_fs", o, "pull_half_nir")) {
             IntrinsicScan li = scan_intrinsic(o.nir, nir_intrinsic_load_interpolated_input);
+            check(li.count > 0 && li.first_def && li.first_def->bit_size == 32 &&
+                      li.first_def->num_components == 4 && has_alu_op(o.nir, nir_op_f2f16),
+                  "pull_half: widen_io_to_32 emits 32-bit v4 load_interpolated_input + f2f16");
+            ralloc_free(o.nir);
+        }
+        Ctx narrow_ctx = ctx;
+        narrow_ctx.copts.widen_io_to_32 = false;
+        GmAirNirOutput no = {};
+        if (lower_fs(narrow_ctx, "pull_half_fs", no, "pull_half_narrow_nir")) {
+            IntrinsicScan li = scan_intrinsic(no.nir, nir_intrinsic_load_interpolated_input);
             check(li.count > 0 && li.first_def && li.first_def->bit_size == 16 &&
                       li.first_def->num_components == 4,
-                  "pull_half: emits 16-bit v4 load_interpolated_input");
-            ralloc_free(o.nir);
+                  "pull_half (widen_io_to_32=false): preserves 16-bit v4 load_interpolated_input");
+            ralloc_free(no.nir);
         }
     }
 
@@ -311,6 +334,76 @@ int main(int argc, char **argv) {
         if (compile_pair(ctx, "pull_half_fs", 1, false, p, "pull_half")) {
             check((p.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0,
                   "pull_half (half4): PERSP_CENTER_ENA set");
+            const bool has_f32_interp = p.fs.disasm.find("v_interp_p10_f32") != std::string::npos ||
+                                        p.fs.disasm.find("v_interp_p2_f32") != std::string::npos;
+            const bool has_f16_interp = p.fs.disasm.find("v_interp_p10_f16") != std::string::npos ||
+                                        p.fs.disasm.find("v_interp_p10_rtz_f16") != std::string::npos ||
+                                        p.fs.disasm.find("v_interp_p2_f16") != std::string::npos ||
+                                        p.fs.disasm.find("v_interp_p2_rtz_f16") != std::string::npos;
+            check(has_f32_interp && !has_f16_interp,
+                  "pull_half (half4): GFX12 ACO uses 32-bit v_interp_*_f32 (no f16 width mismatch)");
+        }
+    }
+
+    /* Half-precision interpolated FS inputs (center_no_perspective & center_perspective) must
+     * widen symmetrically with VS 32-bit varying exports under widen_io_to_32. */
+    {
+        const AirEntryPointMeta *hvs = find_entry(mod, "half_interp_vs");
+        check(hvs != nullptr, "find half_interp_vs");
+        if (hvs) {
+            Ctx hctx = ctx;
+            hctx.vs = hvs;
+            const char *fs_cases[] = {"half_nopersp_fs", "half_persp_fs"};
+            for (const char *fs_name : fs_cases) {
+                GmAirNirOutput o = {};
+                if (lower_fs(hctx, fs_name, o, std::string(fs_name) + "_nir")) {
+                    IntrinsicScan li = scan_intrinsic(o.nir, nir_intrinsic_load_interpolated_input);
+                    check(li.count > 0 && li.first_def && li.first_def->bit_size == 32 &&
+                              has_alu_op(o.nir, nir_op_f2f16),
+                          std::string(fs_name) + ": widens load_interpolated_input to 32-bit + f2f16");
+                    ralloc_free(o.nir);
+                }
+                for (int opt_v = 0; opt_v < 2; ++opt_v) {
+                    const AirEntryPointMeta *fep = find_entry(mod, fs_name);
+                    GmAirNirOutput vout = lower_air_to_nir(hctx.copts, mod, *hvs, hctx.lopts);
+                    GmAirNirOutput fout = lower_air_to_nir(hctx.copts, mod, *fep, hctx.lopts);
+                    GmGfxCompileOptions gopts;
+                    gopts.family = CHIP_GFX1200;
+                    gopts.enable_inline_buffer_sgprs = true;
+                    gopts.enable_link_opt_varyings = (opt_v == 1);
+                    gopts.color_formats[0] = GM_COLOR_FMT_RGBA16_FLOAT;
+                    GmGfxCompiledPipeline hp =
+                        gm_mesa_compile_graphics_gfx12(vout.nir, fout.nir, &hctx.rad, gopts);
+                    ralloc_free(vout.nir);
+                    ralloc_free(fout.nir);
+                    const std::string tag =
+                        std::string(fs_name) + (opt_v ? "_optv1" : "_optv0");
+                    check(hp.ok && hp.vs.ok && hp.fs.ok, tag + ": compile GFX12 VS+FS", hp.error);
+                    if (hp.ok && hp.fs.ok) {
+                        const bool has_f32_interp =
+                            hp.fs.disasm.find("v_interp_p10_f32") != std::string::npos;
+                        const bool has_f16_interp =
+                            hp.fs.disasm.find("v_interp_p10_f16") != std::string::npos ||
+                            hp.fs.disasm.find("v_interp_p10_rtz_f16") != std::string::npos ||
+                            hp.fs.disasm.find("v_interp_p2_f16") != std::string::npos ||
+                            hp.fs.disasm.find("v_interp_p2_rtz_f16") != std::string::npos;
+                        check(has_f32_interp && !has_f16_interp,
+                              tag + ": GFX12 ACO uses 32-bit v_interp_p10_f32 (no f16 attr read)");
+                        check(hp.io_link.num_ps_inputs >= 1u &&
+                                  G_028664_OFFSET(hp.io_link.ps_input_map[0]) != 32u &&
+                                  G_028664_FLAT_SHADE(hp.io_link.ps_input_map[0]) == 0u,
+                              tag + ": valid non-flat SPI_PS_INPUT_CNTL");
+                        if (std::strcmp(fs_name, "half_nopersp_fs") == 0) {
+                            check((hp.io_link.spi_ps_input_ena & S_02865C_LINEAR_CENTER_ENA(1)) != 0 &&
+                                      (hp.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0,
+                                  tag + ": LINEAR_CENTER_ENA and PERSP_CENTER_ENA set");
+                        } else {
+                            check((hp.io_link.spi_ps_input_ena & S_02865C_PERSP_CENTER_ENA(1)) != 0,
+                                  tag + ": PERSP_CENTER_ENA set");
+                        }
+                    }
+                }
+            }
         }
     }
 

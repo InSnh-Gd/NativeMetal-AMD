@@ -1469,7 +1469,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 idx.io_semantics.location = VERT_ATTRIB_GENERIC0 + loc;
                 idx.io_semantics.num_slots = 1;
                 nir_def *raw = _nir_build_load_input(&b_, nc, load_bs, nir_imm_int(&b_, 0), idx);
-                if (bs < 32u) {
+                if (load_bs != bs) {
                     if (fp) {
                         av.ssa = nir_f2f16(&b_, raw);
                     } else if (bs == 1u) {
@@ -1597,7 +1597,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     idx.io_semantics.location = vslot;
                     idx.io_semantics.num_slots = 1;
                     nir_def *raw = _nir_build_load_input(&b_, nc, load_bs, nir_imm_int(&b_, 0), idx);
-                    if (bs < 32u) {
+                    if (load_bs != bs) {
                         if (fp) {
                             av.ssa = nir_f2f16(&b_, raw);
                         } else if (bs == 1u) {
@@ -1623,13 +1623,32 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                         bi.interp_mode = imode;
                         bary = _nir_build_load_barycentric_pixel(&b_, 32, bi);
                     }
+                    // Match VS/MS 32-bit varying widening: on widen_io_to_32 backends,
+                    // producers export sub-32-bit varyings as 32-bit floats on the
+                    // attribute ring, so FS must interpolate at 32-bit and narrow back.
+                    const uint32_t load_bs = (compiler_opts_.widen_io_to_32 && bs < 32u) ? 32u : bs;
+                    const bool is_signed_int = !fp && (starts_with(arg.type_name, "char") ||
+                                                       starts_with(arg.type_name, "short") ||
+                                                       starts_with(arg.type_name, "int"));
                     struct _nir_load_interpolated_input_indices idx{};
                     idx.base = static_cast<int>(loc);
                     idx.component = 0;
-                    idx.dest_type = nir_alu_type_for(tid);
+                    idx.dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | load_bs)
+                                       : static_cast<nir_alu_type>((is_signed_int ? nir_type_int : nir_type_uint) | load_bs);
                     idx.io_semantics.location = vslot;
                     idx.io_semantics.num_slots = 1;
-                    av.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, bary, nir_imm_int(&b_, 0), idx);
+                    nir_def *raw = _nir_build_load_interpolated_input(&b_, nc, load_bs, bary, nir_imm_int(&b_, 0), idx);
+                    if (load_bs != bs) {
+                        if (fp) {
+                            av.ssa = nir_f2f16(&b_, raw);
+                        } else if (bs == 1u) {
+                            av.ssa = nir_ine_imm(&b_, raw, 0);
+                        } else {
+                            av.ssa = is_signed_int ? nir_i2iN(&b_, raw, bs) : nir_u2uN(&b_, raw, bs);
+                        }
+                    } else {
+                        av.ssa = raw;
+                    }
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
                 break;
