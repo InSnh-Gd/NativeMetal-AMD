@@ -197,6 +197,8 @@ struct Suite {
             aco.family = info.family;
             const auto shader = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &info, aco);
             return check(shader.ok, std::string(name) + ": " + shader.error) &&
+                   check(!lowered.meta.requires_simdgroup_32 || shader.wave_size == 32,
+                         std::string(name) + " must compile as Wave32") &&
                    check(!shader.config.scratch_bytes_per_wave, std::string(name) + " uses scratch memory");
         }
         return check(false, std::string(name) + " is missing");

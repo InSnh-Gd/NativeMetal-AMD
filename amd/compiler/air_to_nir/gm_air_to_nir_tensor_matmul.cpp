@@ -717,6 +717,12 @@ bool TensorOpsLowering::lower_run(std::string signature, bool single_thread, boo
     const bool wmma = tile.simdgroups && matrix && l.entry_.stage == AirStage::Compute;
     nir_if *whole = nullptr;
     if (any_raw_input && tile.simdgroups > 1) {
+        // Multi-simdgroup sharing divides threads by 32; keep the wave size locked to 32.
+        l.meta_.uses_subgroups = true;
+        l.meta_.requires_simdgroup_32 = true;
+        b.shader->info.min_subgroup_size = 32;
+        b.shader->info.max_subgroup_size = 32;
+        b.shader->info.api_subgroup_size = 32;
         // A barrier that some of its threads never reach would hang.
         whole = nir_push_if(&b, nir_ieq_imm(&b, nir_load_num_subgroups(&b), tile.simdgroups));
         for (unsigned i : {kLeft, kRight})

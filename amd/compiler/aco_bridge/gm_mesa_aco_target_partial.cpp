@@ -65,7 +65,11 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
                                  bool gfx12_cs_divergent_wave32,
                                  bool gfx12_cs_private_stack_opt)
 {
-   if (requires_simdgroup_32) {
+   const bool locked_wave32 = requires_simdgroup_32 ||
+                              nir->info.cs.has_cooperative_matrix ||
+                              (nir->info.min_subgroup_size == 32 &&
+                               nir->info.max_subgroup_size == 32);
+   if (locked_wave32) {
       /* Metal simdgroup/quadgroup/simdgroup_matrix contract: lock Wave32. */
       nir->info.min_subgroup_size = 32;
       nir->info.max_subgroup_size = 32;
