@@ -265,6 +265,9 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_iq_mlas3 = find_entry(*mod, "rt_iq_mlas3");
     const AirEntryPointMeta *ep_iq_mlas4 = find_entry(*mod, "rt_iq_mlas4");
     const AirEntryPointMeta *ep_iq_mlas5_bad = find_entry(*mod, "rt_iq_mlas5_bad");
+    const AirEntryPointMeta *ep_air_ift_aabb = find_entry(*mod, "rt_air_intersect_ift_aabb");
+    const AirEntryPointMeta *ep_air_curve_null = find_entry(*mod, "rt_air_intersect_curve_null");
+    const AirEntryPointMeta *ep_air_curve_ift = find_entry(*mod, "rt_air_intersect_curve_ift");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -997,6 +1000,162 @@ int main(int argc, char **argv) {
                           "gen=" + std::to_string(e_gen) + " conf=" + std::to_string(e_conf) +
                               " sbt=" + std::to_string(e_sbt) + " err=" + enout.error_detail);
                     if (enout.nir) ralloc_free(enout.nir);
+                }
+                /* 6e-iii. Real macOS 26 @air.intersect.instancing.triangle_data + IFT remap:
+                 * verifies cand_type == 1 (kIsecTypeTriangle, NOT 0), decoded sphere hit distance
+                 * (NOT RQ_TMIN), all bbox return encodings (<{i1,f32}>, {f32,i8}, i64, <2 x i32>),
+                 * and fail-closed rejection of unknown scalar f32 return. */
+                if (ep_air_ift_aabb) {
+                    const char *valid_bbox_fns[] = {
+                        "ift_aabb_packed_sphere",
+                        "ift_aabb_swapped",
+                        "ift_aabb_packed_i64",
+                        "ift_aabb_v2i32",
+                    };
+                    for (const char *bfn : valid_bbox_fns) {
+                        GmAirLinkedFunctionTarget tb;
+                        tb.module = mod;
+                        tb.entry_name = bfn;
+                        GmAirLoweringOptions bopts;
+                        bopts.intersection_function_tables[1u] = {tb};
+                        bopts.rt_ift_use_remap_table = true;
+                        GmAirNirOutput bnout = lower_air_to_nir(copts, *mod, *ep_air_ift_aabb, bopts);
+                        bool saw_tri_eq_1 = false;
+                        bool gen_uses_non_tmin = false;
+                        if (bnout.nir) {
+                            nir_foreach_function_impl (impl, bnout.nir) {
+                                nir_foreach_block (blk, impl) {
+                                    nir_foreach_instr (instr, blk) {
+                                        if (instr->type == nir_instr_type_alu) {
+                                            auto *alu = nir_instr_as_alu(instr);
+                                            if (alu->op == nir_op_ieq &&
+                                                nir_src_is_const(alu->src[1].src) &&
+                                                nir_src_as_uint(alu->src[1].src) == 1u) {
+                                                nir_instr *lhs = nir_def_instr(alu->src[0].src.ssa);
+                                                if (lhs->type == nir_instr_type_intrinsic) {
+                                                    auto *li = nir_instr_as_intrinsic(lhs);
+                                                    if (li->intrinsic == nir_intrinsic_rq_load &&
+                                                        !nir_intrinsic_committed(li) &&
+                                                        nir_intrinsic_ray_query_value(li) ==
+                                                            nir_ray_query_value_intersection_type) {
+                                                        saw_tri_eq_1 = true;
+                                                    }
+                                                }
+                                            }
+                                        } else if (instr->type == nir_instr_type_intrinsic) {
+                                            auto *intr = nir_instr_as_intrinsic(instr);
+                                            if (intr->intrinsic == nir_intrinsic_rq_generate_intersection) {
+                                                nir_instr *t_src = nir_def_instr(intr->src[1].ssa);
+                                                bool is_cand_tmin = false;
+                                                if (t_src->type == nir_instr_type_intrinsic) {
+                                                    auto *ti = nir_instr_as_intrinsic(t_src);
+                                                    if (ti->intrinsic == nir_intrinsic_rq_load &&
+                                                        !nir_intrinsic_committed(ti) &&
+                                                        nir_intrinsic_ray_query_value(ti) ==
+                                                            nir_ray_query_value_intersection_t) {
+                                                        is_cand_tmin = true;
+                                                    }
+                                                }
+                                                if (!is_cand_tmin) gen_uses_non_tmin = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        check(bnout.status == GM_AIR_OK && bnout.nir != nullptr &&
+                                  saw_tri_eq_1 && gen_uses_non_tmin,
+                              (std::string(fam_tag) + ": air.intersect IFT bbox decode (" + bfn +
+                               ", cand_type==1, real hit_t)")
+                                  .c_str(),
+                              "tri1=" + std::to_string(saw_tri_eq_1) +
+                                  " non_tmin=" + std::to_string(gen_uses_non_tmin) +
+                                  " err=" + bnout.error_detail);
+                        if (bnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(bnout.nir, &rad_info, aopts);
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                                  (std::string(fam_tag) + ": air.intersect IFT bbox (" + bfn + ") ACO compile")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(bnout.nir);
+                        }
+                    }
+
+                    /* Fail-closed: unrecognized scalar f32 bbox return must NOT fall back to RQ_TMIN */
+                    GmAirLinkedFunctionTarget tbad;
+                    tbad.module = mod;
+                    tbad.entry_name = "ift_aabb_bad_f32";
+                    GmAirLoweringOptions bad_bopts;
+                    bad_bopts.intersection_function_tables[1u] = {tbad};
+                    bad_bopts.rt_ift_use_remap_table = true;
+                    GmAirNirOutput bad_bnout = lower_air_to_nir(copts, *mod, *ep_air_ift_aabb, bad_bopts);
+                    check(bad_bnout.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !bad_bnout.nir,
+                          (std::string(fam_tag) + ": fail-closed reject unknown scalar f32 bbox IFT return").c_str(),
+                          bad_bnout.error_detail);
+                }
+
+                /* 6e-iv. Real macOS 26 @air.intersect.instancing.curve_data (null IFT & real IFT) with RT04 sidecar */
+                if (ep_air_curve_null && ep_air_curve_ift) {
+                    GmAirLoweringOptions copts_null;
+                    copts_null.rt_enable_sidecar_curves_motion = true;
+                    copts_null.rt_sidecar_slot = 5u;
+                    GmAirNirOutput cnout = lower_air_to_nir(copts, *mod, *ep_air_curve_null, copts_null);
+                    bool saw_rtcv = false, saw_type3 = false;
+                    if (cnout.nir) {
+                        nir_foreach_function_impl (impl, cnout.nir) {
+                            nir_foreach_block (blk, impl) {
+                                nir_foreach_instr (instr, blk) {
+                                    if (instr->type != nir_instr_type_load_const) continue;
+                                    auto *lc = nir_instr_as_load_const(instr);
+                                    if (lc->def.num_components == 1 && lc->def.bit_size == 32) {
+                                        if (lc->value[0].u32 == kGmNativeRtCurveMetaMagic) saw_rtcv = true;
+                                        if (lc->value[0].u32 == 3u) saw_type3 = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check(cnout.status == GM_AIR_OK && cnout.nir != nullptr && saw_rtcv && saw_type3,
+                          (std::string(fam_tag) + ": air.intersect.instancing.curve_data (null IFT) sidecar + type=3")
+                              .c_str(),
+                          cnout.error_detail);
+                    if (cnout.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        auto r = gm_mesa_compile_compute_nir_gfx12(cnout.nir, &rad_info, aopts);
+                        check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                              (std::string(fam_tag) + ": air.intersect.instancing.curve_data (null IFT) ACO compile")
+                                  .c_str(),
+                              r.error);
+                        ralloc_free(cnout.nir);
+                    }
+
+                    GmAirLinkedFunctionTarget tc;
+                    tc.module = mod;
+                    tc.entry_name = "ift_curve_filter";
+                    GmAirLoweringOptions copts_ift;
+                    copts_ift.intersection_function_tables[1u] = {tc};
+                    copts_ift.rt_ift_use_remap_table = true;
+                    copts_ift.rt_enable_sidecar_curves_motion = true;
+                    copts_ift.rt_sidecar_slot = 5u;
+                    GmAirNirOutput cinout = lower_air_to_nir(copts, *mod, *ep_air_curve_ift, copts_ift);
+                    check(cinout.status == GM_AIR_OK && cinout.nir != nullptr &&
+                              cinout.meta.rt_uses_curve && cinout.meta.rt_uses_ift,
+                          (std::string(fam_tag) + ": air.intersect.instancing.curve_data (real IFT) sidecar lower")
+                              .c_str(),
+                          cinout.error_detail);
+                    if (cinout.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        auto r = gm_mesa_compile_compute_nir_gfx12(cinout.nir, &rad_info, aopts);
+                        check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                              (std::string(fam_tag) + ": air.intersect.instancing.curve_data (real IFT) ACO compile")
+                                  .c_str(),
+                              r.error);
+                        ralloc_free(cinout.nir);
+                    }
                 }
             }
             if (ep_ift_remap_bad) {

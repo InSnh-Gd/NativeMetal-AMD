@@ -51,6 +51,8 @@ declare i32 @air.acceleration_structure_get_bvh_offset(ptr addrspace(1)) local_u
 declare ptr @air.intersection_function_table_get_function_pointer(ptr addrspace(1), i32) local_unnamed_addr
 declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32) local_unnamed_addr
 declare ptr addrspace(1) @air.get_null_intersection_function_table() local_unnamed_addr
+declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } @air.intersect.instancing.curve_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
 declare { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, ptr addrspace(1) readonly, ptr, i64, i8, ptr, ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
 declare ptr @air.allocate_intersection_query() local_unnamed_addr
 declare void @air.reset_intersection_query(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1) local_unnamed_addr
@@ -667,12 +669,104 @@ entry:
   ret void
 }
 
+; 15. Real macOS 26 AIR @air.intersect.instancing.triangle_data (AABB IFT) & curve_data (sidecar + IFT)
+define <{ i1, float }> @ift_aabb_packed_sphere(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %oz = extractelement <3 x float> %origin, i32 2
+  %dz = extractelement <3 x float> %dir, i32 2
+  %neg_oz = fsub float 0.0, %oz
+  %t_raw = fdiv float %neg_oz, %dz
+  %t = fsub float %t_raw, 0.5
+  %ge_min = fcmp oge float %t, %tmin
+  %le_max = fcmp ole float %t, %tmax
+  %acc = and i1 %ge_min, %le_max
+  %t_sel = select i1 %acc, float %t, float 0.0
+  %s0 = insertvalue <{ i1, float }> undef, i1 %acc, 0
+  %s1 = insertvalue <{ i1, float }> %s0, float %t_sel, 1
+  ret <{ i1, float }> %s1
+}
+
+define { float, i8 } @ift_aabb_swapped(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %mid = fadd float %tmin, %tmax
+  %t = fmul float %mid, 0.5
+  %s0 = insertvalue { float, i8 } undef, float %t, 0
+  %s1 = insertvalue { float, i8 } %s0, i8 1, 1
+  ret { float, i8 } %s1
+}
+
+define i64 @ift_aabb_packed_i64(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %t = fadd float %tmin, 2.5
+  %t_bits = bitcast float %t to i32
+  %hi = zext i32 %t_bits to i64
+  %hi_sh = shl i64 %hi, 32
+  %packed = or i64 %hi_sh, 1
+  ret i64 %packed
+}
+
+define <2 x i32> @ift_aabb_v2i32(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %t = fadd float %tmin, 3.25
+  %t_bits = bitcast float %t to i32
+  %v0 = insertelement <2 x i32> undef, i32 1, i32 0
+  %v1 = insertelement <2 x i32> %v0, i32 %t_bits, i32 1
+  ret <2 x i32> %v1
+}
+
+define float @ift_aabb_bad_f32(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %t = fadd float %tmin, 1.0
+  ret float %t
+}
+
+define void @rt_air_intersect_ift_aabb(ptr addrspace(1) %scene, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @air.intersect.instancing.triangle_data(<3 x float> <float 0.0, float 0.0, float -3.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %scene, i32 255, ptr addrspace(1) readonly %ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } %res, 1
+  %is_bbox = icmp eq i32 %ht, 2
+  %out_v = select i1 %is_bbox, float %dist, float -1.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %out_v, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_air_intersect_curve_null(ptr addrspace(1) %scene, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %null_ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } @air.intersect.instancing.curve_data(<3 x float> <float 0.0, float 0.0, float -3.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %scene, i32 255, ptr addrspace(1) readonly %null_ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 1
+  %u = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 7
+  %is_curve = icmp eq i32 %ht, 3
+  %sum = fadd float %dist, %u
+  %out_v = select i1 %is_curve, float %sum, float -1.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %out_v, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_air_intersect_curve_ift(ptr addrspace(1) %scene, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } @air.intersect.instancing.curve_data(<3 x float> <float 0.0, float 0.0, float -3.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %scene, i32 255, ptr addrspace(1) readonly %ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 1
+  %u = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 7
+  %is_curve = icmp eq i32 %ht, 3
+  %sum = fadd float %dist, %u
+  %out_v = select i1 %is_curve, float %sum, float -1.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %out_v, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
-!air.intersection = !{!140, !150, !180}
+!air.intersection = !{!140, !150, !180, !300, !310, !320, !330, !340}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -781,3 +875,15 @@ entry:
 !250 = !{ptr @rt_iq_mlas3, !11, !12, !16}
 !255 = !{ptr @rt_iq_mlas4, !11, !12, !16}
 !260 = !{ptr @rt_iq_mlas5_bad, !11, !12, !16}
+!270 = !{ptr @rt_air_intersect_ift_aabb, !11, !51, !16}
+!280 = !{ptr @rt_air_intersect_curve_null, !11, !12, !16}
+!290 = !{ptr @rt_air_intersect_curve_ift, !11, !51, !16}
+!300 = !{ptr @ift_aabb_packed_sphere, !301, !142, !143}
+!301 = !{!302, !303}
+!302 = !{!"air.accept_intersection", !"air.arg_type_name", !"bool"}
+!303 = !{!"air.distance", !"air.arg_type_name", !"float"}
+!310 = !{ptr @ift_aabb_swapped, !311, !142, !143}
+!311 = !{!303, !302}
+!320 = !{ptr @ift_aabb_packed_i64, !141, !142, !143}
+!330 = !{ptr @ift_aabb_v2i32, !141, !142, !143}
+!340 = !{ptr @ift_aabb_bad_f32, !141, !142, !143}
