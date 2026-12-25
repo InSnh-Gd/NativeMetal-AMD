@@ -277,6 +277,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
     {
         nir_def *magic = load_g_u32_imm(&b_, sidecar_va, 0u);
         nir_def *curve_type = load_g_u32_imm(&b_, sidecar_va, 4u);
+        nir_def *curve_basis = load_g_u32_imm(&b_, sidecar_va, 8u);
         nir_def *end_caps = load_g_u32_imm(&b_, sidecar_va, 12u);
         nir_def *seg_count = load_g_u32_imm(&b_, sidecar_va, 20u);
         nir_def *sub_splits = nir_umax(&b_, load_g_u32_imm(&b_, sidecar_va, 24u), nir_imm_int(&b_, 1));
@@ -340,8 +341,41 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                 }
 
                 nir_def *is_flat = nir_ieq_imm(&b_, curve_type, 1);
+                nir_def *is_linear_flat = nir_iand(&b_, is_flat, nir_ieq_imm(&b_, curve_basis, 2));
+                nir_if *if_lin_flat = nir_push_if(&b_, is_linear_flat);
+                {
+                    /* Exact closed-form 2D closest approach for linear flat ribbon (garnet_rt_curves.h). */
+                    nir_def *p0u = nir_channel(&b_, br[0], 0), *p0v = nir_channel(&b_, br[0], 1);
+                    nir_def *p0w = nir_channel(&b_, br[0], 2), *p0r = nir_channel(&b_, br[0], 3);
+                    nir_def *p1u = nir_channel(&b_, br[3], 0), *p1v = nir_channel(&b_, br[3], 1);
+                    nir_def *p1w = nir_channel(&b_, br[3], 2), *p1r = nir_channel(&b_, br[3], 3);
+                    nir_def *su = nir_fsub(&b_, p1u, p0u);
+                    nir_def *sv = nir_fsub(&b_, p1v, p0v);
+                    nir_def *s2 = nir_fadd(&b_, nir_fmul(&b_, su, su), nir_fmul(&b_, sv, sv));
+                    nir_def *s2_ok = nir_fgt_imm(&b_, s2, 1e-12f);
+                    nir_def *safe_s2 = nir_bcsel(&b_, s2_ok, s2, nir_imm_float(&b_, 1.0f));
+                    nir_def *dot_p0s = nir_fadd(&b_, nir_fmul(&b_, p0u, su), nir_fmul(&b_, p0v, sv));
+                    nir_def *cand_u = nir_bcsel(
+                        &b_, s2_ok,
+                        nir_fsat(&b_, nir_fdiv(&b_, nir_fneg(&b_, dot_p0s), safe_s2)),
+                        nir_imm_float(&b_, 0.5f));
+                    nir_def *cu = nir_ffma(&b_, cand_u, su, p0u);
+                    nir_def *cv = nir_ffma(&b_, cand_u, sv, p0v);
+                    nir_def *r = nir_ffma(&b_, cand_u, nir_fsub(&b_, p1r, p0r), p0r);
+                    nir_def *w_s = nir_ffma(&b_, cand_u, nir_fsub(&b_, p1w, p0w), p0w);
+                    nir_def *d2_uv = nir_fadd(&b_, nir_fmul(&b_, cu, cu), nir_fmul(&b_, cv, cv));
+                    nir_def *r2_tol = nir_fmul(&b_, nir_fmul(&b_, r, r), nir_imm_float(&b_, 1.00001f));
+                    nir_def *acc = nir_iand(
+                        &b_, nir_iand(&b_, nir_fge_imm(&b_, r, 0.0f), nir_fge(&b_, r2_tol, d2_uv)),
+                        nir_iand(&b_, nir_fge(&b_, w_s, smin), nir_fge(&b_, smax, w_s)));
+                    nir_store_var(&b_, hit_var, acc, 1);
+                    nir_store_var(&b_, best_s_var, nir_bcsel(&b_, acc, w_s, smax), 1);
+                    nir_store_var(&b_, best_u_var, nir_bcsel(&b_, acc, cand_u, nir_imm_float(&b_, 0.0f)), 1);
+                }
+                nir_push_else(&b_, if_lin_flat);
+                {
                 static constexpr uint32_t kSeeds = 16u;
-                static constexpr uint32_t kIters = 4u;
+                nir_def *max_iters = nir_bcsel(&b_, is_flat, nir_imm_int(&b_, 8), nir_imm_int(&b_, 4));
                 nir_store_var(&b_, seg_idx_var, nir_imm_int(&b_, 0), 1);
 
                 nir_push_loop(&b_);
@@ -359,7 +393,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                     nir_push_loop(&b_);
                     {
                         nir_def *it = nir_load_var(&b_, it_var);
-                        nir_push_if(&b_, nir_uge_imm(&b_, it, kIters));
+                        nir_push_if(&b_, nir_uge(&b_, it, max_iters));
                         nir_jump(&b_, nir_jump_break);
                         nir_pop_if(&b_, nullptr);
 
@@ -429,12 +463,27 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
 
                     nir_if *if_mode = nir_push_if(&b_, is_flat);
                     {
-                        /* Flat ray-oriented ribbon quad check. */
+                        /* Cubic flat ray-oriented ribbon quad check: require converged closest
+                         * approach (stationary point or clamped endpoint) so unconverged seeds
+                         * on tilted ribbons cannot steal a closer pz from the true root. */
+                        nir_def *f_flat = nir_fadd(&b_, nir_fmul(&b_, px, dx), nir_fmul(&b_, py, dy));
+                        nir_def *df_flat = nir_fadd(&b_, nir_fmul(&b_, dx, dx), nir_fmul(&b_, dy, dy));
+                        nir_def *conv_int = nir_fge(
+                            &b_, nir_fmul(&b_, nir_fmax(&b_, df_flat, nir_imm_float(&b_, 1e-6f)),
+                                          nir_imm_float(&b_, 1e-3f)),
+                            nir_fabs(&b_, f_flat));
+                        nir_def *conv_lo = nir_iand(&b_, nir_fge(&b_, nir_imm_float(&b_, 1e-4f), u),
+                                                    nir_fge_imm(&b_, f_flat, -1e-4f));
+                        nir_def *conv_hi = nir_iand(&b_, nir_fge(&b_, u, nir_imm_float(&b_, 1.0f - 1e-4f)),
+                                                    nir_fge(&b_, nir_imm_float(&b_, 1e-4f), f_flat));
+                        nir_def *conv_ok = nir_ior(&b_, conv_int, nir_ior(&b_, conv_lo, conv_hi));
                         nir_def *d2_uv = nir_fadd(&b_, nir_fmul(&b_, px, px), nir_fmul(&b_, py, py));
                         nir_def *r2_tol = nir_fmul(&b_, nir_fmul(&b_, pw, pw), nir_imm_float(&b_, 1.00001f));
                         nir_def *cur_hit = nir_load_var(&b_, hit_var);
                         nir_def *cur_best = nir_load_var(&b_, best_s_var);
-                        nir_def *ok_f = nir_iand(&b_, nir_fge_imm(&b_, pw, 0.0f), nir_fge(&b_, r2_tol, d2_uv));
+                        nir_def *ok_f = nir_iand(
+                            &b_, conv_ok,
+                            nir_iand(&b_, nir_fge_imm(&b_, pw, 0.0f), nir_fge(&b_, r2_tol, d2_uv)));
                         nir_def *in_r = nir_iand(&b_, nir_fge(&b_, pz, smin), nir_fge(&b_, smax, pz));
                         nir_def *better = nir_ior(&b_, nir_inot(&b_, cur_hit), nir_flt(&b_, pz, cur_best));
                         nir_def *acc = nir_iand(&b_, nir_iand(&b_, ok_f, in_r), better);
@@ -500,6 +549,8 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                     nir_store_var(&b_, seg_idx_var, nir_iadd_imm(&b_, sidx, 1), 1);
                 }
                 nir_pop_loop(&b_, nullptr);
+                }
+                nir_pop_if(&b_, if_lin_flat);
 
                 /* Round end caps: 1 = Disk, 2 = Sphere. For subdivided segments (sub_splits > 1),
                  * only emit caps at true parent curve ends (t0 == 0 / t1 == 1), never interior splits. */

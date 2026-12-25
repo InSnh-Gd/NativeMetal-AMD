@@ -1682,6 +1682,34 @@ int main(int argc, char **argv) {
                                   r.error);
                             ralloc_free(vnout.nir);
                         }
+
+                        /* Regression guard: partial_threadgroups=true + local_size_override=(64,1,1) on an RT
+                         * shader MUST NOT rewrite workgroup_size to (256,1,1) while uses_grid_tiles is false. */
+                        GmAirLoweringOptions popts;
+                        popts.partial_threadgroups = true;
+                        popts.local_size_override[0] = 64u;
+                        popts.local_size_override[1] = 1u;
+                        popts.local_size_override[2] = 1u;
+                        popts.rt_enable_sidecar_curves_motion = true;
+                        popts.rt_sidecar_slot = 30u;
+                        GmAirNirOutput pnout = lower_air_to_nir(copts, *mod, *ep_vwg, popts);
+                        check(pnout.status == GM_AIR_OK && pnout.nir != nullptr &&
+                                  !pnout.meta.uses_grid_tiles && pnout.meta.local_size[0] == 64u &&
+                                  pnout.nir->info.workgroup_size[0] == 64u,
+                              (std::string(fam_tag) + ": partial_tg RT shader preserves local_size=64 (never rewrites to 256 without grid_tiles)")
+                                  .c_str(),
+                              pnout.error_detail);
+                        if (pnout.nir) {
+                            gm_aco_compute_compile_options paopts;
+                            paopts.family = fam;
+                            paopts.partial_threadgroups = true;
+                            auto pr = gm_mesa_compile_compute_nir_gfx12(pnout.nir, &rad_info, paopts);
+                            check(pr.ok && !pr.uses_grid_tiles && pr.lowered_workgroup_size[0] == 64u,
+                                  (std::string(fam_tag) + ": partial_tg RT shader ACO preserves lowered_workgroup_size=64")
+                                      .c_str(),
+                                  pr.error);
+                            ralloc_free(pnout.nir);
+                        }
                     }
 
                     /* Non-instancing @air.intersect.triangle_data.primitive_motion */

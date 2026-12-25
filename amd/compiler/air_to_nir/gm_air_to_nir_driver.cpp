@@ -293,7 +293,8 @@ GmAirNirOutput AirToNirLowerer::run() {
         if (stage == MESA_SHADER_COMPUTE && opts_.partial_threadgroups) {
             bool partition_oblivious =
                 !meta_.uses_shared_mem && !meta_.uses_subgroups && !meta_.requires_simdgroup_32 &&
-                b_.shader->info.shared_size == 0u && !b_.shader->info.cs.has_cooperative_matrix;
+                b_.shader->info.shared_size == 0u && !b_.shader->info.cs.has_cooperative_matrix &&
+                !meta_.uses_rt && b_.shader->info.ray_queries == 0u;
             if (partition_oblivious) {
                 nir_foreach_variable_with_modes (var, b_.shader, nir_var_mem_shared) {
                     (void)var;
