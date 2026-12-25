@@ -214,6 +214,34 @@ nir_def *resolve_rt_sidecar_dir_va(nir_builder *b, nir_def *sidecar_va, nir_def 
 
 } // namespace
 
+nir_def *AirToNirLowerer::resolve_rt_sidecar_blas_va(nir_def *slot_va, nir_deref_instr *rq) {
+    nir_def *zero64 = nir_imm_int64(&b_, 0);
+    if (!slot_va) return zero64;
+    nir_if *if_nz = nir_push_if(&b_, nir_ine_imm(&b_, slot_va, 0));
+    nir_def *magic = load_g_u32_imm(&b_, slot_va, 0u);
+    nir_if *if_tlas = nir_push_if(
+        &b_, nir_ieq_imm(&b_, magic, static_cast<int>(kGmNativeRtTlasSidecarMagic)));
+    nir_def *tlas_va = zero64;
+    if (rq) {
+        nir_def *inst_count = load_g_u32_imm(&b_, slot_va, 4u);
+        nir_def *inst_id = nir_rq_load(
+            &b_, 1, 32, &rq->def, .committed = false,
+            .ray_query_value = nir_ray_query_value_intersection_instance_id);
+        nir_if *if_ok = nir_push_if(&b_, nir_ult(&b_, inst_id, inst_count));
+        nir_def *entry_off = nir_iadd_imm(
+            &b_, nir_imul_imm(&b_, nir_u2u64(&b_, inst_id), 8),
+            static_cast<int64_t>(kGmNativeRtTlasSidecarHeaderBytes));
+        nir_def *blas_va = load_g_u64_imm(&b_, nir_iadd(&b_, slot_va, entry_off), 0u);
+        nir_pop_if(&b_, if_ok);
+        tlas_va = nir_if_phi(&b_, blas_va, zero64);
+    }
+    nir_push_else(&b_, if_tlas);
+    nir_pop_if(&b_, if_tlas);
+    nir_def *resolved = nir_if_phi(&b_, tlas_va, slot_va);
+    nir_pop_if(&b_, if_nz);
+    return nir_if_phi(&b_, resolved, zero64);
+}
+
 void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                                                       nir_def *geom_idx,
                                                       nir_def *prim_id,

@@ -1057,92 +1057,97 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             nir_jump(&b_, nir_jump_break);
             nir_pop_if(&b_, nullptr);
             if (use_sidecar) {
-                nir_def *prim_id = nir_rq_load(
-                    &b_, 1, 32, &rq->def, .committed = false,
-                    .ray_query_value = nir_ray_query_value_intersection_primitive_index);
-                nir_def *cand_ro = nir_rq_load(
-                    &b_, 3, 32, &rq->def, .committed = false,
-                    .ray_query_value = nir_ray_query_value_intersection_object_ray_origin);
-                nir_def *cand_rd = nir_rq_load(
-                    &b_, 3, 32, &rq->def, .committed = false,
-                    .ray_query_value = nir_ray_query_value_intersection_object_ray_direction);
-                nir_def *cand_tmin = nir_rq_load(
-                    &b_, 1, 32, &rq->def, .committed = false,
-                    .ray_query_value = nir_ray_query_value_tmin);
-                nir_def *cur_tmax = nir_rq_load(
-                    &b_, 1, 32, &rq->def, .committed = true,
-                    .ray_query_value = nir_ray_query_value_intersection_t);
-
-                nir_def *geom_idx = nir_rq_load(
-                    &b_, 1, 32, &rq->def, .committed = false,
-                    .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-                nir_def *sc_hit = nullptr;
-                nir_def *sc_t = nullptr;
-                nir_def *sc_u = nullptr;
-                if (is_curve) {
-                    emit_rt_sidecar_curve_intersect(sidecar_va, geom_idx, prim_id, cand_ro, cand_rd,
-                                                    cand_tmin, cur_tmax, sc_hit, sc_t, sc_u);
-                } else {
-                    nir_def *mt = nir_load_var(&b_, rq_ref.rq_motion_time_var);
-                    emit_rt_sidecar_motion_intersect(sidecar_va, geom_idx, prim_id, cand_ro, cand_rd,
-                                                     cand_tmin, cur_tmax, mt, sc_hit, sc_t);
-                }
-
-                nir_if *if_hit = nir_push_if(&b_, sc_hit);
+                nir_def *blas_va = resolve_rt_sidecar_blas_va(sidecar_va, rq);
+                nir_if *if_blas = nir_push_if(&b_, nir_ine_imm(&b_, blas_va, 0));
                 {
-                    if (use_ift_remap && is_curve) {
-                        nir_def *sbt_slot = nir_rq_load(
-                            &b_, 1, 32, &rq->def, .committed = false,
-                            .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
-                        nir_def *tid = load_vft_remap_target_id(ift_loc, sbt_slot);
-                        std::vector<nir_if *> opened;
-                        if (ift_tbl) {
-                            for (size_t ti = 0; ti < ift_tbl->size(); ++ti) {
-                                const auto &ent = (*ift_tbl)[ti];
-                                if (ent.is_empty_slot) continue;
-                                const AirModule *tm = ent.module.get();
-                                const AirFunction *tf =
-                                    tm ? tm->find_function_by_name(ent.entry_name) : nullptr;
-                                if (!tm || !tf || tf->is_declaration) {
-                                    return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
-                                                "IFT curve remap target missing definition: " +
-                                                    ent.entry_name);
-                                }
-                                IftTargetSig sig = inspect_ift_target_sig(*tm, *tf);
-                                if (sig.kind != IftTargetKind::BoundingBox) continue;
-                                opened.push_back(nir_push_if(&b_, nir_ieq_imm(&b_, tid, static_cast<int>(ti))));
-                                std::vector<AirVal> c_args;
-                                if (!build_ift_call_args(sig, *tf, sc_u, c_args)) return false;
-                                AirVal c_ret;
-                                if (!inline_call_target(*tm, *tf, c_args, UINT32_MAX, c_ret,
-                                                        &ent.func_constants)) {
-                                    return false;
-                                }
-                                nir_def *acc = c_ret.ssa ? c_ret.ssa
-                                                         : (c_ret.is_agg && !c_ret.agg.empty() ? c_ret.agg[0].ssa : nullptr);
-                                if (acc) {
-                                    if (acc->bit_size != 1u) acc = nir_ine_imm(&b_, acc, 0);
-                                    nir_if *if_acc = nir_push_if(&b_, acc);
-                                    nir_store_var(&b_, rq_ref.rq_curve_param_var, sc_u, 1);
-                                    rq_ref.rq_has_sidecar_curve_param = true;
-                                    nir_rq_generate_intersection(&b_, &rq->def, sc_t);
-                                    nir_pop_if(&b_, if_acc);
-                                }
-                                nir_push_else(&b_, opened.back());
-                            }
-                        }
-                        for (auto it = opened.rbegin(); it != opened.rend(); ++it) {
-                            nir_pop_if(&b_, *it);
-                        }
+                    nir_def *prim_id = nir_rq_load(
+                        &b_, 1, 32, &rq->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+                    nir_def *cand_ro = nir_rq_load(
+                        &b_, 3, 32, &rq->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_intersection_object_ray_origin);
+                    nir_def *cand_rd = nir_rq_load(
+                        &b_, 3, 32, &rq->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_intersection_object_ray_direction);
+                    nir_def *cand_tmin = nir_rq_load(
+                        &b_, 1, 32, &rq->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_tmin);
+                    nir_def *cur_tmax = nir_rq_load(
+                        &b_, 1, 32, &rq->def, .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_t);
+
+                    nir_def *geom_idx = nir_rq_load(
+                        &b_, 1, 32, &rq->def, .committed = false,
+                        .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+                    nir_def *sc_hit = nullptr;
+                    nir_def *sc_t = nullptr;
+                    nir_def *sc_u = nullptr;
+                    if (is_curve) {
+                        emit_rt_sidecar_curve_intersect(blas_va, geom_idx, prim_id, cand_ro, cand_rd,
+                                                        cand_tmin, cur_tmax, sc_hit, sc_t, sc_u);
                     } else {
-                        if (is_curve) {
-                            nir_store_var(&b_, rq_ref.rq_curve_param_var, sc_u, 1);
-                            rq_ref.rq_has_sidecar_curve_param = true;
-                        }
-                        nir_rq_generate_intersection(&b_, &rq->def, sc_t);
+                        nir_def *mt = nir_load_var(&b_, rq_ref.rq_motion_time_var);
+                        emit_rt_sidecar_motion_intersect(blas_va, geom_idx, prim_id, cand_ro, cand_rd,
+                                                         cand_tmin, cur_tmax, mt, sc_hit, sc_t);
                     }
+
+                    nir_if *if_hit = nir_push_if(&b_, sc_hit);
+                    {
+                        if (use_ift_remap && is_curve) {
+                            nir_def *sbt_slot = nir_rq_load(
+                                &b_, 1, 32, &rq->def, .committed = false,
+                                .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+                            nir_def *tid = load_vft_remap_target_id(ift_loc, sbt_slot);
+                            std::vector<nir_if *> opened;
+                            if (ift_tbl) {
+                                for (size_t ti = 0; ti < ift_tbl->size(); ++ti) {
+                                    const auto &ent = (*ift_tbl)[ti];
+                                    if (ent.is_empty_slot) continue;
+                                    const AirModule *tm = ent.module.get();
+                                    const AirFunction *tf =
+                                        tm ? tm->find_function_by_name(ent.entry_name) : nullptr;
+                                    if (!tm || !tf || tf->is_declaration) {
+                                        return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                                    "IFT curve remap target missing definition: " +
+                                                        ent.entry_name);
+                                    }
+                                    IftTargetSig sig = inspect_ift_target_sig(*tm, *tf);
+                                    if (sig.kind != IftTargetKind::BoundingBox) continue;
+                                    opened.push_back(nir_push_if(&b_, nir_ieq_imm(&b_, tid, static_cast<int>(ti))));
+                                    std::vector<AirVal> c_args;
+                                    if (!build_ift_call_args(sig, *tf, sc_u, c_args)) return false;
+                                    AirVal c_ret;
+                                    if (!inline_call_target(*tm, *tf, c_args, UINT32_MAX, c_ret,
+                                                            &ent.func_constants)) {
+                                        return false;
+                                    }
+                                    nir_def *acc = c_ret.ssa ? c_ret.ssa
+                                                             : (c_ret.is_agg && !c_ret.agg.empty() ? c_ret.agg[0].ssa : nullptr);
+                                    if (acc) {
+                                        if (acc->bit_size != 1u) acc = nir_ine_imm(&b_, acc, 0);
+                                        nir_if *if_acc = nir_push_if(&b_, acc);
+                                        nir_store_var(&b_, rq_ref.rq_curve_param_var, sc_u, 1);
+                                        rq_ref.rq_has_sidecar_curve_param = true;
+                                        nir_rq_generate_intersection(&b_, &rq->def, sc_t);
+                                        nir_pop_if(&b_, if_acc);
+                                    }
+                                    nir_push_else(&b_, opened.back());
+                                }
+                            }
+                            for (auto it = opened.rbegin(); it != opened.rend(); ++it) {
+                                nir_pop_if(&b_, *it);
+                            }
+                        } else {
+                            if (is_curve) {
+                                nir_store_var(&b_, rq_ref.rq_curve_param_var, sc_u, 1);
+                                rq_ref.rq_has_sidecar_curve_param = true;
+                            }
+                            nir_rq_generate_intersection(&b_, &rq->def, sc_t);
+                        }
+                    }
+                    nir_pop_if(&b_, if_hit);
                 }
-                nir_pop_if(&b_, if_hit);
+                nir_pop_if(&b_, if_blas);
             } else if (use_ift_remap) {
                 nir_def *sbt_slot = nir_rq_load(
                     &b_, 1, 32, &rq->def, .committed = false,

@@ -195,6 +195,8 @@ inline constexpr uint32_t kGmNativeRtMotionTlasMagic = 0x52544D54u; /* 'RTMT' */
 inline constexpr uint32_t kGmNativeRtMotionTlasHeaderBytes = 32u;
 inline constexpr uint32_t kGmNativeRtSidecarDirMagic = 0x54445452u; /* 'RTDT' v1 multi-geom directory LE */
 inline constexpr uint32_t kGmNativeRtSidecarDirHeaderBytes = 16u; /* { magic, version==1, geom_count, reserved } + geom_count * u64 */
+inline constexpr uint32_t kGmNativeRtTlasSidecarMagic = 0x53545452u; /* 'RTTS' v1 TLAS instance sidecar table LE */
+inline constexpr uint32_t kGmNativeRtTlasSidecarHeaderBytes = 16u; /* { magic, instance_count, reserved0, reserved1 } + instance_count * u64 */
 inline constexpr uint32_t kGmNativeRtMotionTlasInstBytes = 64u;
 
 struct GmAirBinding {

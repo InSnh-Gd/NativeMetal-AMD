@@ -1310,6 +1310,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *load_vft_remap_target_id(uint32_t loc, nir_def *slot_idx);
     nir_def *load_vft_table_private_buf_va(uint32_t table_loc, uint32_t buf_slot);
     bool validate_linked_function_groups();
+    nir_def *resolve_rt_sidecar_blas_va(nir_def *slot_va, nir_deref_instr *rq);
     void emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                                          nir_def *geom_idx,
                                          nir_def *prim_id,
