@@ -987,6 +987,150 @@ test_inline_sgpr_and_kcache(const struct radeon_info &rad_info,
                   "vgpr=%u code_dw=%zu\n",
                   family_name, res.config.num_vgprs, res.code.size());
    }
+
+   /* 2D. M5 NIR/ACO deep optimizations + =0 triage kill-switches */
+   {
+      auto set_env_val = [](const char *k, const char *v) {
+         if (v) setenv(k, v, 1);
+         else unsetenv(k);
+      };
+
+      /* (i) Compact inline-buffer SGPR selection for high slots {8, 10} */
+      auto build_high_slot_buf_nir = [&]() -> nir_shader * {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "m5_high_slots");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *off = nir_ishl_imm(&b, gid, 2);
+         nir_def *r8 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 8), .desc_set = 0, .binding = 8);
+         nir_def *r10 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 10), .desc_set = 0, .binding = 10);
+         nir_def *v = nir_load_ssbo(&b, 1, 32, r8, off, .align_mul = 4);
+         nir_store_ssbo(&b, nir_iadd_imm(&b, v, 1), r10, off, .write_mask = 1, .align_mul = 4);
+         return b.shader;
+      };
+      {
+         nir_shader *n_on = build_high_slot_buf_nir();
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         copts.enable_inline_buffer_sgprs = true;
+         GmAcoComputeResult r_on = gm_mesa_compile_compute_nir_gfx12(n_on, &rad_info, copts);
+         ralloc_free(n_on);
+         const uint32_t exp_mask = (1u << 8u) | (1u << 10u);
+         if (!r_on.ok || r_on.inline_buffer_mask != exp_mask || r_on.num_inline_buffers != 2u ||
+             r_on.inline_buffer_slots[0] != 8u || r_on.inline_buffer_slots[1] != 10u ||
+             r_on.uses_stage_table || count_substr(r_on.disasm, "s_load_") != 0u) {
+            std::fprintf(stderr, "FAIL: %s compact inline slots {8,10}: ok=%d mask=0x%x n=%u tbl=%d\n",
+                         family_name, r_on.ok, r_on.inline_buffer_mask, r_on.num_inline_buffers,
+                         r_on.uses_stage_table);
+            return 1;
+         }
+         set_env_val("GARNET_COMPACT_INLINE_SLOTS", "0");
+         nir_shader *n_off = build_high_slot_buf_nir();
+         GmAcoComputeResult r_off = gm_mesa_compile_compute_nir_gfx12(n_off, &rad_info, copts);
+         ralloc_free(n_off);
+         set_env_val("GARNET_COMPACT_INLINE_SLOTS", nullptr);
+         if (!r_off.ok || r_off.inline_buffer_mask != 0u || !r_off.uses_stage_table) {
+            std::fprintf(stderr, "FAIL: %s GARNET_COMPACT_INLINE_SLOTS=0 kill-switch\n", family_name);
+            return 1;
+         }
+         std::printf("PASS [%s compact inline slots {8,10}]: mask=0x%x sloads=0 (kill-switch ok)\n",
+                     family_name, r_on.inline_buffer_mask);
+      }
+
+      /* (ii) ac_nir_optimize_uniform_atomics: subgroup wave-elected atomic reduction + =0 kill-switch */
+      auto build_uniform_atomic_nir = [&]() -> nir_shader * {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "m5_uatomic");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *r0 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0);
+         nir_def *r1 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 1), .desc_set = 0, .binding = 1);
+         nir_def *old = nir_ssbo_atomic(&b, 32, r0, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                        .atomic_op = nir_atomic_op_iadd);
+         nir_store_ssbo(&b, old, r1, nir_ishl_imm(&b, gid, 2), .write_mask = 1, .align_mul = 4);
+         return b.shader;
+      };
+      {
+         nir_shader *n_on = build_uniform_atomic_nir();
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         GmAcoComputeResult r_on = gm_mesa_compile_compute_nir_gfx12(n_on, &rad_info, copts);
+         ralloc_free(n_on);
+         const bool has_wave_reduce =
+             has_any_substr(r_on.disasm, {"v_mbcnt_", "s_bcnt1_", "s_ctz_", "s_ff1_"});
+         set_env_val("GARNET_UNIFORM_ATOMICS", "0");
+         nir_shader *n_off = build_uniform_atomic_nir();
+         GmAcoComputeResult r_off = gm_mesa_compile_compute_nir_gfx12(n_off, &rad_info, copts);
+         ralloc_free(n_off);
+         set_env_val("GARNET_UNIFORM_ATOMICS", nullptr);
+         const bool off_has_mbcnt = has_any_substr(r_off.disasm, {"v_mbcnt_"});
+         if (!r_on.ok || !has_wave_reduce || !r_off.ok || off_has_mbcnt) {
+            std::fprintf(stderr, "FAIL: %s uniform_atomics: ok=%d reduce=%d off_ok=%d off_mbcnt=%d\n",
+                         family_name, r_on.ok, has_wave_reduce, r_off.ok, off_has_mbcnt);
+            return 1;
+         }
+         std::printf("PASS [%s uniform_atomics]: wave-elected reduction active (kill-switch ok)\n",
+                     family_name);
+      }
+
+      /* (iii) ds_store_b128 + ds_read_b128 coalescing & nir_opt_offsets on shared memory */
+      auto build_lds_b128_and_offsets_nir = [&]() -> nir_shader * {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "m5_lds_b128");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.shared_size = 2048;
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *r0 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0);
+         nir_def *r1 = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 1), .desc_set = 0, .binding = 1);
+         nir_def *in4 = nir_load_ssbo(&b, 4, 32, r0, nir_ishl_imm(&b, gid, 4), .align_mul = 16);
+         nir_def *saddr = nir_iadd_imm(&b, nir_ishl_imm(&b, lid, 4), 256);
+         for (unsigned c = 0u; c < 4u; ++c) {
+            nir_store_shared(&b, nir_channel(&b, in4, c),
+                             nir_iadd_imm(&b, saddr, static_cast<int>(c * 4u)),
+                             .write_mask = 1, .align_mul = (c == 0u ? 16u : 4u));
+         }
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+         nir_def *rd[4];
+         for (unsigned c = 0u; c < 4u; ++c) {
+            rd[c] = nir_load_shared(&b, 1, 32,
+                                    nir_iadd_imm(&b, saddr, static_cast<int>(c * 4u)),
+                                    .align_mul = (c == 0u ? 16u : 4u));
+         }
+         nir_store_ssbo(&b, nir_vec4(&b, rd[0], rd[1], rd[2], rd[3]), r1,
+                        nir_ishl_imm(&b, gid, 4), .write_mask = 0xF, .align_mul = 16);
+         return b.shader;
+      };
+      {
+         nir_shader *n_on = build_lds_b128_and_offsets_nir();
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         GmAcoComputeResult r_on = gm_mesa_compile_compute_nir_gfx12(n_on, &rad_info, copts);
+         ralloc_free(n_on);
+         const bool has_st128 = has_any_substr(r_on.disasm, {"ds_store_b128", "ds_write_b128"});
+         const bool has_ld128 = has_any_substr(r_on.disasm, {"ds_load_b128", "ds_read_b128"});
+         const bool has_off256 = has_any_substr(r_on.disasm, {"offset0:256", "offset:256"});
+         set_env_val("GARNET_LDS_B128", "0");
+         nir_shader *n_off = build_lds_b128_and_offsets_nir();
+         GmAcoComputeResult r_off = gm_mesa_compile_compute_nir_gfx12(n_off, &rad_info, copts);
+         ralloc_free(n_off);
+         set_env_val("GARNET_LDS_B128", nullptr);
+         const bool off_has_ld128 = has_any_substr(r_off.disasm, {"ds_load_b128", "ds_read_b128"});
+         if (!r_on.ok || !has_st128 || !has_ld128 || !has_off256 || !r_off.ok || off_has_ld128) {
+            std::fprintf(stderr,
+                         "FAIL: %s lds_b128+offsets: ok=%d st128=%d ld128=%d off256=%d off_ok=%d off_ld128=%d\n%s\n",
+                         family_name, r_on.ok, has_st128, has_ld128, has_off256, r_off.ok, off_has_ld128,
+                         r_on.disasm.c_str());
+            return 1;
+         }
+         std::printf("PASS [%s ds_store_b128 + ds_read_b128 + nir_opt_offsets]: offset:256 folded (kill-switch ok)\n",
+                     family_name);
+      }
+   }
    return 0;
 }
 

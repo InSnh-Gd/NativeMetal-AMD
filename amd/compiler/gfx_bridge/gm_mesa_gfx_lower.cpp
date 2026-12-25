@@ -653,6 +653,10 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    NIR_PASS(_, nir, ac_nir_lower_resinfo, rad_info->gfx_level);
    gm_mesa_resolve_descriptor_ops(nir);
 
+   if (gm_mesa_opt_env_enabled("GARNET_UNIFORM_ATOMICS", "GARNET_NO_UNIFORM_ATOMICS")) {
+      NIR_PASS(_, nir, ac_nir_optimize_uniform_atomics);
+   }
+
    nir_lower_subgroups_options subgroup_opts = {};
    subgroup_opts.subgroup_size = wave_size;
    subgroup_opts.ballot_bit_size = wave_size;
@@ -664,11 +668,76 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
 
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
    nir_lower_idiv_options idiv_opts = {};
    idiv_opts.allow_fp16 = true;
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+
+   /* Bounded loop unrolling on graphics/mesh/task/tile stages (conservative cap on FS/VS/TES/TCS
+    * to protect VGPR occupancy; 32 on Mesh/Task/Compute-tile). */
+   if (!nir->info.internal && nir->options && nir->options->max_unroll_iterations > 0 &&
+       gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL")) {
+      const bool is_mesh_task =
+          (nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK ||
+           nir->info.stage == MESA_SHADER_COMPUTE);
+      nir_shader_compiler_options unroll_opts = *nir->options;
+      if (!is_mesh_task && unroll_opts.max_unroll_iterations > 16u)
+         unroll_opts.max_unroll_iterations = 16u;
+      const nir_shader_compiler_options *saved_opts = nir->options;
+      nir->options = &unroll_opts;
+
+      nir_opt_peephole_select_options peephole_opts = {};
+      peephole_opts.limit = 8;
+      peephole_opts.indirect_load_ok = true;
+      peephole_opts.expensive_alu_ok = true;
+      peephole_opts.discard_ok = true;
+      bool loop_progress = true;
+      for (int iter = 0; loop_progress && iter < 6; ++iter) {
+         loop_progress = false;
+         NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+         NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
+         NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
+         NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
+         NIR_PASS(loop_progress, nir, nir_opt_algebraic);
+         NIR_PASS(loop_progress, nir, nir_opt_phi_to_bool);
+         NIR_PASS(loop_progress, nir, nir_opt_dead_cf);
+         NIR_PASS(loop_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+         NIR_PASS(loop_progress, nir, nir_opt_loop);
+         NIR_PASS(loop_progress, nir, nir_opt_cse);
+         NIR_PASS(loop_progress, nir, nir_opt_dce);
+         bool unrolled = false;
+         NIR_PASS(unrolled, nir, nir_opt_loop_unroll);
+         if (unrolled) {
+            loop_progress = true;
+            NIR_PASS(_, nir, nir_opt_remove_phis);
+            NIR_PASS(_, nir, nir_opt_dead_cf);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+      nir->options = saved_opts;
+      NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   }
+   if (!nir->info.internal && nir->info.ray_queries == 0u &&
+       gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM")) {
+      bool has_loop = false;
+      nir_foreach_function_impl (impl, nir) {
+         foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+            if (node->type == nir_cf_node_loop) {
+               has_loop = true;
+               break;
+            }
+         }
+         if (has_loop) break;
+      }
+      if (has_loop)
+         NIR_PASS(_, nir, nir_opt_gcm, false);
+   }
 
    const ac_nir_lower_intrinsics_to_args_options args_opts = {
        .gfx_level = rad_info->gfx_level,
@@ -701,9 +770,16 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
+   if (rad_info->gfx_level >= GFX12 &&
+       gm_mesa_opt_env_enabled("GARNET_LDS_B128", "GARNET_NO_LDS_B128")) {
+      NIR_PASS(_, nir, gm_mesa_coalesce_shared_b128_gfx12);
+   }
    ac_nir_lower_global_access(nir, rad_info->gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
 
+   const bool allow_opt_offsets =
+       gm_mesa_opt_env_enabled("GARNET_OPT_OFFSETS", "GARNET_NO_OPT_OFFSETS");
+   enum amd_gfx_level gfx_level = rad_info->gfx_level;
    auto run_algebraic = [&](nir_shader *s) {
       bool progress = true;
       for (int iter = 0; progress && iter < 16; ++iter) {
@@ -714,6 +790,18 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
          NIR_PASS(_, s, nir_opt_cse);
          NIR_PASS(progress, s, nir_opt_algebraic);
          NIR_PASS(progress, s, nir_lower_pack);
+      }
+      NIR_PASS(_, s, nir_opt_uadd_carry, 32 | 64);
+      if (allow_opt_offsets) {
+         const nir_opt_offsets_options offset_options = {
+             .uniform_max = 0,
+             .shared_max = UINT16_MAX,
+             .shared_atomic_max = UINT16_MAX,
+             .buffer_max = ~0u,
+             .allow_offset_wrap_cb = ac_nir_allow_offset_wrap_cb,
+             .cb_data = &gfx_level,
+         };
+         NIR_PASS(_, s, nir_opt_offsets, &offset_options);
       }
       bool late_progress = true;
       for (int iter = 0; late_progress && iter < 8; ++iter) {
@@ -731,12 +819,20 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    run_algebraic(nir);
 
    NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
-   enum amd_gfx_level gfx_level = rad_info->gfx_level;
    if (ac_nir_might_lower_bit_size(nir)) {
       nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &gfx_level);
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
       run_algebraic(nir);
+   }
+
+   if (gm_mesa_opt_env_enabled("GARNET_LATE_SMEM_FLAG", "GARNET_NO_LATE_SMEM_FLAG")) {
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -745,10 +841,12 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_cse);
 
-   nir_move_options sink_opts = static_cast<nir_move_options>(
-       nir_move_const_undef | nir_move_copies | nir_move_comparisons | nir_move_load_ubo |
-       nir_move_load_ssbo | nir_move_alu);
-   NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+   if (gm_mesa_opt_env_enabled("GARNET_OPT_SINK", "GARNET_NO_OPT_SINK")) {
+      nir_move_options sink_opts = static_cast<nir_move_options>(
+          nir_move_const_undef | nir_move_copies | nir_move_comparisons | nir_move_load_ubo |
+          nir_move_alu);
+      NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+   }
    nir_move_options move_opts = static_cast<nir_move_options>(
        nir_move_const_undef | nir_move_load_ubo | nir_move_comparisons | nir_move_copies |
        nir_dont_move_byte_word_vecs | nir_move_alu);

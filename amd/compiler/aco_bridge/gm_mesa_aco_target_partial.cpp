@@ -91,6 +91,28 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
       }
    }
 
+   bool allow_div_w32 =
+       gfx12_cs_divergent_wave32 && !nir->info.internal &&
+       gm_mesa_opt_env_enabled("GARNET_GFX12_CS_DIVERGENT_WAVE32",
+                               "GARNET_NO_DIVERGENT_WAVE32");
+   if (allow_div_w32) {
+      /* Preserve default Wave64 ABI when the shader issues indirect calls (s_swappc_b64)
+       * against Wave64 standalone callees unless Wave32 was explicitly requested. */
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type == nir_instr_type_call &&
+                   nir_instr_as_call(instr)->indirect_callee.ssa != nullptr) {
+                  allow_div_w32 = false;
+                  break;
+               }
+            }
+            if (!allow_div_w32) break;
+         }
+         if (!allow_div_w32) break;
+      }
+   }
+
    ac_nir_subgroup_size_options wave_opts = {};
    wave_opts.ac = &rad_info->compiler_info;
    wave_opts.cs_wave_size = 64;
@@ -98,7 +120,7 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
    wave_opts.ge_wave_size = 64;
    wave_opts.rt_wave_size = 32;
    wave_opts.default_subgroup_size = 64;
-   wave_opts.gfx12_cs_divergent_wave32 = gfx12_cs_divergent_wave32;
+   wave_opts.gfx12_cs_divergent_wave32 = allow_div_w32;
    wave_opts.gfx12_cs_private_stack_opt = gfx12_cs_private_stack_opt;
 
    return ac_nir_choose_subgroup_size(nir, &wave_opts);

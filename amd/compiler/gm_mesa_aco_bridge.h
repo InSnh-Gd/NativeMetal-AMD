@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -173,7 +174,7 @@ struct gm_gfx12_rt_lower_result {
 struct gm_aco_compute_compile_options {
    enum radeon_family family = CHIP_GFX1200;
    bool requires_simdgroup_32 = false;
-   bool gfx12_cs_divergent_wave32 = false;
+   bool gfx12_cs_divergent_wave32 = true; /* Kill-switch: GARNET_GFX12_CS_DIVERGENT_WAVE32=0 */
    bool gfx12_cs_private_stack_opt = true;
    bool partial_threadgroups = false;
    bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
@@ -247,6 +248,27 @@ unsigned gm_mesa_choose_compute_wave_size(nir_shader *nir,
  * synthetic cfg_pc variables.
  */
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
+
+/* Default-ON optimization toggle: returns false if pos_env=="0" or neg_env=="1". */
+inline bool gm_mesa_opt_env_enabled(const char *pos_env, const char *neg_env = nullptr) {
+   if (pos_env) {
+      if (const char *v = std::getenv(pos_env)) {
+         if (v[0] == '0' && v[1] == '\0')
+            return false;
+      }
+   }
+   if (neg_env) {
+      if (const char *v = std::getenv(neg_env)) {
+         if (v[0] == '1' && v[1] == '\0')
+            return false;
+      }
+   }
+   return true;
+}
+
+/* Re-merge 16-byte aligned non-volatile GFX12 load_shared/store_shared pairs (2x32) and
+ * quads (4x1x32) into 4x32 (ds_read_b128 / ds_store_b128) after mem access bit-size lowering. */
+bool gm_mesa_coalesce_shared_b128_gfx12(nir_shader *nir);
 
 /*
  * Unroll short loops that index private arrays, so that nir_lower_vars_to_scratch only moves the

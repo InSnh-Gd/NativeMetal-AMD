@@ -19,7 +19,9 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
 
    *out_args = gm_gfx12_compute_args{};
 
-   uint32_t hot_buf_mask = 0;
+   const bool compact_inline =
+       gm_mesa_opt_env_enabled("GARNET_COMPACT_INLINE_SLOTS", "GARNET_NO_COMPACT_INLINE_SLOTS");
+   uint32_t used_buf_mask = 0;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
    bool uses_tg_size = false;
@@ -31,8 +33,10 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
          return;
       if (desc_set == 0u && nir_src_is_const(nir_src_for_ssa(slot))) {
          const uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
-         if (s < kGmGfx12MaxInlineBuffers && enable_inline_buffers) {
-            hot_buf_mask |= (1u << s);
+         const uint32_t max_slot =
+             compact_inline ? gm::air::kGmStageTableSlot : kGmGfx12MaxInlineBuffers;
+         if (s < max_slot && enable_inline_buffers) {
+            used_buf_mask |= (1u << s);
             return;
          }
       }
@@ -127,15 +131,19 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
    /* s[2:3]: Tier-2 Global Resource Heap 48-bit GPU VA + packed 16-bit heap count */
    ac_add_arg(&out_args->ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out_args->tier2_heap_va);
 
-   /* s[4:15]: Up to 6 inline 64-bit buffer VAs for hot buffer slots 0..5 */
+   /* s[4:15]: Up to 6 inline 64-bit buffer VAs compacted from lowest used slots (0..30) */
    uint8_t n_inline = 0;
-   for (uint32_t s = 0; s < kGmGfx12MaxInlineBuffers; ++s) {
-      if ((hot_buf_mask & (1u << s)) != 0u) {
+   for (uint32_t s = 0; s < gm::air::kGmStageTableSlot; ++s) {
+      if ((used_buf_mask & (1u << s)) == 0u)
+         continue;
+      if (n_inline < kGmGfx12MaxInlineBuffers) {
          ac_add_arg(&out_args->ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR,
                     &out_args->inline_buffer_vas[n_inline]);
          out_args->inline_buffer_slots[n_inline] = static_cast<uint8_t>(s);
          out_args->inline_buffer_mask |= (1u << s);
          ++n_inline;
+      } else {
+         uses_stage_table = true;
       }
    }
    out_args->num_inline_buffers = n_inline;
@@ -381,7 +389,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
    };
 
    auto find_inline_buf_arg = [&](uint32_t slot, struct ac_arg &out_arg) -> bool {
-      if (slot >= kGmGfx12MaxInlineBuffers || (gargs->inline_buffer_mask & (1u << slot)) == 0u)
+      if (slot >= kStageTableSlot || (gargs->inline_buffer_mask & (1u << slot)) == 0u)
          return false;
       for (uint8_t i = 0; i < gargs->num_inline_buffers; ++i) {
          if (gargs->inline_buffer_slots[i] == slot && gargs->inline_buffer_vas[i].used) {

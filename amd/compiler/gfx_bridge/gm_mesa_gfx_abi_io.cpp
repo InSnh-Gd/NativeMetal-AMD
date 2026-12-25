@@ -33,6 +33,10 @@ scan_stage_resource_usage(const nir_shader *nir,
    out_hot_buf_mask = 0;
    out_uses_stage_table = false;
    out_uses_tier2_heap = false;
+   const bool compact_inline =
+       gm_mesa_opt_env_enabled("GARNET_COMPACT_INLINE_SLOTS", "GARNET_NO_COMPACT_INLINE_SLOTS");
+   uint32_t used_buf_mask = 0;
+   constexpr uint32_t kStageTableSlot = 31u;
 
    auto record_buf = [&](nir_def *handle) {
       uint32_t ds = 0;
@@ -41,8 +45,9 @@ scan_stage_resource_usage(const nir_shader *nir,
          return;
       if (ds == 0u && nir_src_is_const(nir_src_for_ssa(slot))) {
          const uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
-         if (s < max_inline_bufs && enable_inline_bufs) {
-            out_hot_buf_mask |= (1u << s);
+         const uint32_t max_slot = compact_inline ? kStageTableSlot : max_inline_bufs;
+         if (s < max_slot && enable_inline_bufs) {
+            used_buf_mask |= (1u << s);
             return;
          }
       }
@@ -108,6 +113,18 @@ scan_stage_resource_usage(const nir_shader *nir,
          }
       }
    }
+
+   uint32_t picked = 0u;
+   for (uint32_t s = 0u; s < kStageTableSlot; ++s) {
+      if ((used_buf_mask & (1u << s)) == 0u)
+         continue;
+      if (picked < max_inline_bufs) {
+         out_hot_buf_mask |= (1u << s);
+         ++picked;
+      } else {
+         out_uses_stage_table = true;
+      }
+   }
 }
 
 } // namespace
@@ -141,7 +158,7 @@ build_gfx12_vs_args(const nir_shader *vs_nir,
    ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ngg_state);
 
    uint8_t n_inline = 0;
-   for (uint32_t s = 0; s < kGmGfx12MaxVsInlineBuffers; ++s) {
+   for (uint32_t s = 0; s < 31u && n_inline < kGmGfx12MaxVsInlineBuffers; ++s) {
       if ((hot_buf_mask & (1u << s)) != 0u) {
          ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.inline_buffer_vas[n_inline]);
          out.inline_buffer_slots[n_inline] = static_cast<uint8_t>(s);
@@ -267,7 +284,7 @@ build_gfx12_fs_args(const nir_shader *fs_nir,
    ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.tier2_heap_va);
 
    uint8_t n_inline = 0;
-   for (uint32_t s = 0; s < kGmGfx12MaxFsInlineBuffers; ++s) {
+   for (uint32_t s = 0; s < 31u && n_inline < kGmGfx12MaxFsInlineBuffers; ++s) {
       if ((hot_buf_mask & (1u << s)) != 0u) {
          ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.inline_buffer_vas[n_inline]);
          out.inline_buffer_slots[n_inline] = static_cast<uint8_t>(s);

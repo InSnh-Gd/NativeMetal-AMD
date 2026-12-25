@@ -10,10 +10,13 @@ using namespace gm::aco_detail;
 namespace {
 
 bool
-extract_shared_addr_key(const nir_intrinsic_instr *intr, nir_def **out_root, int64_t *out_off)
+extract_shared_addr_key(const nir_intrinsic_instr *intr,
+                        unsigned addr_src_idx,
+                        nir_def **out_root,
+                        int64_t *out_off)
 {
    int64_t off = static_cast<int64_t>(nir_intrinsic_base(intr));
-   nir_def *cur = intr->src[0].ssa;
+   nir_def *cur = intr->src[addr_src_idx].ssa;
    for (int depth = 0; depth < 4 && cur; ++depth) {
       nir_instr *def_instr = nir_def_instr(cur);
       if (!def_instr)
@@ -69,69 +72,215 @@ instr_may_alias_shared_write(const nir_instr *instr)
    }
 }
 
-/* Mesa's ac_nir_lower_mem_access_bit_sizes() caps load_shared at 8 bytes (ds_read_b64).
- * On GFX12, 16-byte aligned non-volatile load_shared pairs can safely be re-merged into
- * 4x32 load_shared (ds_read_b128), halving LDS issue slots and +8 offset ALU ops. */
 bool
-gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
+instr_may_alias_shared_mem(const nir_instr *instr)
+{
+   if (instr_may_alias_shared_write(instr))
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_load_shared ||
+          intr->intrinsic == nir_intrinsic_load_shared2_amd;
+}
+
+bool
+nir_shader_has_loops(const nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            return true;
+         if (node->type == nir_cf_node_if) {
+            /* Shallow check for nested loops inside top-level ifs. */
+            std::vector<nir_cf_node *> stack;
+            stack.push_back(node);
+            while (!stack.empty()) {
+               nir_cf_node *cur = stack.back();
+               stack.pop_back();
+               if (cur->type == nir_cf_node_loop)
+                  return true;
+               if (cur->type == nir_cf_node_if) {
+                  nir_if *nif = nir_cf_node_as_if(cur);
+                  foreach_list_typed (nir_cf_node, c, node, &nif->then_list) stack.push_back(c);
+                  foreach_list_typed (nir_cf_node, c, node, &nif->else_list) stack.push_back(c);
+               }
+            }
+         }
+      }
+   }
+   return false;
+}
+
+} // namespace
+
+/* Mesa's ac_nir_lower_mem_access_bit_sizes() caps load/store_shared at 8 bytes (ds_read/write_b64).
+ * On GFX12, 16-byte aligned non-volatile load_shared/store_shared pairs (2x32) and contiguous
+ * scalar quads (4x1x32) can safely be re-merged into 4x32 (ds_read_b128 / ds_store_b128). */
+bool
+gm_mesa_coalesce_shared_b128_gfx12(nir_shader *nir)
 {
    bool progress = false;
+   auto is_aligned_16 = [](const nir_intrinsic_instr *intr) -> bool {
+      const unsigned amul = nir_intrinsic_align_mul(intr);
+      const unsigned aoff = nir_intrinsic_align_offset(intr);
+      const unsigned combined = amul ? nir_combined_align(amul, aoff) : 4u;
+      return combined >= 16u && nir_intrinsic_base(intr) <= UINT16_MAX;
+   };
+
    nir_foreach_function_impl (impl, nir) {
       bool impl_progress = false;
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block (block, impl) {
-         struct PendingLoad {
+         struct PendingEntry {
             nir_intrinsic_instr *intr;
             nir_def *root;
             int64_t off;
             unsigned access;
+            unsigned comps;
          };
-         std::vector<PendingLoad> pending;
-         std::vector<std::pair<nir_intrinsic_instr *, nir_intrinsic_instr *>> pairs;
+         std::vector<PendingEntry> pending_loads;
+         std::vector<std::vector<nir_intrinsic_instr *>> load_groups;
+         std::vector<PendingEntry> pending_stores;
+         std::vector<std::vector<nir_intrinsic_instr *>> store_groups;
 
          nir_foreach_instr (instr, block) {
             if (instr_may_alias_shared_write(instr)) {
-               pending.clear();
+               pending_loads.clear();
+            }
+            if (instr->type != nir_instr_type_intrinsic) {
+               if (instr->type == nir_instr_type_call)
+                  pending_stores.clear();
                continue;
             }
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_shared)
-               continue;
-            if (intr->def.num_components != 2 || intr->def.bit_size != 32)
-               continue;
-            const unsigned access = nir_intrinsic_access(intr);
-            if (access & ACCESS_VOLATILE)
-               continue;
 
-            nir_def *root = nullptr;
-            int64_t off = 0;
-            extract_shared_addr_key(intr, &root, &off);
-
-            bool matched = false;
-            for (size_t i = 0; i < pending.size(); ++i) {
-               const PendingLoad &p = pending[i];
-               if (p.root != root || p.access != access)
+            if (intr->intrinsic == nir_intrinsic_load_shared) {
+               pending_stores.clear();
+               const unsigned nc = intr->def.num_components;
+               const unsigned access = nir_intrinsic_access(intr);
+               if ((nc != 1u && nc != 2u) || intr->def.bit_size != 32u || (access & ACCESS_VOLATILE))
                   continue;
-               if (off == p.off + 8) {
-                  const unsigned amul = nir_intrinsic_align_mul(p.intr);
-                  const unsigned aoff = nir_intrinsic_align_offset(p.intr);
-                  const unsigned combined = amul ? nir_combined_align(amul, aoff) : 4u;
-                  if (combined >= 16u && nir_intrinsic_base(p.intr) <= UINT16_MAX) {
-                     pairs.emplace_back(p.intr, intr);
-                     pending.erase(pending.begin() + static_cast<ptrdiff_t>(i));
+
+               nir_def *root = nullptr;
+               int64_t off = 0;
+               extract_shared_addr_key(intr, 0u, &root, &off);
+
+               bool matched = false;
+               if (nc == 2u) {
+                  for (size_t i = 0; i < pending_loads.size(); ++i) {
+                     const PendingEntry &p = pending_loads[i];
+                     if (p.comps == 2u && p.root == root && p.access == access &&
+                         off == p.off + 8 && is_aligned_16(p.intr)) {
+                        load_groups.push_back({p.intr, intr});
+                        pending_loads.erase(pending_loads.begin() + static_cast<ptrdiff_t>(i));
+                        matched = true;
+                        break;
+                     }
+                  }
+               } else {
+                  /* Match 4 contiguous scalar 1x32 loads: off-12 (16B aligned), off-8, off-4, off. */
+                  size_t idx0 = SIZE_MAX, idx1 = SIZE_MAX, idx2 = SIZE_MAX;
+                  for (size_t i = 0; i < pending_loads.size(); ++i) {
+                     const PendingEntry &p = pending_loads[i];
+                     if (p.comps != 1u || p.root != root || p.access != access)
+                        continue;
+                     if (p.off == off - 12 && is_aligned_16(p.intr)) idx0 = i;
+                     else if (p.off == off - 8) idx1 = i;
+                     else if (p.off == off - 4) idx2 = i;
+                  }
+                  if (idx0 != SIZE_MAX && idx1 != SIZE_MAX && idx2 != SIZE_MAX &&
+                      idx0 < idx1 && idx1 < idx2) {
+                     load_groups.push_back(
+                         {pending_loads[idx0].intr, pending_loads[idx1].intr, pending_loads[idx2].intr, intr});
+                     size_t rm[3] = {idx2, idx1, idx0};
+                     for (size_t r : rm)
+                        pending_loads.erase(pending_loads.begin() + static_cast<ptrdiff_t>(r));
                      matched = true;
+                  }
+               }
+               if (!matched)
+                  pending_loads.push_back({intr, root, off, access, nc});
+               continue;
+            }
+
+            if (intr->intrinsic == nir_intrinsic_store_shared) {
+               const unsigned nc = intr->src[0].ssa->num_components;
+               const unsigned bs = intr->src[0].ssa->bit_size;
+               const unsigned wm = nir_intrinsic_write_mask(intr);
+               const unsigned access = nir_intrinsic_access(intr);
+               const bool valid_shape =
+                   bs == 32u && !(access & ACCESS_VOLATILE) &&
+                   ((nc == 2u && wm == 0x3u) || (nc == 1u && wm == 0x1u));
+               if (!valid_shape) {
+                  pending_stores.clear();
+                  continue;
+               }
+               nir_def *root = nullptr;
+               int64_t off = 0;
+               extract_shared_addr_key(intr, 1u, &root, &off);
+               const int64_t sz = static_cast<int64_t>(nc * 4u);
+
+               /* Flush pending stores if this store could alias an existing pending range. */
+               bool overlaps = false;
+               for (const auto &p : pending_stores) {
+                  if (p.root != root) {
+                     overlaps = true;
+                     break;
+                  }
+                  const int64_t psz = static_cast<int64_t>(p.comps * 4u);
+                  if (off < p.off + psz && p.off < off + sz) {
+                     overlaps = true;
                      break;
                   }
                }
+               if (overlaps)
+                  pending_stores.clear();
+
+               bool matched = false;
+               if (nc == 2u) {
+                  for (size_t i = 0; i < pending_stores.size(); ++i) {
+                     const PendingEntry &p = pending_stores[i];
+                     if (p.comps == 2u && p.root == root && p.access == access &&
+                         off == p.off + 8 && is_aligned_16(p.intr)) {
+                        store_groups.push_back({p.intr, intr});
+                        pending_stores.erase(pending_stores.begin() + static_cast<ptrdiff_t>(i));
+                        matched = true;
+                        break;
+                     }
+                  }
+               } else {
+                  size_t idx0 = SIZE_MAX, idx1 = SIZE_MAX, idx2 = SIZE_MAX;
+                  for (size_t i = 0; i < pending_stores.size(); ++i) {
+                     const PendingEntry &p = pending_stores[i];
+                     if (p.comps != 1u || p.root != root || p.access != access)
+                        continue;
+                     if (p.off == off - 12 && is_aligned_16(p.intr)) idx0 = i;
+                     else if (p.off == off - 8) idx1 = i;
+                     else if (p.off == off - 4) idx2 = i;
+                  }
+                  if (idx0 != SIZE_MAX && idx1 != SIZE_MAX && idx2 != SIZE_MAX &&
+                      idx0 < idx1 && idx1 < idx2) {
+                     store_groups.push_back(
+                         {pending_stores[idx0].intr, pending_stores[idx1].intr, pending_stores[idx2].intr, intr});
+                     size_t rm[3] = {idx2, idx1, idx0};
+                     for (size_t r : rm)
+                        pending_stores.erase(pending_stores.begin() + static_cast<ptrdiff_t>(r));
+                     matched = true;
+                  }
+               }
+               if (!matched)
+                  pending_stores.push_back({intr, root, off, access, nc});
+               continue;
             }
-            if (!matched) {
-               pending.push_back({intr, root, off, access});
+
+            if (instr_may_alias_shared_mem(instr)) {
+               pending_stores.clear();
             }
          }
 
-         for (auto &[lo, hi] : pairs) {
+         for (auto &grp : load_groups) {
+            nir_intrinsic_instr *lo = grp[0];
             b.cursor = nir_before_instr(&lo->instr);
             nir_def *v4 = nir_load_shared(&b, 4, 32, lo->src[0].ssa,
                                           .base = nir_intrinsic_base(lo),
@@ -139,10 +288,41 @@ gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
                                           .align_offset = nir_intrinsic_align_offset(lo),
                                           .access = static_cast<enum gl_access_qualifier>(
                                               nir_intrinsic_access(lo)));
-            nir_def_rewrite_uses(&lo->def, nir_channels(&b, v4, 0x3));
-            nir_def_rewrite_uses(&hi->def, nir_channels(&b, v4, 0xC));
-            nir_instr_remove(&hi->instr);
-            nir_instr_remove(&lo->instr);
+            if (grp.size() == 2u) {
+               nir_def_rewrite_uses(&grp[0]->def, nir_channels(&b, v4, 0x3));
+               nir_def_rewrite_uses(&grp[1]->def, nir_channels(&b, v4, 0xC));
+            } else {
+               for (unsigned c = 0u; c < 4u; ++c)
+                  nir_def_rewrite_uses(&grp[c]->def, nir_channel(&b, v4, c));
+            }
+            for (auto it = grp.rbegin(); it != grp.rend(); ++it)
+               nir_instr_remove(&(*it)->instr);
+            impl_progress = true;
+         }
+
+         for (auto &grp : store_groups) {
+            nir_intrinsic_instr *lo = grp[0];
+            nir_intrinsic_instr *last = grp.back();
+            b.cursor = nir_before_instr(&last->instr);
+            nir_def *packed = nullptr;
+            if (grp.size() == 2u) {
+               nir_def *v0 = grp[0]->src[0].ssa;
+               nir_def *v1 = grp[1]->src[0].ssa;
+               packed = nir_vec4(&b, nir_channel(&b, v0, 0), nir_channel(&b, v0, 1),
+                                 nir_channel(&b, v1, 0), nir_channel(&b, v1, 1));
+            } else {
+               packed = nir_vec4(&b, grp[0]->src[0].ssa, grp[1]->src[0].ssa,
+                                 grp[2]->src[0].ssa, grp[3]->src[0].ssa);
+            }
+            nir_store_shared(&b, packed, lo->src[1].ssa,
+                             .base = nir_intrinsic_base(lo),
+                             .write_mask = 0xF,
+                             .align_mul = nir_intrinsic_align_mul(lo),
+                             .align_offset = nir_intrinsic_align_offset(lo),
+                             .access = static_cast<enum gl_access_qualifier>(
+                                 nir_intrinsic_access(lo)));
+            for (auto it = grp.rbegin(); it != grp.rend(); ++it)
+               nir_instr_remove(&(*it)->instr);
             impl_progress = true;
          }
       }
@@ -153,6 +333,8 @@ gm_mesa_coalesce_shared_loads_b128_gfx12(nir_shader *nir)
    }
    return progress;
 }
+
+namespace {
 
 /* An ICB command's stage table holds buffer VAs, dispatch sizes and, for kernels that
  * read them, texture and sampler descriptors. It does not hold buffer lengths. */
@@ -513,6 +695,12 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    gm_mesa_resolve_descriptor_ops(nir);
 
+   const bool allow_uniform_atomics =
+       gm_mesa_opt_env_enabled("GARNET_UNIFORM_ATOMICS", "GARNET_NO_UNIFORM_ATOMICS");
+   if (allow_uniform_atomics) {
+      NIR_PASS(_, nir, ac_nir_optimize_uniform_atomics);
+   }
+
    nir_lower_subgroups_options subgroup_opts = {};
    subgroup_opts.subgroup_size = wave_size;
    subgroup_opts.ballot_bit_size = wave_size;
@@ -541,9 +729,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
     * load/store vectorization, and GFX12 ds_read_b128 coalescing.
     * Skip hand-tuned internal meta shaders (which manage their own VGPR/unroll budgets).
     * Triage kill-switch: GARNET_NO_LOOP_UNROLL=1 disables loop unrolling. */
-   const char *no_unroll_env = std::getenv("GARNET_NO_LOOP_UNROLL");
    const bool allow_loop_unroll =
-       !nir->info.internal && !(no_unroll_env && std::strcmp(no_unroll_env, "1") == 0);
+       !nir->info.internal &&
+       gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL");
    if (allow_loop_unroll && nir->options && nir->options->max_unroll_iterations > 0) {
       nir_opt_peephole_select_options peephole_opts = {};
       peephole_opts.limit = 8;
@@ -577,6 +765,11 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          }
       }
       NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   }
+   if (!nir->info.internal && nir->info.ray_queries == 0u &&
+       gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM") &&
+       nir_shader_has_loops(nir)) {
+      NIR_PASS(_, nir, nir_opt_gcm, false);
    }
 
    /* Promote typed nir_var_mem_shared arrays to subgroup shuffles (DPP row_share) when
@@ -681,6 +874,14 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, nullptr);
+      if (allow_uniform_atomics) {
+         bool ua_shared = false;
+         NIR_PASS(ua_shared, nir, ac_nir_optimize_uniform_atomics);
+         if (ua_shared) {
+            NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
+            NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+         }
+      }
    }
 
    if (opts.dynamic_workgroup_size && opts.stage_table_va_arg.used) {
@@ -726,12 +927,16 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
-   if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128) {
-      NIR_PASS(_, nir, gm_mesa_coalesce_shared_loads_b128_gfx12);
+   if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128 &&
+       gm_mesa_opt_env_enabled("GARNET_LDS_B128", "GARNET_NO_LDS_B128")) {
+      NIR_PASS(_, nir, gm_mesa_coalesce_shared_b128_gfx12);
    }
    ac_nir_lower_global_access(nir, rad_info->gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
 
+   const bool allow_opt_offsets =
+       gm_mesa_opt_env_enabled("GARNET_OPT_OFFSETS", "GARNET_NO_OPT_OFFSETS");
+   enum amd_gfx_level gfx_level = rad_info->gfx_level;
    auto run_algebraic_opt = [&](nir_shader *s) {
       bool progress = true;
       for (int iter = 0; progress && iter < 16; ++iter) {
@@ -742,6 +947,18 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          NIR_PASS(_, s, nir_opt_cse);
          NIR_PASS(progress, s, nir_opt_algebraic);
          NIR_PASS(progress, s, nir_lower_pack);
+      }
+      NIR_PASS(_, s, nir_opt_uadd_carry, 32 | 64);
+      if (allow_opt_offsets) {
+         const nir_opt_offsets_options offset_options = {
+             .uniform_max = 0,
+             .shared_max = UINT16_MAX,
+             .shared_atomic_max = UINT16_MAX,
+             .buffer_max = ~0u,
+             .allow_offset_wrap_cb = ac_nir_allow_offset_wrap_cb,
+             .cb_data = &gfx_level,
+         };
+         NIR_PASS(_, s, nir_opt_offsets, &offset_options);
       }
       bool late_progress = true;
       for (int iter = 0; late_progress && iter < 8; ++iter) {
@@ -759,12 +976,20 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    run_algebraic_opt(nir);
 
    NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
-   enum amd_gfx_level gfx_level = rad_info->gfx_level;
    if (ac_nir_might_lower_bit_size(nir)) {
       nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &gfx_level);
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
       run_algebraic_opt(nir);
+   }
+
+   if (gm_mesa_opt_env_enabled("GARNET_LATE_SMEM_FLAG", "GARNET_NO_LATE_SMEM_FLAG")) {
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -773,10 +998,12 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_cse);
 
-   nir_move_options sink_opts = static_cast<nir_move_options>(
-       nir_move_const_undef | nir_move_copies | nir_move_comparisons | nir_move_load_ubo |
-       nir_move_load_ssbo | nir_move_alu);
-   NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+   if (gm_mesa_opt_env_enabled("GARNET_OPT_SINK", "GARNET_NO_OPT_SINK")) {
+      nir_move_options sink_opts = static_cast<nir_move_options>(
+          nir_move_const_undef | nir_move_copies | nir_move_comparisons | nir_move_load_ubo |
+          nir_move_alu);
+      NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+   }
    nir_move_options move_opts = static_cast<nir_move_options>(
        nir_move_const_undef | nir_move_load_ubo | nir_move_comparisons | nir_move_copies |
        nir_dont_move_byte_word_vecs | nir_move_alu);
