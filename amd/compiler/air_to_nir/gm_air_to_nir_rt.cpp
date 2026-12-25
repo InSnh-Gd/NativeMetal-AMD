@@ -779,6 +779,71 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         return true;
     }
 
+    // Helper: encode Apple AIR intersection_params operands into GFX12/NIR ray_flags bitmask.
+    // Layout verified against macOS 26 <metal_raytracing>:
+    //   p_base + 0: i32 winding (0=cw, 1=ccw)
+    //   p_base + 1: i32 tri_cull (0=none, 1=front, 2=back)
+    //   p_base + 2: i32 geom_cull (0=none, 1=tri, 2=bbox)
+    //   p_base + 3: i32 opacity_cull (0=none, 1=opaque, 2=non_opaque)
+    //   p_base + 4: i32 forced_opacity (0=none, 1=opaque, 2=non_opaque)
+    //   p_base + 5: i32 geom_type (bit0=tri, bit1=bbox, bit2=curve)
+    //   p_base + 6..8: curve_basis, curve_type, curve_cp_count
+    //   if has_instancing: p_base + 9 = assume_identity_transforms, p_base + 10 = accept_any
+    //   else:              p_base + 9 = accept_any
+    auto encode_air_intersection_params = [&](size_t p_base, bool has_instancing,
+                                              nir_def **out_is_ccw) -> nir_def * {
+        const size_t accept_idx = p_base + (has_instancing ? 10u : 9u);
+        if (accept_idx >= args.size()) {
+            if (out_is_ccw) *out_is_ccw = nir_imm_false(&b_);
+            return nir_imm_int(&b_, 0);
+        }
+        auto u32_arg = [&](size_t idx) -> nir_def * {
+            return (idx < args.size() && args[idx].ssa) ? as_u32(args[idx].ssa) : nir_imm_int(&b_, 0);
+        };
+        nir_def *winding = u32_arg(p_base + 0u);
+        nir_def *tri_cull = u32_arg(p_base + 1u);
+        nir_def *geom_cull = u32_arg(p_base + 2u);
+        nir_def *opacity_cull = u32_arg(p_base + 3u);
+        nir_def *forced_opacity = u32_arg(p_base + 4u);
+        nir_def *geom_type = u32_arg(p_base + 5u);
+        nir_def *accept_any = args[accept_idx].ssa
+                                  ? nir_ine_imm(&b_, as_u32(args[accept_idx].ssa), 0)
+                                  : nir_imm_false(&b_);
+
+        uint64_t gtype_const = 0;
+        if (eval_const_u64(geom_type, gtype_const)) {
+            if (gtype_const & 1u) meta_.rt_uses_triangle = true;
+            if (gtype_const & 2u) meta_.rt_uses_bounding_box = true;
+            if (gtype_const & 4u) meta_.rt_uses_curve = true;
+        }
+
+        nir_def *is_ccw = nir_ieq_imm(&b_, winding, 1);
+        if (out_is_ccw) *out_is_ccw = is_ccw;
+
+        nir_def *flags = nir_imm_int(&b_, 0);
+        auto add_flag = [&](nir_def *cond, uint32_t bit) {
+            flags = nir_bcsel(&b_, cond, nir_ior_imm(&b_, flags, static_cast<int>(bit)), flags);
+        };
+        add_flag(nir_ieq_imm(&b_, forced_opacity, 1), 1u << 0);  /* kRayFlagForceOpaque */
+        add_flag(nir_ieq_imm(&b_, forced_opacity, 2), 1u << 1);  /* kRayFlagForceNotOpaque */
+        add_flag(accept_any, 1u << 2);                           /* kRayFlagTerminateOnFirstHit */
+        nir_def *cull_back = nir_bcsel(&b_, is_ccw, nir_ieq_imm(&b_, tri_cull, 1),
+                                       nir_ieq_imm(&b_, tri_cull, 2));
+        nir_def *cull_front = nir_bcsel(&b_, is_ccw, nir_ieq_imm(&b_, tri_cull, 2),
+                                        nir_ieq_imm(&b_, tri_cull, 1));
+        add_flag(cull_back, 1u << 4);                            /* kRayFlagCullBack */
+        add_flag(cull_front, 1u << 5);                           /* kRayFlagCullFront */
+        add_flag(nir_ieq_imm(&b_, opacity_cull, 1), 1u << 6);    /* kRayFlagCullOpaque */
+        add_flag(nir_ieq_imm(&b_, opacity_cull, 2), 1u << 7);    /* kRayFlagCullNoOpaque */
+        nir_def *skip_tri = nir_ior(&b_, nir_ieq_imm(&b_, geom_cull, 1),
+                                    nir_ieq_imm(&b_, nir_iand_imm(&b_, geom_type, 1), 0));
+        nir_def *skip_aabb = nir_ior(&b_, nir_ieq_imm(&b_, geom_cull, 2),
+                                     nir_ieq_imm(&b_, nir_iand_imm(&b_, geom_type, 6), 0));
+        add_flag(skip_tri, 1u << 8);                             /* kRayFlagSkipTriangles */
+        add_flag(skip_aabb, 1u << 9);                            /* kRayFlagSkipAabbs */
+        return flags;
+    };
+
     // 5a. Apple real AIR one-shot intersector: @air.intersect.<tags>(origin, dir, tmin, tmax, as, mask, ift, ...)
     if (starts_with(op, "air.intersect.")) {
         if (args.size() < 6) {
@@ -787,12 +852,32 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         const bool is_bbox = contains(op, "bounding_box") || contains(op, "aabb");
         const bool is_curve = contains(op, "curve");
         const bool is_motion = contains(op, "motion");
-        const bool has_instancing = contains(op, "instancing");
+        const bool has_multi_level = contains(op, "multi_level_instancing") || contains(op, "multi_level");
+        const bool has_single_instancing = !has_multi_level && contains(op, "instancing");
         const bool has_tri_data = contains(op, "triangle_data");
         if (is_bbox) meta_.rt_uses_bounding_box = true;
         else if (is_curve) meta_.rt_uses_curve = true;
         else meta_.rt_uses_triangle = true;
         if (is_motion) meta_.rt_uses_motion = true;
+
+        uint32_t mlas_max_levels = 1u;
+        if (has_multi_level) {
+            mlas_max_levels = 2u;
+            if (args.size() >= 10u && args[9].ssa) {
+                uint64_t lv = 0;
+                if (eval_const_u64(args[9].ssa, lv) && lv >= 1u) {
+                    mlas_max_levels = static_cast<uint32_t>(lv);
+                }
+            }
+            if (mlas_max_levels > kGmNativeRtMaxMlasDepth) {
+                return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                            name + ": max_levels " + std::to_string(mlas_max_levels) +
+                                " exceeds GFX12 MLAS limit (" +
+                                std::to_string(kGmNativeRtMaxMlasDepth) + ")");
+            }
+            meta_.rt_uses_multi_level = true;
+            meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, std::max(2u, mlas_max_levels));
+        }
 
         nir_def *origin = args[0].ssa;
         nir_def *dir = args[1].ssa;
@@ -810,7 +895,13 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         if (dir->num_components > 3u) dir = nir_trim_vector(&b_, dir, 3);
 
         nir_def *cull_mask = nir_iand_imm(&b_, as_u32(mask_raw), 0xFF);
+        nir_def *is_ccw = nir_imm_false(&b_);
         nir_def *ray_flags = nir_imm_int(&b_, 0);
+        if (has_multi_level && args.size() >= 23u) {
+            ray_flags = encode_air_intersection_params(12u, true, &is_ccw);
+        } else if (has_single_instancing && args.size() >= 20u) {
+            ray_flags = encode_air_intersection_params(9u, true, &is_ccw);
+        }
 
         PointerRef rq_ref = make_new_rq("air_intersect");
         nir_deref_instr *rq = nir_build_deref_var(&b_, rq_ref.rq_var);
@@ -842,14 +933,49 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                                        .ray_query_value = nir_ray_query_value_intersection_primitive_index);
         nir_def *geom_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
                                        .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-        nir_def *inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
-                                       .ray_query_value = nir_ray_query_value_intersection_instance_id);
-        nir_def *user_inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
-                                            .ray_query_value = nir_ray_query_value_intersection_instance_custom_index);
         nir_def *bary = nir_rq_load(&b_, 2, 32, &rq->def, .committed = true,
                                     .ray_query_value = nir_ray_query_value_intersection_barycentrics);
         nir_def *front_face = nir_rq_load(&b_, 1, 1, &rq->def, .committed = true,
                                           .ray_query_value = nir_ray_query_value_intersection_front_face);
+        front_face = nir_ixor(&b_, front_face, is_ccw);
+
+        nir_def *inst_id = nullptr;
+        nir_def *user_inst_id = nullptr;
+        nir_def *inst_level = nullptr;
+        if (has_multi_level) {
+            inst_level = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_instance_level);
+            /* Populate out_instance_ids (arg 10) and out_user_instance_ids (arg 11) per level. */
+            auto write_level_ids = [&](size_t dst_idx, nir_ray_query_value qv) -> bool {
+                if (dst_idx >= args.size()) return true;
+                const AirVal &dst = args[dst_idx];
+                if (!dst.is_ptr || dst.ptr.kind == PtrKind::Invalid || dst.ptr.is_null_or_dead_const)
+                    return true;
+                const uint32_t out_slots = (mlas_max_levels > 1u) ? (mlas_max_levels - 1u) : 1u;
+                nir_if *if_hit = nir_push_if(&b_, nir_ine_imm(&b_, htype, 0));
+                for (uint32_t lv = 0u; lv < out_slots; ++lv) {
+                    nir_if *if_lv = nir_push_if(&b_, nir_ult(&b_, nir_imm_int(&b_, static_cast<int>(lv)), inst_level));
+                    PointerRef ep = dst.ptr;
+                    nir_def *base_off = ep.byte_offset ? as_u32(ep.byte_offset) : nir_imm_int(&b_, 0);
+                    ep.byte_offset = nir_iadd_imm(&b_, base_off, static_cast<int>(lv * 4u));
+                    AirVal elem{};
+                    elem.ssa = nir_rq_load_at_level_amdx(
+                        &b_, 1, 32, &rq->def, nir_imm_int(&b_, static_cast<int>(lv)),
+                        .committed = true, .ray_query_value = qv);
+                    if (!lower_store(ep, elem, 4u)) return false;
+                    nir_pop_if(&b_, if_lv);
+                }
+                nir_pop_if(&b_, if_hit);
+                return true;
+            };
+            if (!write_level_ids(10u, nir_ray_query_value_intersection_instance_id)) return false;
+            if (!write_level_ids(11u, nir_ray_query_value_intersection_instance_custom_index)) return false;
+        } else if (has_single_instancing) {
+            inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                  .ray_query_value = nir_ray_query_value_intersection_instance_id);
+            user_inst_id = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                       .ray_query_value = nir_ray_query_value_intersection_instance_custom_index);
+        }
 
         if (inst.type_id < cur_mod_->types.size() &&
             cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
@@ -859,7 +985,8 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             out.agg.resize(st.fields.size());
             // Apple AIR intersection_result struct layout:
             //   { i32 type, float distance, i32 primitive_id, i32 geometry_id,
-            //     [ptr primitive_data], [i32 instance_id, i32 user_instance_id],
+            //     [ptr primitive_data],
+            //     [i8 instance_count (multi_level) OR i32 instance_id, i32 user_instance_id (instancing)],
             //     [<2 x float> barycentrics, i1 front_facing] }
             size_t fi = 0;
             auto set_ssa = [&](size_t idx, nir_def *v) {
@@ -880,7 +1007,12 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                 out.agg[fi].ptr.byte_offset = nir_imm_int(&b_, 0);
                 ++fi;
             }
-            if (has_instancing) {
+            if (has_multi_level) {
+                if (fi < st.fields.size()) {
+                    set_ssa(fi, cast_sysval_to_type(inst_level, st.fields[fi]));
+                    ++fi;
+                }
+            } else if (has_single_instancing) {
                 if (fi < st.fields.size()) set_ssa(fi++, inst_id);
                 if (fi < st.fields.size()) set_ssa(fi++, user_inst_id);
             }

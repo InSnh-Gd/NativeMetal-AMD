@@ -257,6 +257,8 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_ift_remap_bad = find_entry(*mod, "rt_ift_remap_bad_slot");
     const AirEntryPointMeta *ep_curve_sc = find_entry(*mod, "rt_curve_sidecar_ift");
     const AirEntryPointMeta *ep_motion_sc = find_entry(*mod, "rt_motion_sidecar_query");
+    const AirEntryPointMeta *ep_mlas3 = find_entry(*mod, "rt_air_intersect_mlas3");
+    const AirEntryPointMeta *ep_mlas4_bad = find_entry(*mod, "rt_air_intersect_mlas4_bad");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -266,6 +268,9 @@ int main(int argc, char **argv) {
     check(ep_mlas && ep_mlas->uses_rt && ep_mlas->rt_uses_multi_level &&
               ep_mlas->rt_max_instancing_levels == 3u,
           "metadata: rt_mlas_multi_level_query MLAS depth=3");
+    check(ep_mlas3 && ep_mlas3->uses_rt && ep_mlas3->rt_uses_multi_level &&
+              ep_mlas3->rt_max_instancing_levels == 3u,
+          "metadata: rt_air_intersect_mlas3 detects multi_level_instancing max_levels=3");
     check(ep_ift && ep_ift->uses_rt && ep_ift->rt_uses_ift, "metadata: rt_ift_dispatch uses_ift");
     check(ep_vft && ep_vft->rt_uses_vft, "metadata: rt_vft_dispatch uses_vft");
 
@@ -378,6 +383,63 @@ int main(int argc, char **argv) {
                       !has_insn(res.disasm, "ds_bvh_stack"),
                   (std::string(fam_tag) + ": MLAS NEVER emits HW LDS ds_bvh_stack").c_str());
             ralloc_free(nout.nir);
+        }
+
+        /* 4b. Real Apple AIR @air.intersect.multi_level_instancing (max_levels<3>) + depth guard + >3 fail-closed */
+        if (ep_mlas3 && ep_mlas4_bad) {
+            GmAirLoweringOptions lopts;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_mlas3, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                      nout.meta.rt_uses_multi_level && nout.meta.rt_mlas_levels == 3u,
+                  (std::string(fam_tag) + ": air.intersect.multi_level_instancing sets rt_uses_multi_level + levels=3").c_str(),
+                  nout.error_detail);
+            if (nout.nir) {
+                /* Verify MLAS traversal emits explicit clvl >= 3 guard before descending */
+                gm_gfx12_rt_lower_options ropts;
+                ropts.allow_multi_level = nout.meta.rt_uses_multi_level;
+                ropts.max_mlas_levels = nout.meta.rt_mlas_levels;
+                gm_gfx12_rt_lower_result rres;
+                check(gm_mesa_lower_ray_queries_gfx12(nout.nir, &rad_info, ropts, &rres) &&
+                          rres.lowered_ray_queries && rres.used_sw_mlas_stack && !rres.used_hw_lds_stack,
+                      (std::string(fam_tag) + ": MLAS lower_ray_queries succeeds with SW stack").c_str(),
+                      rres.error);
+                bool saw_depth_guard = false;
+                nir_foreach_function_impl (impl, nout.nir) {
+                    nir_foreach_block (blk, impl) {
+                        nir_foreach_instr (instr, blk) {
+                            if (instr->type != nir_instr_type_alu) continue;
+                            auto *alu = nir_instr_as_alu(instr);
+                            if (alu->op == nir_op_uge &&
+                                nir_src_is_const(alu->src[1].src) &&
+                                nir_src_as_uint(alu->src[1].src) == kGmNativeRtMaxMlasDepth) {
+                                saw_depth_guard = true;
+                            }
+                        }
+                    }
+                }
+                check(saw_depth_guard,
+                      (std::string(fam_tag) + ": MLAS traversal emits clvl >= 3 depth-overflow guard").c_str());
+                ralloc_free(nout.nir);
+
+                /* Full compile via gm_mesa_compile_compute_nir_gfx12 */
+                GmAirNirOutput nout2 = lower_air_to_nir(copts, *mod, *ep_mlas3, lopts);
+                gm_aco_compute_compile_options aopts;
+                aopts.family = fam;
+                aopts.rt_opts.allow_multi_level = nout2.meta.rt_uses_multi_level;
+                aopts.rt_opts.max_mlas_levels = nout2.meta.rt_mlas_levels;
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout2.nir, &rad_info, aopts);
+                check(res.ok && res.rt.used_sw_mlas_stack && !res.rt.used_hw_lds_stack &&
+                          has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(res.disasm, "ds_bvh_stack"),
+                      (std::string(fam_tag) + ": air.intersect.multi_level_instancing compiles cleanly to GFX12 ACO").c_str(),
+                      res.error);
+                ralloc_free(nout2.nir);
+            }
+
+            GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_mlas4_bad, lopts);
+            check(bad_out.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bad_out.nir,
+                  (std::string(fam_tag) + ": fail-closed reject air.intersect.multi_level_instancing max_levels=4").c_str(),
+                  bad_out.error_detail);
         }
 
         /* 5a. Dual-Strategy IFT: Small table (2 <= GM_NATIVE_RT_IFT_INLINE_MAX) -> inline switch, zero s_swappc_b64 */

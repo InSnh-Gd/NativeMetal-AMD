@@ -144,7 +144,22 @@ void function_scan_rt_ops(const AirModule &mod,
                         cn.find("multi_level") != std::string::npos ||
                         cn.find("mlas") != std::string::npos) {
                         ep.rt_uses_multi_level = true;
-                        if (ep.rt_max_instancing_levels < 2u) ep.rt_max_instancing_levels = 2u;
+                        uint32_t lv = 2u;
+                        auto try_read_lv = [&](size_t op_idx) {
+                            if (op_idx >= inst.operands.size()) return;
+                            const AirConstant *c = mod.lookup_constant(fn, inst.operands[op_idx]);
+                            if (c && c->kind == ValueKind::ConstInt && c->int_val >= 2u && c->int_val <= 255u) {
+                                lv = static_cast<uint32_t>(c->int_val);
+                            }
+                        };
+                        if (cn.rfind("air.intersect.", 0) == 0) {
+                            try_read_lv(9u);
+                        } else if (cn.rfind("air.allocate_intersection_query.", 0) == 0) {
+                            try_read_lv(0u);
+                        } else if (cn.rfind("air.next_intersection_query.", 0) == 0) {
+                            try_read_lv(1u);
+                        }
+                        if (ep.rt_max_instancing_levels < lv) ep.rt_max_instancing_levels = lv;
                     }
                     if (cn.find("intersection_function_table") != std::string::npos) {
                         ep.rt_uses_ift = true;
@@ -928,6 +943,7 @@ bool is_rt_intrinsic_name(const std::string &name) {
            name.rfind("air.intersector_", 0) == 0 ||
            name.rfind("air.intersect_", 0) == 0 ||
            name.rfind("air.intersect.", 0) == 0 ||
+           (name.rfind("air.", 0) == 0 && name.find("_intersection_query") != std::string::npos) ||
            name == "air.get_null_intersection_function_table" ||
            name.rfind("air.acceleration_structure_", 0) == 0 ||
            name.rfind("air.intersection_function_table_", 0) == 0 ||
