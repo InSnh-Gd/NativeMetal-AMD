@@ -137,8 +137,9 @@ inline constexpr uint32_t kGmStageTableBufferLengthBase = 512u;
 inline constexpr uint32_t kGmStageTableStageInputOriginBase = 640u;
 inline constexpr uint32_t kGmStageTableStageInputSizeBase = 652u;
 inline constexpr uint32_t kGmStageTableStageInputStrideBase = 664u;
-/* Graphics-only slot for vertex amplification [[amplification_id]] (after NGGC viewport [448..463], before buffer lengths [512..1023]). */
+/* Graphics-only slots for vertex amplification [[amplification_id]] / [[amplification_count]] (after NGGC viewport [448..463], before log VA [472]). */
 inline constexpr uint32_t kGmStageTableAmplificationIdBase = 464u;
+inline constexpr uint32_t kGmStageTableAmplificationCountBase = 468u;
 /* Address of the log buffer of the command buffer, 0 when it has none. All stages. */
 inline constexpr uint32_t kGmStageTableLogBase = 472u;
 /* Fragment stage: eight float2 sample positions of the render pass, in pixels from the top left. */

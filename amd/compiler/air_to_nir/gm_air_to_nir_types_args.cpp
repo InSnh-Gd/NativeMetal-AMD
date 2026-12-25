@@ -1414,6 +1414,24 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 av.ssa = cast_sysval_to_type(amp_id, tid);
                 break;
             }
+            case AirArgKind::AmplificationCount: {
+                if (entry_.stage == AirStage::Compute) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.amplification_count is not valid in compute shaders");
+                }
+                uses_buffer_va_table_ = true;
+                meta_.uses_stage_table = true;
+                nir_def *tbl = make_bindless_handle(stage_desc_set(), kGmStageTableSlot);
+                struct _nir_load_ubo_indices idx{};
+                idx.align_mul = 4;
+                idx.range = kGmStageTableAmplificationCountBase + 4u;
+                nir_def *raw_cnt = _nir_build_load_ubo(
+                    &b_, 1, 32, tbl,
+                    nir_imm_int(&b_, static_cast<int>(kGmStageTableAmplificationCountBase)), idx);
+                nir_def *amp_cnt = nir_umax(&b_, raw_cnt, nir_imm_int(&b_, 1));
+                av.ssa = cast_sysval_to_type(amp_cnt, tid);
+                break;
+            }
             case AirArgKind::PatchId:
             case AirArgKind::PositionInPatch:
             case AirArgKind::PatchControlPoint:

@@ -1116,6 +1116,81 @@ test_meta_gfx_shaders(enum radeon_family family)
       GM_CHECK(vp.ok && vp.vs.ok && !vp.vs.code.empty(), vp.error.c_str());
       GM_CHECK(vp.vs.uses_stage_table, "amplification_id VS must require Stage Table");
    }
+   {
+      /* air.amplification_count: loads Stage Table offset 468 clamped to >= 1 in VS;
+       * fails closed with GM_AIR_ERR_UNSUPPORTED_STAGE in Compute. */
+      gm::air::AirModule mod;
+      gm::air::AirType t_i32;
+      t_i32.kind = gm::air::TypeKind::Integer; t_i32.bit_width = 32;
+      mod.types.push_back(t_i32);
+      mod.values.emplace_back();
+      gm::air::AirValueRef arg0;
+      arg0.kind = gm::air::ValueKind::Argument; arg0.type_id = 0; arg0.index = 0;
+      uint32_t arg0_vid = static_cast<uint32_t>(mod.values.size());
+      mod.values.push_back(arg0);
+
+      gm::air::AirFunction fn;
+      fn.name = "amp_cnt_vs";
+      fn.is_declaration = false;
+      fn.arg_type_ids = {0};
+      fn.arg_value_ids = {arg0_vid};
+      gm::air::AirBasicBlock bb;
+      gm::air::AirInst ret;
+      ret.kind = gm::air::InstKind::Ret;
+      ret.type_id = 0;
+      ret.operands = {arg0_vid};
+      bb.insts.push_back(ret);
+      fn.blocks.push_back(bb);
+      mod.functions.push_back(fn);
+
+      gm::air::AirEntryPointMeta ep;
+      ep.func_name = "amp_cnt_vs";
+      ep.func_val_id = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirValueRef fvr;
+      fvr.kind = gm::air::ValueKind::Function; fvr.index = 0;
+      mod.values.push_back(fvr);
+      ep.stage = gm::air::AirStage::Vertex;
+      gm::air::AirArgMeta am;
+      am.arg_index = 0u;
+      am.kind = gm::air::AirArgKind::AmplificationCount;
+      ep.inputs.push_back(am);
+      gm::air::AirOutputMeta om;
+      om.kind = gm::air::AirOutputKind::Layer;
+      om.struct_elem_index = 0u;
+      ep.outputs.push_back(om);
+
+      struct radeon_info rad = {};
+      nir_shader_compiler_options nir_opts = {};
+      GM_CHECK(gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad, &nir_opts),
+               "init_gfx12_target failed for amplification_count test");
+      gm::air::GmAirCompilerOptions acopts;
+      acopts.nir_options = &nir_opts;
+      gm::air::GmAirLoweringOptions alopts;
+      gm::air::GmAirNirOutput lowered = gm::air::lower_air_to_nir(acopts, mod, ep, alopts);
+      GM_CHECK(lowered.status == gm::air::GM_AIR_OK && lowered.nir != nullptr,
+               lowered.error_detail.c_str());
+      bool saw_cnt_offset = false;
+      nir_foreach_function_impl (impl, lowered.nir) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+               if (ins->type != nir_instr_type_intrinsic) continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+               if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                   nir_src_is_const(intr->src[1]) &&
+                   nir_src_as_uint(intr->src[1]) == gm::air::kGmStageTableAmplificationCountBase) {
+                  saw_cnt_offset = true;
+               }
+            }
+         }
+      }
+      GM_CHECK(saw_cnt_offset, "amplification_count must emit load_ubo at offset 468");
+      ralloc_free(lowered.nir);
+
+      ep.stage = gm::air::AirStage::Compute;
+      gm::air::GmAirNirOutput bad_cs = gm::air::lower_air_to_nir(acopts, mod, ep, alopts);
+      GM_CHECK(bad_cs.status == gm::air::GM_AIR_ERR_UNSUPPORTED_STAGE && bad_cs.nir == nullptr,
+               "amplification_count must fail closed in compute stage");
+   }
    return true;
 }
 

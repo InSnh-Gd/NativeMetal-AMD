@@ -269,6 +269,7 @@ enum class AirArgKind : uint8_t {
     Tensor,
     BarycentricCoord,
     AmplificationId,
+    AmplificationCount,
     PatchId,
     PositionInPatch,
     PatchControlPoint,
@@ -318,6 +319,7 @@ struct AirArgMeta {
     uint32_t type_size = 0;
     uint32_t type_align = 0;
     uint32_t buffer_size = 0;
+    bool is_by_val_constant = false;
     bool unused = false;
     bool raster_order_group = false; // the group number is not kept: all groups share one section
     AirInterpMode interp = AirInterpMode::Smooth;

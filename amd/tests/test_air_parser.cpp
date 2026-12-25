@@ -761,6 +761,115 @@ void test_bitcode_type_index_bounds() {
     std::printf("[PASS] test_bitcode_type_index_bounds\n");
 }
 
+void test_upstream_metadata_sgm_and_sha256_two_part() {
+    // 1. air.constant by-val constant buffer metadata + air.amplification_count metadata
+    {
+        AirModule mod;
+        AirType t_void; t_void.kind = TypeKind::Void;
+        AirType t_i32;  t_i32.kind = TypeKind::Integer; t_i32.bit_width = 32;
+        AirType t_ptr;  t_ptr.kind = TypeKind::Pointer; t_ptr.addr_space = 2; t_ptr.elem_type = 1;
+        mod.types = {t_void, t_i32, t_ptr};
+        mod.values.emplace_back(); // reserve 0
+        auto push_const_u32 = [&](uint32_t v) -> uint32_t {
+            AirConstant c; c.kind = ValueKind::ConstInt; c.type_id = 1u; c.int_val = v;
+            uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+            mod.constants.push_back(c);
+            uint32_t vid = static_cast<uint32_t>(mod.values.size());
+            mod.values.push_back({ValueKind::ConstInt, 1u, cidx});
+            return vid;
+        };
+        AirFunction fn;
+        fn.name = "vs_const_amp";
+        fn.is_declaration = false;
+        fn.arg_type_ids = {2u, 2u, 1u};
+        fn.value_id = static_cast<uint32_t>(mod.values.size());
+        mod.functions.push_back(fn);
+        mod.values.push_back({ValueKind::Function, 0u, 0u});
+
+        mod.metadata.emplace_back(); // reserve 0
+        auto add_str = [&](const char *s) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::String; m.str = s;
+            mod.metadata.push_back(m);
+            return static_cast<uint32_t>(mod.metadata.size() - 1u);
+        };
+        auto add_val = [&](uint32_t vid) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::Value; m.val_id = vid;
+            mod.metadata.push_back(m);
+            return static_cast<uint32_t>(mod.metadata.size() - 1u);
+        };
+        auto add_node = [&](std::initializer_list<uint32_t> ops) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::Node; m.operands.assign(ops.begin(), ops.end());
+            mod.metadata.push_back(m);
+            return static_cast<uint32_t>(mod.metadata.size() - 1u);
+        };
+
+        const uint32_t v0 = push_const_u32(0u);
+        const uint32_t v1 = push_const_u32(1u);
+        const uint32_t v2 = push_const_u32(2u);
+        const uint32_t v16 = push_const_u32(16u);
+        // arg 0: regular air.buffer address_space=2 -> is_by_val_constant=false, buffer_size=0
+        const uint32_t m_a0 = add_node({add_val(v0), add_str("air.buffer"),
+                                        add_str("air.location_index"), add_val(v0), add_val(v1),
+                                        add_str("air.address_space"), add_val(v2),
+                                        add_str("air.arg_type_size"), add_val(v16)});
+        // arg 1: air.constant -> Buffer, address_space=2, access=1, is_by_val_constant=true, buffer_size=16
+        const uint32_t m_a1 = add_node({add_val(v1), add_str("air.constant"),
+                                        add_str("air.location_index"), add_val(v1), add_val(v1),
+                                        add_str("air.arg_type_size"), add_val(v16)});
+        // arg 2: air.amplification_count -> AirArgKind::AmplificationCount
+        const uint32_t m_a2 = add_node({add_val(v2), add_str("air.amplification_count")});
+        const uint32_t m_root = add_node({add_val(fn.value_id), add_node({}), add_node({m_a0, m_a1, m_a2})});
+        mod.named_metadata["air.vertex"] = {m_root};
+
+        std::string err;
+        assert(parse_air_metadata(mod, err));
+        assert(mod.entries.size() == 1u);
+        const auto &ins = mod.entries[0].inputs;
+        assert(ins.size() == 3u);
+        assert(ins[0].kind == AirArgKind::Buffer && !ins[0].is_by_val_constant && ins[0].buffer_size == 0u);
+        assert(ins[1].kind == AirArgKind::Buffer && ins[1].address_space == 2u &&
+               ins[1].access == 1u && ins[1].is_by_val_constant && ins[1].buffer_size == 16u);
+        assert(ins[2].kind == AirArgKind::AmplificationCount);
+    }
+
+    // 2. <64 x f16/bf16/f32> simdgroup_matrix_8x8 storage holds 2 elements per lane
+    {
+        AirModule mod;
+        AirType t_f16;  t_f16.kind = TypeKind::Half;
+        AirType t_bf16; t_bf16.kind = TypeKind::BFloat16;
+        AirType t_f32;  t_f32.kind = TypeKind::Float;
+        AirType t_v64_f16;  t_v64_f16.kind = TypeKind::Vector; t_v64_f16.elem_type = 0; t_v64_f16.count = 64;
+        AirType t_v64_bf16; t_v64_bf16.kind = TypeKind::Vector; t_v64_bf16.elem_type = 1; t_v64_bf16.count = 64;
+        AirType t_v64_f32;  t_v64_f32.kind = TypeKind::Vector; t_v64_f32.elem_type = 2; t_v64_f32.count = 64;
+        AirType t_v4_f32;   t_v4_f32.kind = TypeKind::Vector; t_v4_f32.elem_type = 2; t_v4_f32.count = 4;
+        mod.types = {t_f16, t_bf16, t_f32, t_v64_f16, t_v64_bf16, t_v64_f32, t_v4_f32};
+        assert(mod.type_size_bytes(3) == 4u && mod.type_align_bytes(3) == 4u);
+        assert(mod.type_size_bytes(4) == 4u && mod.type_align_bytes(4) == 4u);
+        assert(mod.type_size_bytes(5) == 8u && mod.type_align_bytes(5) == 8u);
+        assert(mod.type_size_bytes(6) == 16u && mod.type_align_bytes(6) == 16u);
+    }
+
+    // 3. sha256_bytes_two_part equivalence across block boundaries + null guards
+    {
+        uint8_t msg[200];
+        for (size_t i = 0; i < sizeof(msg); ++i) msg[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        uint8_t ref[32]{};
+        sha256_bytes(msg, sizeof(msg), ref);
+        for (size_t split : {size_t(0), size_t(1), size_t(55), size_t(56), size_t(63),
+                             size_t(64), size_t(65), size_t(127), size_t(128), sizeof(msg)}) {
+            uint8_t got[32]{};
+            assert(sha256_bytes_two_part(msg, split, msg + split, sizeof(msg) - split, got));
+            assert(std::memcmp(ref, got, 32) == 0);
+        }
+        uint8_t dummy[32]{};
+        assert(!sha256_bytes_two_part(nullptr, 4, msg, 4, dummy));
+        assert(!sha256_bytes_two_part(msg, 4, nullptr, 4, dummy));
+        assert(!sha256_bytes_two_part(msg, 4, msg, 4, nullptr));
+    }
+
+    std::printf("[PASS] test_upstream_metadata_sgm_and_sha256_two_part\n");
+}
+
 void test_standalone_lowering_fail_closed() {
 #ifndef GM_AIR_HAS_MESA
     auto bc = build_synthetic_air_bitcode(false, false, false, false);
@@ -785,6 +894,7 @@ int main() {
     test_bitcode_and_metadata_extraction();
     test_bitcode_corrupt_fail_closed();
     test_bitcode_type_index_bounds();
+    test_upstream_metadata_sgm_and_sha256_two_part();
     test_standalone_lowering_fail_closed();
     std::printf("ALL AIR PARSER / BITCODE / METADATA TESTS PASSED!\n");
     return 0;

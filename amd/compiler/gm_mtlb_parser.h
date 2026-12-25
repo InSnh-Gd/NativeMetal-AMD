@@ -43,7 +43,10 @@ struct MtlbArchive {
     const MtlbFunctionEntry *find_function(const std::string &name) const;
 };
 
-// Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+// Self-contained FIPS 180-4 SHA-256 (CommonCrypto accelerated on Apple platforms).
+bool sha256_bytes_two_part(const uint8_t *p1, size_t l1,
+                           const uint8_t *p2, size_t l2,
+                           uint8_t out[32]);
 void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]);
 
 // Parses a direct MTLB or universal FAT32 (0xcafebabe) Metal library container.

@@ -37,6 +37,7 @@
 static constexpr uint32_t kGmStageTableNggcSettingsOffset = 432u;
 static constexpr uint32_t kGmStageTableNggcViewportOffset = 448u;
 static constexpr uint32_t kGmStageTableAmplificationIdOffset = 464u;
+static constexpr uint32_t kGmStageTableAmplificationCountOffset = 468u;
 static constexpr uint32_t kGmStageTableVertexStrideBase = 5632u;
 /* Unified ring_offsets_bo_ V# descriptor byte offsets (16B each; zero collision across all 6 rings):
  *   +0  : NGG attribute ring
