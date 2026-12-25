@@ -753,6 +753,28 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 : nir_imm_int(&b_, static_cast<int>(ns));
             return true;
         }
+        // Render-target MSAA sample position query (MSL get_sample_position(uint) -> float2 in [0, 1]^2)
+        if ((name == "air.get_sample_position" || starts_with(name, "air.get_sample_position.")) &&
+            !args.empty() && args[0].ssa) {
+            const uint32_t raw_ns = opts_.single_sample
+                ? 1u
+                : ((opts_.raster_sample_count > 1u) ? opts_.raster_sample_count : 1u);
+            const uint32_t ns = (raw_ns == 2u || raw_ns == 4u || raw_ns == 8u) ? raw_ns : 1u;
+            nir_def *idx = nir_umin(&b_, nir_u2u32(&b_, args[0].ssa),
+                                    nir_imm_int(&b_, static_cast<int>(ns - 1u)));
+            nir_def *tbl = make_bindless_handle(stage_desc_set(), kGmStageTableSlot);
+            struct _nir_load_ubo_indices li{};
+            li.align_mul = 8;
+            li.range_base = kGmStageTableSamplePositionsBase;
+            li.range = 8u * 8u;
+            nir_def *pos = _nir_build_load_ubo(
+                &b_, 2, 32, tbl,
+                nir_iadd_imm(&b_, nir_ishl_imm(&b_, idx, 3), kGmStageTableSamplePositionsBase), li);
+            uint32_t dnc = 2, dbs = 32; bool dfp = true;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            out.ssa = (dbs == 16u) ? nir_f2f16(&b_, pos) : pos;
+            return true;
+        }
 
         // Texture, depth-texture & image operations
         if (starts_with(name, "air.fence_texture_")) {
@@ -1320,7 +1342,15 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         if (starts_with(op, "air.fract.") && a0()) {
-            out.ssa = nir_ffract(&b_, a0());
+            // MSL fract(x) = min(x - floor(x), nextafter(1.0, 0.0)), preserving NaN and -0.0.
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *f = nir_ffract(&b_, x);
+            const double cap_v = (bs == 16u) ? 0.99951171875
+                               : (bs == 64u) ? 0.99999999999999989
+                                             : 0.99999994039535522;
+            nir_def *cap = nir_imm_floatN_t(&b_, cap_v, bs);
+            out.ssa = nir_bcsel(&b_, nir_flt(&b_, cap, f), cap, f);
             return true;
         }
         if ((starts_with(op, "air.sin.") || starts_with(op, "llvm.sin.")) && a0()) {
@@ -1682,7 +1712,85 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         if (starts_with(op, "air.mul_hi.") && a0() && a1()) {
-            out.ssa = contains(op, ".s.") ? nir_imul_high(&b_, a0(), a1()) : nir_umul_high(&b_, a0(), a1());
+            const bool is_s = contains(op, ".s.");
+            const uint32_t bs = a0()->bit_size;
+            if (bs < 32u) {
+                nir_def *x = is_s ? nir_i2i32(&b_, a0()) : nir_u2u32(&b_, a0());
+                nir_def *y = is_s ? nir_i2i32(&b_, a1()) : nir_u2u32(&b_, a1());
+                nir_def *p = nir_imul(&b_, x, y);
+                nir_def *hi = is_s ? nir_ishr_imm(&b_, p, bs) : nir_ushr_imm(&b_, p, bs);
+                out.ssa = is_s ? nir_i2iN(&b_, hi, bs) : nir_u2uN(&b_, hi, bs);
+            } else {
+                out.ssa = is_s ? nir_imul_high(&b_, a0(), a1()) : nir_umul_high(&b_, a0(), a1());
+            }
+            return true;
+        }
+        if (starts_with(op, "air.mad_hi.") && a0() && a1() && a2()) {
+            const bool is_s = contains(op, ".s.");
+            const uint32_t bs = a0()->bit_size;
+            nir_def *hi = nullptr;
+            if (bs < 32u) {
+                nir_def *x = is_s ? nir_i2i32(&b_, a0()) : nir_u2u32(&b_, a0());
+                nir_def *y = is_s ? nir_i2i32(&b_, a1()) : nir_u2u32(&b_, a1());
+                nir_def *p = nir_imul(&b_, x, y);
+                nir_def *sh = is_s ? nir_ishr_imm(&b_, p, bs) : nir_ushr_imm(&b_, p, bs);
+                hi = is_s ? nir_i2iN(&b_, sh, bs) : nir_u2uN(&b_, sh, bs);
+            } else {
+                hi = is_s ? nir_imul_high(&b_, a0(), a1()) : nir_umul_high(&b_, a0(), a1());
+            }
+            out.ssa = nir_iadd(&b_, hi, a2());
+            return true;
+        }
+        if (starts_with(op, "air.mad_sat.") && a0() && a1() && a2()) {
+            const bool is_s = contains(op, ".s.");
+            const uint32_t bs = a0()->bit_size;
+            if (bs <= 32u) {
+                nir_def *x = is_s ? nir_i2i64(&b_, a0()) : nir_u2u64(&b_, a0());
+                nir_def *y = is_s ? nir_i2i64(&b_, a1()) : nir_u2u64(&b_, a1());
+                nir_def *z = is_s ? nir_i2i64(&b_, a2()) : nir_u2u64(&b_, a2());
+                nir_def *s = nir_iadd(&b_, nir_imul(&b_, x, y), z);
+                if (is_s) {
+                    const int64_t lo_v = -(INT64_C(1) << (bs - 1u));
+                    const int64_t hi_v = (INT64_C(1) << (bs - 1u)) - 1;
+                    s = nir_imin(&b_, nir_imax(&b_, s, nir_imm_int64(&b_, lo_v)), nir_imm_int64(&b_, hi_v));
+                    out.ssa = nir_i2iN(&b_, s, bs);
+                } else {
+                    const uint64_t hi_v = (bs == 32u) ? UINT64_C(0xFFFFFFFF) : ((UINT64_C(1) << bs) - 1u);
+                    s = nir_umin(&b_, s, nir_imm_int64(&b_, static_cast<int64_t>(hi_v)));
+                    out.ssa = nir_u2uN(&b_, s, bs);
+                }
+                return true;
+            }
+            // 64-bit mad_sat: exact 128-bit (hi, lo) + c saturation
+            nir_def *a = a0(), *bv = a1(), *c = a2();
+            nir_def *lo = nir_imul(&b_, a, bv);
+            nir_def *hi = is_s ? nir_imul_high(&b_, a, bv) : nir_umul_high(&b_, a, bv);
+            nir_def *sum_lo = nir_iadd(&b_, lo, c);
+            nir_def *carry = nir_b2i64(&b_, nir_ult(&b_, sum_lo, lo));
+            if (is_s) {
+                nir_def *c_hi = nir_ishr_imm(&b_, c, 63);
+                nir_def *sum_hi = nir_iadd(&b_, nir_iadd(&b_, hi, c_hi), carry);
+                nir_def *exp_hi = nir_ishr_imm(&b_, sum_lo, 63);
+                nir_def *ovf = nir_ine(&b_, sum_hi, exp_hi);
+                nir_def *neg = nir_ilt_imm(&b_, sum_hi, 0);
+                nir_def *sat = nir_bcsel(&b_, neg, nir_imm_int64(&b_, INT64_MIN),
+                                         nir_imm_int64(&b_, INT64_MAX));
+                out.ssa = nir_bcsel(&b_, ovf, sat, sum_lo);
+            } else {
+                nir_def *sum_hi = nir_iadd(&b_, hi, carry);
+                out.ssa = nir_bcsel(&b_, nir_ine_imm(&b_, sum_hi, 0),
+                                    nir_imm_int64(&b_, -1), sum_lo);
+            }
+            return true;
+        }
+        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && a0() && a1()) {
+            const bool is_s = contains(op, ".s.");
+            const bool is_r = starts_with(op, "air.rhadd.");
+            nir_def *a = a0(), *bv = a1();
+            nir_def *x = nir_ixor(&b_, a, bv);
+            nir_def *half_x = is_s ? nir_ishr_imm(&b_, x, 1) : nir_ushr_imm(&b_, x, 1);
+            out.ssa = is_r ? nir_isub(&b_, nir_ior(&b_, a, bv), half_x)
+                           : nir_iadd(&b_, nir_iand(&b_, a, bv), half_x);
             return true;
         }
         if (starts_with(op, "air.mad24.") && a0() && a1() && a2()) {
@@ -1737,41 +1845,71 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         // Hyperbolic math: air.tanh.* / air.sinh.* / air.cosh.* (covers air.fast_* variants)
         if (starts_with(op, "air.tanh.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
+            nir_def *xin = a0();
+            const uint32_t orig_bs = xin->bit_size;
+            const uint32_t wbs = (orig_bs == 16u) ? 32u : orig_bs;
+            nir_def *x = (orig_bs == 16u) ? nir_f2f32(&b_, xin) : xin;
             nir_def *ax = nir_fabs(&b_, x);
-            // Overflow-free identity for both FP16 and FP32: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
-            nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, -2.8853900817779268, bs)));
-            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            // Small-|x| Taylor series avoids (1 - exp(-2|x|)) cancellation near 0 (< 0.5 ULP FP32).
+            nir_def *x2 = nir_fmul(&b_, x, x);
+            nir_def *tp = nir_fmad(&b_, x2, nir_imm_floatN_t(&b_, 2.0 / 15.0, wbs),
+                                   nir_imm_floatN_t(&b_, -1.0 / 3.0, wbs));
+            nir_def *t_small = nir_fmad(&b_, nir_fmul(&b_, x, x2), tp, x);
+            // Overflow-free identity: tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
+            nir_def *e = nir_fexp2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, -2.8853900817779268, wbs)));
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, wbs);
             nir_def *r = nir_fdiv(&b_, nir_fsub(&b_, one, e), nir_fadd(&b_, one, e));
-            out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, r), r);
+            nir_def *t_big = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, wbs)), nir_fneg(&b_, r), r);
+            nir_def *res = nir_bcsel(&b_, nir_flt(&b_, ax, nir_imm_floatN_t(&b_, 0.125, wbs)), t_small, t_big);
+            out.ssa = (orig_bs == 16u) ? nir_f2f16(&b_, res) : res;
             return true;
         }
         if ((starts_with(op, "air.sinh.") || starts_with(op, "air.cosh.")) && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *kx = nir_fmul(&b_, x, nir_imm_floatN_t(&b_, 1.4426950408889634, bs));
-            nir_def *m1 = nir_imm_floatN_t(&b_, -1.0, bs);
+            const bool is_sinh = starts_with(op, "air.sinh.");
+            nir_def *xin = a0();
+            const uint32_t orig_bs = xin->bit_size;
+            const uint32_t wbs = (orig_bs == 16u) ? 32u : orig_bs;
+            nir_def *x = (orig_bs == 16u) ? nir_f2f32(&b_, xin) : xin;
+            nir_def *kx = nir_fmul(&b_, x, nir_imm_floatN_t(&b_, 1.4426950408889634, wbs));
+            nir_def *m1 = nir_imm_floatN_t(&b_, -1.0, wbs);
             // 0.5 * exp(x) = exp2(log2(e)*x - 1) avoids premature overflow by 1 extra exponent bit
             nir_def *ep = nir_fexp2(&b_, nir_fadd(&b_, kx, m1));
             nir_def *em = nir_fexp2(&b_, nir_fadd(&b_, nir_fneg(&b_, kx), m1));
-            out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+            nir_def *res = is_sinh ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+            if (is_sinh) {
+                // Small-|x| Taylor series avoids ep - em cancellation near 0 (< 0.5 ULP FP32).
+                nir_def *x2 = nir_fmul(&b_, x, x);
+                nir_def *sp = nir_fmad(&b_, x2, nir_imm_floatN_t(&b_, 1.0 / 120.0, wbs),
+                                       nir_imm_floatN_t(&b_, 1.0 / 6.0, wbs));
+                nir_def *s_small = nir_fmad(&b_, nir_fmul(&b_, x, x2), sp, x);
+                res = nir_bcsel(&b_, nir_flt(&b_, nir_fabs(&b_, x), nir_imm_floatN_t(&b_, 0.25, wbs)),
+                                s_small, res);
+            }
+            out.ssa = (orig_bs == 16u) ? nir_f2f16(&b_, res) : res;
             return true;
         }
         if (starts_with(op, "air.asinh.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
+            nir_def *xin = a0();
+            const uint32_t orig_bs = xin->bit_size;
+            const uint32_t wbs = (orig_bs == 16u) ? 32u : orig_bs;
+            nir_def *x = (orig_bs == 16u) ? nir_f2f32(&b_, xin) : xin;
             nir_def *ax = nir_fabs(&b_, x);
-            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
-            nir_def *ln2 = nir_imm_floatN_t(&b_, 0.6931471805599453, bs);
-            // asinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1)). For |x| >= 2^(exp_bits/2)
-            // switch to ln(2|x|) to avoid x^2 overflow and loss of the +1 term.
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, wbs);
+            nir_def *ln2 = nir_imm_floatN_t(&b_, 0.6931471805599453, wbs);
+            // Small-|x| Taylor series avoids log(1 + |x|) cancellation near 0 (< 0.5 ULP FP32).
+            nir_def *x2 = nir_fmul(&b_, x, x);
+            nir_def *ap = nir_fmad(&b_, x2, nir_imm_floatN_t(&b_, 3.0 / 40.0, wbs),
+                                   nir_imm_floatN_t(&b_, -1.0 / 6.0, wbs));
+            nir_def *t_small = nir_fmad(&b_, nir_fmul(&b_, x, x2), ap, x);
+            // asinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1)). Switch to ln(2|x|) above overflow threshold.
             nir_def *x2p1 = nir_fadd(&b_, nir_fmul(&b_, ax, ax), one);
-            nir_def *small = nir_fmul(&b_, nir_flog2(&b_, nir_fadd(&b_, ax, nir_fsqrt(&b_, x2p1))), ln2);
-            nir_def *large = nir_fmul(&b_, nir_flog2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, 2.0, bs))), ln2);
-            nir_def *thresh = nir_imm_floatN_t(&b_, (bs == 16u) ? 64.0 : 4096.0, bs);
-            nir_def *mag = nir_bcsel(&b_, nir_flt(&b_, thresh, ax), large, small);
-            out.ssa = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs)), nir_fneg(&b_, mag), mag);
+            nir_def *mid = nir_fmul(&b_, nir_flog2(&b_, nir_fadd(&b_, ax, nir_fsqrt(&b_, x2p1))), ln2);
+            nir_def *large = nir_fmul(&b_, nir_flog2(&b_, nir_fmul(&b_, ax, nir_imm_floatN_t(&b_, 2.0, wbs))), ln2);
+            nir_def *thresh = nir_imm_floatN_t(&b_, 4096.0, wbs);
+            nir_def *mag = nir_bcsel(&b_, nir_flt(&b_, thresh, ax), large, mid);
+            nir_def *t_big = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, wbs)), nir_fneg(&b_, mag), mag);
+            nir_def *res = nir_bcsel(&b_, nir_flt(&b_, ax, nir_imm_floatN_t(&b_, 0.125, wbs)), t_small, t_big);
+            out.ssa = (orig_bs == 16u) ? nir_f2f16(&b_, res) : res;
             return true;
         }
         if (starts_with(op, "air.acosh.") && a0()) {
@@ -1792,13 +1930,24 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         if (starts_with(op, "air.atanh.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
-            nir_def *half_ln2 = nir_imm_floatN_t(&b_, 0.34657359027997264, bs);
+            nir_def *xin = a0();
+            const uint32_t orig_bs = xin->bit_size;
+            const uint32_t wbs = (orig_bs == 16u) ? 32u : orig_bs;
+            nir_def *x = (orig_bs == 16u) ? nir_f2f32(&b_, xin) : xin;
+            nir_def *ax = nir_fabs(&b_, x);
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, wbs);
+            nir_def *half_ln2 = nir_imm_floatN_t(&b_, 0.34657359027997264, wbs);
+            // Small-|x| Taylor series: x + x^3/3 + x^5/5 + x^7/7 (< 0.01 ULP FP32 for |x| < 0.125).
+            nir_def *x2 = nir_fmul(&b_, x, x);
+            nir_def *ap = nir_fmad(&b_, x2, nir_imm_floatN_t(&b_, 1.0 / 7.0, wbs),
+                                   nir_imm_floatN_t(&b_, 1.0 / 5.0, wbs));
+            ap = nir_fmad(&b_, x2, ap, nir_imm_floatN_t(&b_, 1.0 / 3.0, wbs));
+            nir_def *t_small = nir_fmad(&b_, nir_fmul(&b_, x, x2), ap, x);
             // atanh(x) = 0.5 * ln((1 + x) / (1 - x)); yields +-inf at +-1 and NaN for |x| > 1.
             nir_def *ratio = nir_fdiv(&b_, nir_fadd(&b_, one, x), nir_fsub(&b_, one, x));
-            out.ssa = nir_fmul(&b_, nir_flog2(&b_, ratio), half_ln2);
+            nir_def *t_big = nir_fmul(&b_, nir_flog2(&b_, ratio), half_ln2);
+            nir_def *res = nir_bcsel(&b_, nir_flt(&b_, ax, nir_imm_floatN_t(&b_, 0.125, wbs)), t_small, t_big);
+            out.ssa = (orig_bs == 16u) ? nir_f2f16(&b_, res) : res;
             return true;
         }
         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
@@ -1812,12 +1961,18 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                          : (is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v));
             nir_def *off = as_u32(a1());
             nir_def *bits = as_u32(a2());
-            // Shift-based extraction works cleanly on target backend without needing has_bfe/nir_op_ubfe:
-            nir_def *shl_amt = nir_isub(&b_, nir_imm_int(&b_, 32), nir_iadd(&b_, off, bits));
-            nir_def *shr_amt = nir_isub(&b_, nir_imm_int(&b_, 32), bits);
+            // Guard off >= orig_bs and bits == 0, and clamp eff_bits to orig_bs - off so shift
+            // amounts strictly stay in [0, 31] without hardware mod-32 wrap.
+            nir_def *zero_cond = nir_ior(&b_, nir_ieq_imm(&b_, bits, 0),
+                                         nir_uge_imm(&b_, off, static_cast<int>(orig_bs)));
+            nir_def *safe_off = nir_umin(&b_, off, nir_imm_int(&b_, static_cast<int>(orig_bs - 1u)));
+            nir_def *max_bits = nir_isub(&b_, nir_imm_int(&b_, static_cast<int>(orig_bs)), safe_off);
+            nir_def *eff_bits = nir_umax(&b_, nir_umin(&b_, bits, max_bits), nir_imm_int(&b_, 1));
+            nir_def *shl_amt = nir_isub(&b_, nir_imm_int(&b_, 32), nir_iadd(&b_, safe_off, eff_bits));
+            nir_def *shr_amt = nir_isub(&b_, nir_imm_int(&b_, 32), eff_bits);
             nir_def *shifted = nir_ishl(&b_, v32, shl_amt);
             nir_def *ext_nz = is_signed ? nir_ishr(&b_, shifted, shr_amt) : nir_ushr(&b_, shifted, shr_amt);
-            nir_def *ext = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), nir_imm_int(&b_, 0), ext_nz);
+            nir_def *ext = nir_bcsel(&b_, zero_cond, nir_imm_int(&b_, 0), ext_nz);
             out.ssa = (orig_bs == 32) ? ext
                     : (orig_bs == 1)  ? nir_ine_imm(&b_, ext, 0)
                     : (is_signed ? nir_i2iN(&b_, ext, orig_bs) : nir_u2uN(&b_, ext, orig_bs));
@@ -1825,7 +1980,27 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (starts_with(op, "air.insert_bits.") && args.size() >= 4 &&
             a0() && a1() && a2() && args[3].ssa && a0()->bit_size >= 8 && a0()->bit_size <= 32) {
-            out.ssa = nir_bitfield_insert(&b_, a0(), a1(), as_u32(a2()), as_u32(args[3].ssa));
+            nir_def *base = a0();
+            nir_def *ins = a1();
+            const uint32_t orig_bs = base->bit_size;
+            nir_def *base32 = (orig_bs == 32u) ? base : nir_u2u32(&b_, base);
+            nir_def *ins32 = (ins->bit_size == 32u) ? ins : nir_u2u32(&b_, ins);
+            nir_def *off = as_u32(a2());
+            nir_def *bits = as_u32(args[3].ssa);
+            nir_def *zero_cond = nir_ior(&b_, nir_ieq_imm(&b_, bits, 0),
+                                         nir_uge_imm(&b_, off, static_cast<int>(orig_bs)));
+            nir_def *safe_off = nir_umin(&b_, off, nir_imm_int(&b_, static_cast<int>(orig_bs - 1u)));
+            nir_def *max_bits = nir_isub(&b_, nir_imm_int(&b_, static_cast<int>(orig_bs)), safe_off);
+            nir_def *eff_bits = nir_umin(&b_, bits, max_bits);
+            nir_def *mask_low = nir_bcsel(
+                &b_, nir_uge_imm(&b_, eff_bits, 32), nir_imm_int(&b_, -1),
+                nir_iadd_imm(&b_, nir_ishl(&b_, nir_imm_int(&b_, 1), eff_bits), -1));
+            nir_def *mask = nir_bcsel(&b_, zero_cond, nir_imm_int(&b_, 0),
+                                      nir_ishl(&b_, mask_low, safe_off));
+            nir_def *ins_shifted = nir_ishl(&b_, ins32, safe_off);
+            nir_def *res32 = nir_ior(&b_, nir_iand(&b_, base32, nir_inot(&b_, mask)),
+                                     nir_iand(&b_, ins_shifted, mask));
+            out.ssa = (orig_bs == 32u) ? res32 : nir_u2uN(&b_, res32, orig_bs);
             return true;
         }
         // Inverse trig: air.atan.* / air.atan2.* / air.asin.* / air.acos.* (covers fast_* variants)
@@ -2103,6 +2278,42 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         if (starts_with(op, "air.is_uniform.") && a0()) {
+            uint32_t dnc = 1, dbs = 1; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            // If all uses are llvm.assume (compiler optimization hint), fold to true without
+            // emitting vote_all or pinning Wave32 via uses_subgroups.
+            bool assume_only = (cur_fn_ != nullptr && inst.value_id != 0u);
+            if (assume_only) {
+                for (const auto &bb : cur_fn_->blocks) {
+                    for (const auto &u : bb.insts) {
+                        if (u.br_is_cond && u.br_cond_val == inst.value_id) {
+                            assume_only = false; break;
+                        }
+                        for (const auto &inc : u.phi) {
+                            if (inc.val_id == inst.value_id) { assume_only = false; break; }
+                        }
+                        if (!assume_only) break;
+                        bool used_in_ops = false;
+                        for (uint32_t op_id : u.operands) {
+                            if (op_id == inst.value_id) { used_in_ops = true; break; }
+                        }
+                        if (!used_in_ops) continue;
+                        if (u.kind != InstKind::Call || u.callee_val_id >= cur_mod_->values.size()) {
+                            assume_only = false; break;
+                        }
+                        const auto &cv = cur_mod_->values[u.callee_val_id];
+                        if (cv.kind != ValueKind::Function || cv.index >= cur_mod_->functions.size() ||
+                            !starts_with(cur_mod_->functions[cv.index].name, "llvm.assume")) {
+                            assume_only = false; break;
+                        }
+                    }
+                    if (!assume_only) break;
+                }
+            }
+            if (assume_only) {
+                out.ssa = (dbs == 1u) ? nir_imm_true(&b_) : nir_imm_intN_t(&b_, 1, dbs);
+                return true;
+            }
             meta_.uses_subgroups = true;
             nir_def *v = a0();
             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
@@ -2115,8 +2326,6 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
             }
             nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
-            uint32_t dnc = 1, dbs = 1; bool dfp = false;
-            get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
             return true;
         }
@@ -2125,7 +2334,86 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), inst.type_id);
             return true;
         }
-        // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
+        // 5. Quad votes, ballot, elect, prefix scans, broadcast & shuffles
+        if (starts_with(op, "air.quad_ballot") && a0()) {
+            meta_.uses_subgroups = true;
+            uint32_t dnc = 1, dbs = 64; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
+            nir_def *b64 = _nir_build_ballot(&b_, 1, 64, cond);
+            nir_def *qbase = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), ~3);
+            nir_def *qmask = nir_iand_imm(&b_, nir_u2u32(&b_, nir_ushr(&b_, b64, qbase)), 0xF);
+            out.ssa = (dbs == 32u) ? qmask : nir_u2uN(&b_, qmask, dbs);
+            return true;
+        }
+        if ((op == "air.quad_any" || starts_with(op, "air.quad_any.") ||
+             op == "air.quad_all" || starts_with(op, "air.quad_all.")) && a0()) {
+            meta_.uses_subgroups = true;
+            const bool is_all = (op == "air.quad_all" || starts_with(op, "air.quad_all."));
+            nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
+            struct _nir_reduce_indices ridx{};
+            ridx.reduction_op = static_cast<unsigned>(is_all ? nir_op_iand : nir_op_ior);
+            ridx.cluster_size = 4u;
+            nir_def *res = _nir_build_reduce(&b_, cond, ridx);
+            uint32_t dnc = 1, dbs = 1; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            out.ssa = (dbs == 1u) ? res : nir_b2iN(&b_, res, dbs);
+            return true;
+        }
+        if (op == "air.quad_is_first" || starts_with(op, "air.quad_is_first.")) {
+            meta_.uses_subgroups = true;
+            nir_def *b64 = _nir_build_ballot(&b_, 1, 64, nir_imm_true(&b_));
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *qbase = nir_iand_imm(&b_, inv, ~3);
+            nir_def *ql = nir_iand_imm(&b_, inv, 3);
+            nir_def *qactive = nir_iand_imm(&b_, nir_u2u32(&b_, nir_ushr(&b_, b64, qbase)), 0xF);
+            nir_def *res = nir_ieq(&b_, ql, nir_find_lsb(&b_, qactive));
+            uint32_t dnc = 1, dbs = 1; bool dfp = false;
+            get_vec_info(inst.type_id, dnc, dbs, dfp);
+            out.ssa = (dbs == 1u) ? res : nir_b2iN(&b_, res, dbs);
+            return true;
+        }
+        if (starts_with(op, "air.quad_broadcast_first.") && a0()) {
+            meta_.uses_subgroups = true;
+            nir_def *b64 = _nir_build_ballot(&b_, 1, 64, nir_imm_true(&b_));
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *qbase = nir_iand_imm(&b_, inv, ~3);
+            nir_def *qactive = nir_iand_imm(&b_, nir_u2u32(&b_, nir_ushr(&b_, b64, qbase)), 0xF);
+            nir_def *first_lane = nir_ior(&b_, qbase, nir_find_lsb(&b_, qactive));
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, first_lane); });
+            return true;
+        }
+        if ((starts_with(op, "air.quad_prefix_inclusive_sum.") ||
+             starts_with(op, "air.quad_prefix_exclusive_sum.") ||
+             starts_with(op, "air.quad_prefix_inclusive_product.") ||
+             starts_with(op, "air.quad_prefix_exclusive_product.")) && a0()) {
+            meta_.uses_subgroups = true;
+            const bool is_inc = contains(op, "_inclusive_");
+            const bool is_prod = contains(op, "_product.");
+            const bool is_fp = contains(op, "f32") || contains(op, "f16");
+            nir_def *b64 = _nir_build_ballot(&b_, 1, 64, nir_imm_true(&b_));
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *qbase = nir_iand_imm(&b_, inv, ~3);
+            nir_def *ql = nir_iand_imm(&b_, inv, 3);
+            nir_def *qactive = nir_iand_imm(&b_, nir_u2u32(&b_, nir_ushr(&b_, b64, qbase)), 0xF);
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                const uint32_t bs = c->bit_size;
+                nir_def *id = is_prod ? (is_fp ? nir_imm_floatN_t(&b_, 1.0, bs) : nir_imm_intN_t(&b_, 1, bs))
+                                      : (is_fp ? nir_imm_floatN_t(&b_, 0.0, bs) : nir_imm_intN_t(&b_, 0, bs));
+                nir_def *acc = is_inc ? c : id;
+                for (uint32_t k = 0; k < 3u; ++k) {
+                    nir_def *ok = nir_iand(&b_, nir_ugt_imm(&b_, ql, static_cast<int>(k)),
+                                           nir_ine_imm(&b_, nir_iand_imm(&b_, qactive, 1u << k), 0));
+                    nir_def *safe_ql = nir_bcsel(&b_, ok, nir_imm_int(&b_, static_cast<int>(k)), ql);
+                    nir_def *lk = _nir_build_shuffle(&b_, c, nir_ior(&b_, qbase, safe_ql));
+                    nir_def *comb = is_prod ? (is_fp ? nir_fmul(&b_, acc, lk) : nir_imul(&b_, acc, lk))
+                                            : (is_fp ? nir_fadd(&b_, acc, lk) : nir_iadd(&b_, acc, lk));
+                    acc = nir_bcsel(&b_, ok, comb, acc);
+                }
+                return acc;
+            });
+            return true;
+        }
         if (starts_with(op, "air.quad_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *qlane = as_u32(a1());
@@ -2177,7 +2465,12 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
-            nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
+            // MSL quad_shuffle_{up,down}: out-of-quad lanes keep the caller lane's own value (do not wrap).
+            nir_def *in_bounds = is_down
+                ? nir_iand(&b_, nir_ult_imm(&b_, d, 4), nir_ult_imm(&b_, nir_iadd(&b_, ql, d), 4))
+                : nir_uge(&b_, ql, d);
+            nir_def *target = nir_bcsel(&b_, in_bounds,
+                                        is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), ql);
             nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;

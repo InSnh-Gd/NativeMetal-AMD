@@ -31,6 +31,34 @@ declare half @air.round.f16(half)
 declare half @air.asin.f16(half)
 declare half @air.acos.f16(half)
 declare float @air.pow.f32(float, float)
+declare void @llvm.assume(i1)
+declare i1 @air.is_uniform.i32(i32)
+declare i32 @air.quad_shuffle_up.i32(i32, i16)
+declare i32 @air.quad_shuffle_down.i32(i32, i16)
+declare i64 @air.quad_ballot(i1)
+declare i1 @air.quad_any(i1)
+declare i1 @air.quad_all(i1)
+declare i1 @air.quad_is_first()
+declare i32 @air.quad_broadcast_first.i32(i32)
+declare i32 @air.quad_prefix_inclusive_sum.i32(i32)
+declare float @air.quad_prefix_exclusive_product.f32(float)
+declare i32 @air.mad_sat.s.i32(i32, i32, i32)
+declare i16 @air.mad_sat.u.i16(i16, i16, i16)
+declare i32 @air.mad_hi.s.i32(i32, i32, i32)
+declare i16 @air.mad_hi.u.i16(i16, i16, i16)
+declare i32 @air.hadd.s.i32(i32, i32)
+declare i32 @air.rhadd.u.i32(i32, i32)
+declare float @air.fract.f32(float)
+declare half @air.fract.f16(half)
+declare i16 @air.extract_bits.s.i16(i16, i32, i32)
+declare i32 @air.extract_bits.u.i32(i32, i32, i32)
+declare i16 @air.insert_bits.i16(i16, i16, i32, i32)
+declare i8 @air.insert_bits.i8(i8, i8, i32, i32)
+declare half @air.tanh.f16(half)
+declare half @air.sinh.f16(half)
+declare half @air.asinh.f16(half)
+declare half @air.atanh.f16(half)
+declare <2 x float> @air.get_sample_position.v2f32(i32)
 
 define void @argbuf_write_kernel(%struct.Args addrspace(1)* %args, i64 addrspace(1)* %src, i32 addrspace(1)* %out) {
 entry:
@@ -139,10 +167,95 @@ entry:
   ret void
 }
 
+define void @quad_and_int_ops_kernel(i32 addrspace(1)* %in_i, float addrspace(1)* %in_f, half addrspace(1)* %in_h, float addrspace(1)* %out, i32 %tid) {
+entry:
+  %pi = getelementptr inbounds i32, i32 addrspace(1)* %in_i, i32 %tid
+  %pf = getelementptr inbounds float, float addrspace(1)* %in_f, i32 %tid
+  %ph = getelementptr inbounds half, half addrspace(1)* %in_h, i32 %tid
+  %iv = load i32, i32 addrspace(1)* %pi, align 4
+  %fv = load float, float addrspace(1)* %pf, align 4
+  %hv = load half, half addrspace(1)* %ph, align 2
+  %qu = call i32 @air.quad_shuffle_up.i32(i32 %iv, i16 1)
+  %qd = call i32 @air.quad_shuffle_down.i32(i32 %qu, i16 2)
+  %cond = icmp ne i32 %qd, 0
+  %qb = call i64 @air.quad_ballot(i1 %cond)
+  %qa = call i1 @air.quad_any(i1 %cond)
+  %ql = call i1 @air.quad_all(i1 %cond)
+  %qf = call i1 @air.quad_is_first()
+  %qbf = call i32 @air.quad_broadcast_first.i32(i32 %qd)
+  %qis = call i32 @air.quad_prefix_inclusive_sum.i32(i32 %qbf)
+  %qep = call float @air.quad_prefix_exclusive_product.f32(float %fv)
+  %ms32 = call i32 @air.mad_sat.s.i32(i32 %qis, i32 %iv, i32 %tid)
+  %iv16 = trunc i32 %iv to i16
+  %ms16 = call i16 @air.mad_sat.u.i16(i16 %iv16, i16 3, i16 5)
+  %mh32 = call i32 @air.mad_hi.s.i32(i32 %ms32, i32 %iv, i32 %tid)
+  %mh16 = call i16 @air.mad_hi.u.i16(i16 %ms16, i16 %iv16, i16 1)
+  %ha = call i32 @air.hadd.s.i32(i32 %mh32, i32 %iv)
+  %rha = call i32 @air.rhadd.u.i32(i32 %ha, i32 %tid)
+  %eb16 = call i16 @air.extract_bits.s.i16(i16 %mh16, i32 %tid, i32 8)
+  %eb32 = call i32 @air.extract_bits.u.i32(i32 %rha, i32 %tid, i32 16)
+  %ib16 = call i16 @air.insert_bits.i16(i16 %eb16, i16 %iv16, i32 4, i32 8)
+  %iv8 = trunc i32 %iv to i8
+  %ib8 = call i8 @air.insert_bits.i8(i8 %iv8, i8 5, i32 2, i32 4)
+  %fr32 = call float @air.fract.f32(float %fv)
+  %fr16 = call half @air.fract.f16(half %hv)
+  %th16 = call half @air.tanh.f16(half %hv)
+  %sh16 = call half @air.sinh.f16(half %hv)
+  %ash16 = call half @air.asinh.f16(half %hv)
+  %ath16 = call half @air.atanh.f16(half %hv)
+  %h0 = fadd half %fr16, %th16
+  %h1 = fadd half %sh16, %ash16
+  %h2 = fadd half %h0, %h1
+  %h3 = fadd half %h2, %ath16
+  %hf = fpext half %h3 to float
+  %qb32 = trunc i64 %qb to i32
+  %fl0 = select i1 %qa, i32 1, i32 0
+  %fl1 = select i1 %ql, i32 2, i32 0
+  %fl2 = select i1 %qf, i32 4, i32 0
+  %ib16e = sext i16 %ib16 to i32
+  %ib8e = zext i8 %ib8 to i32
+  %isum0 = add i32 %eb32, %qb32
+  %isum1 = add i32 %isum0, %fl0
+  %isum2 = add i32 %isum1, %fl1
+  %isum3 = add i32 %isum2, %fl2
+  %isum4 = add i32 %isum3, %ib16e
+  %isum5 = add i32 %isum4, %ib8e
+  %iflt = sitofp i32 %isum5 to float
+  %fsum0 = fadd float %qep, %fr32
+  %fsum1 = fadd float %fsum0, %hf
+  %fsum2 = fadd float %fsum1, %iflt
+  %po = getelementptr inbounds float, float addrspace(1)* %out, i32 %tid
+  store float %fsum2, float addrspace(1)* %po, align 4
+  ret void
+}
+
+define void @is_uniform_assume_only_kernel(i32 addrspace(1)* %in, i32 addrspace(1)* %out, i32 %tid) {
+entry:
+  %v = load i32, i32 addrspace(1)* %in, align 4
+  %u = call i1 @air.is_uniform.i32(i32 %v)
+  call void @llvm.assume(i1 %u)
+  %r = add i32 %v, %tid
+  %po = getelementptr inbounds i32, i32 addrspace(1)* %out, i32 %tid
+  store i32 %r, i32 addrspace(1)* %po, align 4
+  ret void
+}
+
+define <4 x i16> @fs_sample_pos_and_signed_short(i32 %sid) {
+entry:
+  %sp = call <2 x float> @air.get_sample_position.v2f32(i32 %sid)
+  %x = extractelement <2 x float> %sp, i32 0
+  %y = extractelement <2 x float> %sp, i32 1
+  %xi = fptosi float %x to i16
+  %yi = fptosi float %y to i16
+  %r0 = insertelement <4 x i16> <i16 -1, i16 -2, i16 -3, i16 -4>, i16 %xi, i32 0
+  %r1 = insertelement <4 x i16> %r0, i16 %yi, i32 1
+  ret <4 x i16> %r1
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70, !90}
-!air.fragment = !{!20, !30, !80}
+!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110}
+!air.fragment = !{!20, !30, !80, !120}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -207,3 +320,20 @@ entry:
 !93 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half", !"air.arg_name", !"in_h"}
 !94 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
 !95 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!100 = !{ptr @quad_and_int_ops_kernel, !2, !101}
+!101 = !{!102, !103, !104, !105, !106}
+!102 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"int", !"air.arg_name", !"in_i"}
+!103 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in_f"}
+!104 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half", !"air.arg_name", !"in_h"}
+!105 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!106 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!110 = !{ptr @is_uniform_assume_only_kernel, !2, !111}
+!111 = !{!112, !113, !114}
+!112 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!113 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!114 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!120 = !{ptr @fs_sample_pos_and_signed_short, !121, !122}
+!121 = !{!123}
+!122 = !{!124}
+!123 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"short4"}
+!124 = !{i32 0, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sid"}

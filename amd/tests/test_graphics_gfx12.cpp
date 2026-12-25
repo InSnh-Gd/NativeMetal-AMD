@@ -821,10 +821,13 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          lopts.raster_sample_count = 1u;
          lopts.local_size_override[0] = 4u;
       } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel" ||
-                 ep.func_name == "math_edge_cases_kernel") {
+                 ep.func_name == "math_edge_cases_kernel" || ep.func_name == "quad_and_int_ops_kernel" ||
+                 ep.func_name == "is_uniform_assume_only_kernel") {
          lopts.local_size_override[0] = 64u;
          lopts.local_size_override[1] = 1u;
          lopts.local_size_override[2] = 1u;
+      } else if (ep.func_name == "fs_sample_pos_and_signed_short") {
+         lopts.raster_sample_count = 4u;
       }
       gm::air::GmAirNirOutput out = gm::air::lower_air_to_nir(copts, mod, ep, lopts);
       GM_CHECK(out.status == gm::air::GM_AIR_OK && out.nir, out.error_detail.c_str());
@@ -836,6 +839,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       unsigned txf_1d_offset_lod0 = 0, unpack_f16_ops = 0;
       unsigned fb_signed_int_2d = 0, ms_num_samples_bad = 0;
       unsigned fround_even_ops = 0, ftrunc_ops = 0, f2f32_ops = 0, feq_ops = 0;
+      unsigned vote_all_ops = 0, sample_pos_ubo_loads = 0, fs_signed_i16_stores = 0;
+      unsigned bitfield_insert_ops = 0, ffract_ops = 0;
       nir_foreach_function_impl (impl, out.nir) {
          nir_foreach_block (blk, impl) {
             nir_foreach_instr (ins, blk) {
@@ -874,6 +879,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                   if (alu->op == nir_op_ftrunc) ++ftrunc_ops;
                   if (alu->op == nir_op_f2f32) ++f2f32_ops;
                   if (alu->op == nir_op_feq) ++feq_ops;
+                  if (alu->op == nir_op_bitfield_insert) ++bitfield_insert_ops;
+                  if (alu->op == nir_op_ffract) ++ffract_ops;
                } else if (ins->type == nir_instr_type_intrinsic) {
                   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
                   const nir_intrinsic_op op = intr->intrinsic;
@@ -923,6 +930,15 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                       op == nir_intrinsic_bindless_image_sparse_load)
                      cube_loads += nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_CUBE &&
                                    nir_intrinsic_image_array(intr);
+                  if (op == nir_intrinsic_vote_all) ++vote_all_ops;
+                  if (op == nir_intrinsic_load_ubo &&
+                      nir_intrinsic_range_base(intr) == gm::air::kGmStageTableSamplePositionsBase) {
+                     ++sample_pos_ubo_loads;
+                  }
+                  if (op == nir_intrinsic_store_output &&
+                      nir_intrinsic_src_type(intr) == nir_type_int16) {
+                     ++fs_signed_i16_stores;
+                  }
                } else if (ins->type == nir_instr_type_load_const && ep.func_name == "fs_semantics_parity") {
                   const nir_load_const_instr *lc = nir_instr_as_load_const(ins);
                   if (lc->def.num_components == 1u && lc->def.bit_size == 32u && lc->value[0].u32 == 4u)
@@ -1002,11 +1018,45 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          aopts.family = rad.family;
          GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
          GM_CHECK(ares.ok && !ares.code.empty(), ("math_edge_cases_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "quad_and_int_ops_kernel") {
+         GM_CHECK(out.meta.uses_subgroups && ffract_ops >= 2u && f2f32_ops >= 4u &&
+                      bitfield_insert_ops == 0u,
+                  "quad/int/fract/bitfield/hyperbolic lowering must match MSL contracts");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         aopts.requires_simdgroup_32 = true;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("quad_and_int_ops_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "is_uniform_assume_only_kernel") {
+         GM_CHECK(!out.meta.uses_subgroups && vote_all_ops == 0u,
+                  "assume-only air.is_uniform must fold to true without setting uses_subgroups or vote_all");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty() && ares.wave_size == 64u,
+                  ("is_uniform_assume_only_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "fs_sample_pos_and_signed_short") {
+         GM_CHECK(sample_pos_ubo_loads == 1u && fs_signed_i16_stores == 1u,
+                  "air.get_sample_position must load Stage Table sample positions and short4 FS output must carry nir_type_int16");
+         nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "sp_vs");
+         nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+         emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                        0, VARYING_SLOT_POS);
+         vb.shader->num_outputs = 1;
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         gopts.raster_sample_count = 4u;
+         gopts.color_formats[0] = GM_COLOR_FMT_RGBA16_SINT;
+         GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, out.nir, &rad, gopts);
+         ralloc_free(vb.shader);
+         GM_CHECK(pipe.ok && pipe.fs.ok && !pipe.fs.code.empty(),
+                  ("fs_sample_pos_and_signed_short compile failed: " + pipe.error).c_str());
       }
       ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 9u, "all binding regression entry points");
+   GM_CHECK(seen == 12u, "all binding regression entry points");
    return true;
 }
 

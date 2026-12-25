@@ -159,6 +159,21 @@ bool AirToNirLowerer::emit_stage_outputs_list(const std::vector<AirOutputMeta> &
                 // Dense idx.base (0, 1, 2, ...) prevents zero-initialized slot holes whose slot==0
                 // collides with FRAG_RESULT_DEPTH (0) inside fragment output slot lookup!
                 if (om.kind == AirOutputKind::RenderTarget) {
+                    if (!is_fp_type(val.type_id)) {
+                        const bool is_signed_int =
+                            starts_with(om.type_name, "char") ||
+                            starts_with(om.type_name, "short") ||
+                            starts_with(om.type_name, "int");
+                        if (v->bit_size == 1u) {
+                            v = nir_b2i32(&b_, v);
+                            idx.src_type = nir_type_uint32;
+                        } else if (v->bit_size == 8u) {
+                            v = is_signed_int ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v);
+                            idx.src_type = is_signed_int ? nir_type_int32 : nir_type_uint32;
+                        } else if (is_signed_int) {
+                            idx.src_type = static_cast<nir_alu_type>(nir_type_int | v->bit_size);
+                        }
+                    }
                     idx.base = static_cast<int>(next_fout++);
                     if (om.rt_index == 0u && om.rt_color_idx == 1u) {
                         idx.io_semantics.location = FRAG_RESULT_DUAL_SRC_BLEND;
