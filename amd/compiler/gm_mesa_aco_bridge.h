@@ -148,7 +148,7 @@ struct gm_gfx12_rt_lower_options {
    bool allow_multi_level = false;
    uint32_t max_mlas_levels = 1u;
    uint32_t hw_stack_entries = 0u;        /* 0 = auto (16 for 1 RQ, 8 for >1 RQs) */
-   uint32_t sw_scratch_stack_entries = 76u;
+   uint32_t sw_scratch_stack_entries = 64u; /* Power-of-2: folds umod to & 63, offset:0 */
    uint32_t ift_inline_max = 4u;
    bool use_sw_lds_stack_when_fitting = true;
    bool force_scratch_stack = false;

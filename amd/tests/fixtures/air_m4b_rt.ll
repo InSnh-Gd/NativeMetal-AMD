@@ -776,12 +776,45 @@ entry:
   ret void
 }
 
+; Metadata-less Apple macOS 26.7 metalfe intersection function shapes (NO !air.intersection entry)
+define <{ i1, float }> @ift_nometa_aabb_sphere(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %mid = fmul float %tmax, 0.5
+  %ok = fcmp oge float %mid, %tmin
+  %r0 = insertvalue <{ i1, float }> undef, i1 %ok, 0
+  %r1 = insertvalue <{ i1, float }> %r0, float %mid, 1
+  ret <{ i1, float }> %r1
+}
+
+define i1 @ift_nometa_curve_filter(float %u) local_unnamed_addr {
+entry:
+  %ok = fcmp oge float %u, 0.5
+  ret i1 %ok
+}
+
+define i32 @ift_nometa_bad(i32 %x) local_unnamed_addr {
+entry:
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+
+; Apple Clang 21 direct string tags in !air.intersection + 3-field Cycles bbox return <{ i1, i1, float }>
+define <{ i1, i1, float }> @ift_clang21_direct_bbox(<3 x float> %worig, <3 x float> %wdir, float %tmin, float %tmax) local_unnamed_addr {
+entry:
+  %mid = fmul float %tmax, 0.25
+  %ok = fcmp oge float %mid, %tmin
+  %r0 = insertvalue <{ i1, i1, float }> undef, i1 %ok, 0
+  %r1 = insertvalue <{ i1, i1, float }> %r0, i1 true, 1
+  %r2 = insertvalue <{ i1, i1, float }> %r1, float %mid, 2
+  ret <{ i1, i1, float }> %r2
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
 !air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290, !295}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
-!air.intersection = !{!140, !150, !180, !300, !310, !320, !330, !340}
+!air.intersection = !{!140, !150, !180, !300, !310, !320, !330, !340, !350}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -904,3 +937,7 @@ entry:
 !320 = !{ptr @ift_aabb_packed_i64, !141, !142, !143}
 !330 = !{ptr @ift_aabb_v2i32, !141, !142, !143}
 !340 = !{ptr @ift_aabb_bad_f32, !141, !142, !143}
+!350 = !{ptr @ift_clang21_direct_bbox, !141, !351, !"air.bounding_box", !"air.instancing"}
+!351 = !{!352, !353, !146, !147}
+!352 = !{i32 0, !"air.world_space_origin", !"air.arg_type_name", !"float3"}
+!353 = !{i32 1, !"air.world_space_direction", !"air.arg_type_name", !"float3"}

@@ -1157,6 +1157,76 @@ int main(int argc, char **argv) {
                               r.error);
                         ralloc_free(cinout.nir);
                     }
+
+                    /* 6e-iv: Real macOS 26.7 metalfe metadata-less IFT signature fallback + Apple Clang 21
+                     * direct string tags + 3-field Cycles bbox return + fail-closed non-canonical shape. */
+                    {
+                        GmAirLinkedFunctionTarget tb;
+                        tb.module = mod;
+                        tb.entry_name = "ift_nometa_aabb_sphere";
+                        GmAirLoweringOptions bopts;
+                        bopts.intersection_function_tables[1u] = {tb};
+                        bopts.rt_ift_use_remap_table = true;
+                        GmAirNirOutput bnout = lower_air_to_nir(copts, *mod, *ep_air_ift_aabb, bopts);
+                        check(bnout.status == GM_AIR_OK && bnout.nir != nullptr && bnout.meta.rt_uses_ift,
+                              (std::string(fam_tag) + ": metadata-less aabb_sphere signature fallback lowers cleanly")
+                                  .c_str(),
+                              bnout.error_detail);
+                        if (bnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(bnout.nir, &rad_info, aopts);
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                                  (std::string(fam_tag) + ": metadata-less aabb_sphere compiles to GFX12 ACO")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(bnout.nir);
+                        }
+
+                        GmAirLinkedFunctionTarget tc2;
+                        tc2.module = mod;
+                        tc2.entry_name = "ift_nometa_curve_filter";
+                        GmAirLoweringOptions c2opts;
+                        c2opts.intersection_function_tables[1u] = {tc2};
+                        c2opts.rt_ift_use_remap_table = true;
+                        c2opts.rt_enable_sidecar_curves_motion = true;
+                        c2opts.rt_sidecar_slot = 5u;
+                        GmAirNirOutput c2nout = lower_air_to_nir(copts, *mod, *ep_air_curve_ift, c2opts);
+                        check(c2nout.status == GM_AIR_OK && c2nout.nir != nullptr &&
+                                  c2nout.meta.rt_uses_curve && c2nout.meta.rt_uses_ift,
+                              (std::string(fam_tag) + ": metadata-less curve_accept signature fallback lowers cleanly")
+                                  .c_str(),
+                              c2nout.error_detail);
+                        if (c2nout.nir) ralloc_free(c2nout.nir);
+
+                        GmAirLinkedFunctionTarget td;
+                        td.module = mod;
+                        td.entry_name = "ift_clang21_direct_bbox";
+                        GmAirLoweringOptions dopts;
+                        dopts.intersection_function_tables[1u] = {td};
+                        dopts.rt_ift_use_remap_table = true;
+                        GmAirNirOutput dnout = lower_air_to_nir(copts, *mod, *ep_air_ift_aabb, dopts);
+                        const AirEntryPointMeta *ep_direct = find_entry(*mod, "ift_clang21_direct_bbox");
+                        check(ep_direct != nullptr && ep_direct->rt_uses_bounding_box &&
+                                  dnout.status == GM_AIR_OK && dnout.nir != nullptr,
+                              (std::string(fam_tag) + ": Apple Clang 21 direct string tags + 3-field bbox lowers cleanly")
+                                  .c_str(),
+                              dnout.error_detail);
+                        if (dnout.nir) ralloc_free(dnout.nir);
+
+                        GmAirLinkedFunctionTarget tbad;
+                        tbad.module = mod;
+                        tbad.entry_name = "ift_nometa_bad";
+                        GmAirLoweringOptions badopts;
+                        badopts.intersection_function_tables[1u] = {tbad};
+                        badopts.rt_ift_use_remap_table = true;
+                        GmAirNirOutput badnout = lower_air_to_nir(copts, *mod, *ep_air_ift_aabb, badopts);
+                        check(badnout.status == GM_AIR_ERR_MISSING_LINKED_FUNCTION && !badnout.nir,
+                              (std::string(fam_tag) + ": fail-closed reject non-canonical metadata-less IFT target")
+                                  .c_str(),
+                              badnout.error_detail);
+                        if (badnout.nir) ralloc_free(badnout.nir);
+                    }
                 }
 
                 /* 6e-v. Variable-workgroup compute shader (workgroup_size_variable=true, no reqd_workgroup_size):
@@ -1178,12 +1248,62 @@ int main(int argc, char **argv) {
                         auto r = gm_mesa_compile_compute_nir_gfx12(vnout.nir, &rad_info, aopts);
                         check(r.ok && r.rt.used_scratch_stack && !r.rt.used_hw_lds_stack &&
                                   r.rt.stack_lds_bytes == 0u &&
+                                  r.rt.stack_entries == 64u &&
+                                  r.rt.scratch_stack_bytes_per_lane == 256u &&
                                   has_insn(r.disasm, "image_bvh8_intersect_ray") &&
+                                  has_insn(r.disasm, "scratch_load_dword") &&
+                                  has_insn(r.disasm, "scratch_store_dword") &&
+                                  has_insn(r.disasm, "v_and_b32 63") &&
+                                  has_insn(r.disasm, "v_max_i32") &&
+                                  !has_insn(r.disasm, "offset:-4") &&
+                                  !has_insn(r.disasm, "0x1af286bd") &&
                                   !has_insn(r.disasm, "ds_bvh_stack"),
-                              (std::string(fam_tag) + ": variable-WG curve shader compiles to per-lane scratch stack (zero ds_bvh_stack)")
+                              (std::string(fam_tag) + ": variable-WG curve shader compiles to power-of-2 64-entry scratch stack (offset:0, no umod76, no ds_bvh_stack)")
                                   .c_str(),
                               r.error);
                         ralloc_free(vnout.nir);
+                    }
+
+                    /* 6e-vi. Dynamic-WG single-level & MLAS RT with non-trivial runtime ray dir:
+                     * verifies ACO_DEBUG=validateir,validatera passes with killed tied image_bvh8_intersect_ray
+                     * inputs (guards against ACO resolve_vector_operands copy_kill RA corruption). */
+                    if (const AirEntryPointMeta *ep_tri_dyn = find_entry(*mod, "rt_triangle_query")) {
+                        GmAirLoweringOptions dopts;
+                        dopts.dynamic_workgroup_size = true;
+                        GmAirNirOutput dnout = lower_air_to_nir(copts, *mod, *ep_tri_dyn, dopts);
+                        if (dnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.dynamic_workgroup_size = true;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(dnout.nir, &rad_info, aopts);
+                            check(r.ok && r.rt.used_scratch_stack && r.rt.stack_entries == 64u &&
+                                      has_insn(r.disasm, "image_bvh8_intersect_ray") &&
+                                      !has_insn(r.disasm, "offset:-4"),
+                                  (std::string(fam_tag) + ": dynamic-WG instancing triangle RT passes ACO RA validation on 64-entry scratch stack")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(dnout.nir);
+                        }
+                    }
+                    if (const AirEntryPointMeta *ep_mlas_dyn = find_entry(*mod, "rt_air_intersect_mlas4")) {
+                        GmAirLoweringOptions mopts;
+                        mopts.dynamic_workgroup_size = true;
+                        GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_mlas_dyn, mopts);
+                        if (mnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.dynamic_workgroup_size = true;
+                            aopts.rt_opts.allow_multi_level = true;
+                            aopts.rt_opts.max_mlas_levels = 4u;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
+                            check(r.ok && r.rt.used_scratch_stack && r.rt.stack_entries == 64u &&
+                                      has_insn(r.disasm, "image_bvh8_intersect_ray") &&
+                                      !has_insn(r.disasm, "offset:-4"),
+                                  (std::string(fam_tag) + ": dynamic-WG MLAS-4 RT passes ACO RA validation with killed tied bvh8 inputs")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(mnout.nir);
+                        }
                     }
 
                     GmAirNirOutput vnout_bad = lower_air_to_nir(copts, *mod, *ep_var_wg_curve, vopts);

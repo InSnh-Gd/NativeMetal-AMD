@@ -103,7 +103,9 @@ IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) 
                             std::string s;
                             if (!md_str(an->operands[oi], s)) continue;
                             if (s == "air.origin" || s == "air.direction" ||
+                                s == "air.world_space_origin" || s == "air.world_space_direction" ||
                                 s == "air.min_distance" || s == "air.max_distance" ||
+                                s == "air.distance" ||
                                 s == "air.barycentric_coord" || s == "air.curve_parameter" ||
                                 s == "air.primitive_id" || s == "air.geometry_id" ||
                                 s == "air.instance_id" || s == "air.user_instance_id" ||
@@ -126,22 +128,101 @@ IftTargetSig inspect_ift_target_sig(const AirModule &tm, const AirFunction &tf) 
             }
             for (size_t oi = 3; oi < en->operands.size(); ++oi) {
                 const AirMetadata *ext = get_md(en->operands[oi]);
-                if (!ext || ext->kind != MdKind::Node || ext->operands.empty()) continue;
+                if (!ext) continue;
+                auto apply_kind_tag = [&](const std::string &ts) {
+                    if (ts == "bounding_box" || ts == "air.bounding_box") {
+                        sig.kind = IftTargetKind::BoundingBox;
+                    } else if (ts == "curve" || ts == "air.curve") {
+                        sig.kind = IftTargetKind::Curve;
+                    } else if ((ts == "triangle" || ts == "air.triangle") &&
+                               sig.kind == IftTargetKind::Unknown) {
+                        sig.kind = IftTargetKind::Triangle;
+                    }
+                };
+                if (ext->kind == MdKind::String) {
+                    apply_kind_tag(ext->str);
+                    continue;
+                }
+                if (ext->kind != MdKind::Node || ext->operands.empty()) continue;
                 std::string tag;
                 if (!md_str(ext->operands[0], tag) || tag != "air.intersection_tags") continue;
                 for (size_t ti = 1; ti < ext->operands.size(); ++ti) {
                     std::string ts;
                     if (!md_str(ext->operands[ti], ts)) continue;
-                    if (ts == "bounding_box") {
-                        sig.kind = IftTargetKind::BoundingBox;
-                    } else if (ts == "curve") {
-                        sig.kind = IftTargetKind::Curve;
-                    } else if (ts == "triangle" && sig.kind == IftTargetKind::Unknown) {
-                        sig.kind = IftTargetKind::Triangle;
-                    }
+                    apply_kind_tag(ts);
                 }
             }
             break;
+        }
+    }
+
+    /* Apple macOS 26.7 metalfe omits !air.intersection metadata on linked intersection
+     * functions in some bitcode units (e.g. aabb_sphere, curve_accept_upper_half).
+     * Keep !air.intersection primary; when absent, fall back deterministically only on
+     * exact canonical Metal intersection function AIR signatures (fail closed otherwise). */
+    if (sig.kind == IftTargetKind::Unknown && tf.func_type_id < tm.types.size() &&
+        tm.types[tf.func_type_id].kind == TypeKind::Function) {
+        const AirType &ft = tm.types[tf.func_type_id];
+        const uint32_t ret_tid = ft.elem_type;
+        const auto &params = tf.arg_type_ids.empty() ? ft.fields : tf.arg_type_ids;
+        auto is_f32 = [&](uint32_t tid) -> bool {
+            return tid < tm.types.size() && tm.types[tid].kind == TypeKind::Float;
+        };
+        auto is_i1 = [&](uint32_t tid) -> bool {
+            return tid < tm.types.size() && tm.types[tid].kind == TypeKind::Integer &&
+                   tm.types[tid].bit_width == 1u;
+        };
+        auto is_vec_f32 = [&](uint32_t tid, uint32_t n) -> bool {
+            return tid < tm.types.size() && tm.types[tid].kind == TypeKind::Vector &&
+                   tm.types[tid].count == n && is_f32(tm.types[tid].elem_type);
+        };
+        auto is_i1_ret = [&](uint32_t tid) -> bool {
+            if (is_i1(tid)) return true;
+            return tid < tm.types.size() && tm.types[tid].kind == TypeKind::Struct &&
+                   tm.types[tid].fields.size() == 1u && is_i1(tm.types[tid].fields[0]);
+        };
+        auto match_bbox_ret = [&](uint32_t tid, int32_t &out_acc, int32_t &out_dist) -> bool {
+            if (tid >= tm.types.size() || tm.types[tid].kind != TypeKind::Struct) return false;
+            const auto &fs = tm.types[tid].fields;
+            if (fs.size() == 2u) {
+                if (is_i1(fs[0]) && is_f32(fs[1])) { out_acc = 0; out_dist = 1; return true; }
+                if (is_f32(fs[0]) && is_i1(fs[1])) { out_acc = 1; out_dist = 0; return true; }
+            } else if (fs.size() == 3u) {
+                if (is_i1(fs[0]) && is_i1(fs[1]) && is_f32(fs[2])) {
+                    out_acc = 0; out_dist = 2; return true;
+                }
+                if (is_f32(fs[0]) && is_i1(fs[1]) && is_i1(fs[2])) {
+                    out_acc = 1; out_dist = 0; return true;
+                }
+            }
+            return false;
+        };
+
+        int32_t acc_f = -1, dist_f = -1;
+        if (params.size() == 4u && is_vec_f32(params[0], 3u) && is_vec_f32(params[1], 3u) &&
+            is_f32(params[2]) && is_f32(params[3]) && match_bbox_ret(ret_tid, acc_f, dist_f)) {
+            sig.kind = IftTargetKind::BoundingBox;
+            sig.arg_tags = {"air.origin", "air.direction", "air.min_distance", "air.max_distance"};
+            sig.arg_buffer_slots.assign(4u, UINT32_MAX);
+            sig.ret_accept_field = acc_f;
+            sig.ret_distance_field = dist_f;
+        } else if (params.size() == 1u && is_f32(params[0]) && is_i1_ret(ret_tid)) {
+            sig.kind = IftTargetKind::Curve;
+            sig.arg_tags = {"air.curve_parameter"};
+            sig.arg_buffer_slots.assign(1u, UINT32_MAX);
+        } else if (params.size() == 2u && is_f32(params[0]) && is_vec_f32(params[1], 2u) &&
+                   is_i1_ret(ret_tid)) {
+            sig.kind = IftTargetKind::Triangle;
+            sig.arg_tags = {"air.distance", "air.barycentric_coord"};
+            sig.arg_buffer_slots.assign(2u, UINT32_MAX);
+        } else if (params.size() == 1u && is_vec_f32(params[0], 2u) && is_i1_ret(ret_tid)) {
+            sig.kind = IftTargetKind::Triangle;
+            sig.arg_tags = {"air.barycentric_coord"};
+            sig.arg_buffer_slots.assign(1u, UINT32_MAX);
+        } else if (params.empty() && is_i1_ret(ret_tid)) {
+            sig.kind = IftTargetKind::Triangle;
+            sig.arg_tags.clear();
+            sig.arg_buffer_slots.clear();
         }
     }
     return sig;
@@ -944,11 +1025,20 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                         .ray_query_value = has_instancing
                                                ? nir_ray_query_value_intersection_object_ray_direction
                                                : nir_ray_query_value_world_ray_direction);
+                } else if (tag == "air.world_space_origin") {
+                    av.ssa = nir_rq_load(&b_, 3, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_world_ray_origin);
+                } else if (tag == "air.world_space_direction") {
+                    av.ssa = nir_rq_load(&b_, 3, 32, &rq->def, .committed = false,
+                                         .ray_query_value = nir_ray_query_value_world_ray_direction);
                 } else if (tag == "air.min_distance") {
                     av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
                                          .ray_query_value = nir_ray_query_value_tmin);
                 } else if (tag == "air.max_distance") {
                     av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = true,
+                                         .ray_query_value = nir_ray_query_value_intersection_t);
+                } else if (tag == "air.distance") {
+                    av.ssa = nir_rq_load(&b_, 1, 32, &rq->def, .committed = false,
                                          .ray_query_value = nir_ray_query_value_intersection_t);
                 } else if (tag == "air.barycentric_coord") {
                     av.ssa = nir_rq_load(&b_, 2, 32, &rq->def, .committed = false,
@@ -1014,13 +1104,19 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                     acc_idx = static_cast<size_t>(sig.ret_accept_field);
                     dist_idx = static_cast<size_t>(sig.ret_distance_field);
                 } else {
-                    const uint32_t t0 = b_ret.agg[0].type_id;
-                    const uint32_t t1 = b_ret.agg[1].type_id;
-                    const bool f0_fp = (t0 < tm.types.size() && tm.types[t0].kind == TypeKind::Float);
-                    const bool f1_int = (t1 < tm.types.size() && tm.types[t1].kind == TypeKind::Integer);
-                    if (f0_fp && f1_int) {
-                        dist_idx = 0u;
-                        acc_idx = 1u;
+                    int32_t first_int = -1;
+                    int32_t first_fp = -1;
+                    for (size_t fi = 0; fi < b_ret.agg.size(); ++fi) {
+                        const uint32_t ft = b_ret.agg[fi].type_id;
+                        if (ft >= tm.types.size()) continue;
+                        if (first_int < 0 && tm.types[ft].kind == TypeKind::Integer)
+                            first_int = static_cast<int32_t>(fi);
+                        if (first_fp < 0 && tm.types[ft].kind == TypeKind::Float)
+                            first_fp = static_cast<int32_t>(fi);
+                    }
+                    if (first_int >= 0 && first_fp >= 0) {
+                        acc_idx = static_cast<size_t>(first_int);
+                        dist_idx = static_cast<size_t>(first_fp);
                     }
                 }
                 out_acc = b_ret.agg[acc_idx].ssa;

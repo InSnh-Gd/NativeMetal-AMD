@@ -806,6 +806,24 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
             if (md_is_string(mod, entry_md->operands[k], direct_tag)) {
                 if (direct_tag == "air.early_fragment_tests") {
                     ep.early_fragment_tests = true;
+                } else if (direct_tag == "air.triangle") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_triangle = true;
+                } else if (direct_tag == "air.bounding_box") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_bounding_box = true;
+                } else if (direct_tag == "air.curve") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_curve = true;
+                } else if (direct_tag == "air.motion") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_motion = true;
+                } else if (direct_tag == "air.instancing") {
+                    ep.uses_rt = true;
+                } else if (direct_tag == "air.multi_level_instancing") {
+                    ep.uses_rt = true;
+                    ep.rt_uses_multi_level = true;
+                    if (ep.rt_max_instancing_levels < 2u) ep.rt_max_instancing_levels = 2u;
                 }
                 continue;
             }

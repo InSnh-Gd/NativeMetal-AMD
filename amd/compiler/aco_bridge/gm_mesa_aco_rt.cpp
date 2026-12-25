@@ -149,6 +149,8 @@ enum RqStateField : unsigned {
    RQ_LVL_INST_ADDR1,
    RQ_LVL_INST_ADDR2,
    RQ_LVL_INST_ADDR3,
+   RQ_MLAS_CUR_ORIG,
+   RQ_MLAS_CUR_DIR,
    RQ_FULL_COUNT,
 };
 
@@ -235,6 +237,8 @@ const glsl_type *make_rq_struct_type(bool allow_mlas, uint32_t sw_stack_entries)
       set(RQ_LVL_INST_ADDR1, glsl_uint64_t_type(), "lvl_iaddr1");
       set(RQ_LVL_INST_ADDR2, glsl_uint64_t_type(), "lvl_iaddr2");
       set(RQ_LVL_INST_ADDR3, glsl_uint64_t_type(), "lvl_iaddr3");
+      set(RQ_MLAS_CUR_ORIG, glsl_vec_type(3), "mlas_cur_orig");
+      set(RQ_MLAS_CUR_DIR, glsl_vec_type(3), "mlas_cur_dir");
    }
    return glsl_struct_type(f, allow_mlas ? RQ_FULL_COUNT : RQ_BASE_COUNT,
                            allow_mlas ? "gm_rt_rq_mlas" : "gm_rt_rq", false);
@@ -459,6 +463,8 @@ void emit_lower_rq_init(nir_builder *b, nir_intrinsic_instr *intr,
 
    if (info.allow_mlas) {
       rq_st(b, rq, RQ_TRAV_INST_LEVEL, nir_imm_int(b, 0));
+      rq_st(b, rq, RQ_MLAS_CUR_ORIG, origin);
+      rq_st(b, rq, RQ_MLAS_CUR_DIR, dir);
       is_st(b, closest, ISEC_INST_LEVEL, nir_imm_int(b, 0));
       is_st(b, cand, ISEC_INST_LEVEL, nir_imm_int(b, 0));
       for (unsigned i = 0; i < kGfx12MaxMlasLevels; ++i) {
@@ -602,6 +608,8 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                      rq_st(b, rq, RQ_TRAV_BVH, p_bvh);
                      rq_st(b, rq, RQ_TRAV_ORIGIN, p_orig);
                      rq_st(b, rq, RQ_TRAV_DIR, p_dir);
+                     rq_st(b, rq, RQ_MLAS_CUR_ORIG, p_orig);
+                     rq_st(b, rq, RQ_MLAS_CUR_DIR, p_dir);
                      rq_st(b, rq, RQ_TRAV_INST_LEVEL, pm1);
                      is_st(b, cand, ISEC_INST_LEVEL, pm1);
                      nir_push_if(b, nir_ine_imm(b, pm1, 0));
@@ -682,16 +690,21 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
 
          nir_def *cur_bvh = rq_ld(b, rq, RQ_TRAV_BVH);
          nir_def *global_node = nir_iadd(b, cur_bvh, nir_u2u64(b, node));
-         nir_def *pre_orig = rq_ld(b, rq, RQ_TRAV_ORIGIN);
-         nir_def *pre_dir = rq_ld(b, rq, RQ_TRAV_DIR);
 
-         /* GFX12 hardware 8-wide BVH ray intersection instruction (image_bvh8_intersect_ray) */
+         /* GFX12 hardware 8-wide BVH ray intersection instruction (image_bvh8_intersect_ray).
+          * Keep its tied origin/dir inputs dead after the instruction so ACO never keeps
+          * vector-aligned tied operands live across the call (avoids extra VGPR copies and
+          * guards against ACO's resolve_vector_operands copy_kill bug on both single-level
+          * and MLAS traversal). */
          nir_def *res = nir_bvh8_intersect_ray_amd(
              b, 32, desc, nir_unpack_64_2x32(b, cur_bvh), cull_shift,
-             nir_load_var(b, test_tmax), pre_orig, pre_dir, node);
+             nir_load_var(b, test_tmax), rq_ld(b, rq, RQ_TRAV_ORIGIN),
+             rq_ld(b, rq, RQ_TRAV_DIR), node);
          nir_store_var(b, intrin_res, nir_channels(b, res, 0xFF), 0xFF);
-         rq_st(b, rq, RQ_TRAV_ORIGIN, nir_channels(b, res, 0x7u << 10));
-         rq_st(b, rq, RQ_TRAV_DIR, nir_channels(b, res, 0x7u << 13));
+         nir_def *new_orig = nir_channels(b, res, 0x7u << 10);
+         nir_def *new_dir = nir_channels(b, res, 0x7u << 13);
+         rq_st(b, rq, RQ_TRAV_ORIGIN, new_orig);
+         rq_st(b, rq, RQ_TRAV_DIR, new_dir);
 
          nir_push_if(b, nir_test_mask(b, node, kGfx12BvhNodeBoxMask));
          {
@@ -705,8 +718,10 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                        : nir_ine_imm(b, rq_ld(b, rq, RQ_TRAV_INST_BOT), kGfx12BvhNoInstanceRoot);
                nir_push_if(b, nir_ior(b, inst_culled, depth_exceeded));
                {
-                  rq_st(b, rq, RQ_TRAV_ORIGIN, pre_orig);
-                  rq_st(b, rq, RQ_TRAV_DIR, pre_dir);
+                  rq_st(b, rq, RQ_TRAV_ORIGIN,
+                        info.allow_mlas ? rq_ld(b, rq, RQ_MLAS_CUR_ORIG) : rq_ld(b, rq, RQ_ORIGIN));
+                  rq_st(b, rq, RQ_TRAV_DIR,
+                        info.allow_mlas ? rq_ld(b, rq, RQ_MLAS_CUR_DIR) : rq_ld(b, rq, RQ_DIR));
                   if (info.use_bvh_stack_rtn) {
                      nir_store_var(b, intrin_res,
                                    nir_vector_insert_imm(b, nir_load_var(b, intrin_res),
@@ -725,6 +740,8 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                   if (info.allow_mlas) {
                      nir_def *clvl = rq_ld(b, rq, RQ_TRAV_INST_LEVEL);
                      nir_def *cstack = rq_ld(b, rq, RQ_TRAV_STACK);
+                     nir_def *saved_orig = rq_ld(b, rq, RQ_MLAS_CUR_ORIG);
+                     nir_def *saved_dir = rq_ld(b, rq, RQ_MLAS_CUR_DIR);
                      for (unsigned lv = 0; lv < kGfx12MaxMlasLevels; ++lv) {
                         nir_def *eq = nir_ieq_imm(b, clvl, lv);
                         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_TOP_STACK0 + lv),
@@ -734,10 +751,10 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                               nir_bcsel(b, eq, cur_bvh,
                                         rq_ld(b, rq, static_cast<RqStateField>(RQ_LVL_BVH0 + lv))));
                         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_ORIG0 + lv),
-                              nir_bcsel(b, eq, pre_orig,
+                              nir_bcsel(b, eq, saved_orig,
                                         rq_ld(b, rq, static_cast<RqStateField>(RQ_LVL_ORIG0 + lv))));
                         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_DIR0 + lv),
-                              nir_bcsel(b, eq, pre_dir,
+                              nir_bcsel(b, eq, saved_dir,
                                         rq_ld(b, rq, static_cast<RqStateField>(RQ_LVL_DIR0 + lv))));
                         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_INST_TOP0 + lv),
                               nir_bcsel(b, eq, node,
@@ -749,6 +766,8 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                               nir_bcsel(b, eq, inst_addr,
                                         is_ld(b, cand, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + lv))));
                      }
+                     rq_st(b, rq, RQ_MLAS_CUR_ORIG, new_orig);
+                     rq_st(b, rq, RQ_MLAS_CUR_DIR, new_dir);
                      nir_def *nlvl = nir_iadd_imm(b, clvl, 1);
                      rq_st(b, rq, RQ_TRAV_INST_LEVEL, nlvl);
                      is_st(b, cand, ISEC_INST_LEVEL, nlvl);
@@ -788,15 +807,14 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                            emit_sw_stack_store(b, info, rq, sp, ch);
                            nir_def *nst = nir_iadd_imm(b, st, stride);
                            rq_st(b, rq, RQ_TRAV_STACK, nst);
-                           if (i == 1u) {
-                              nir_def *wm = nir_imax(
-                                  b, rq_ld(b, rq, RQ_TRAV_WATERMARK),
-                                  nir_iadd_imm(b, nst, -static_cast<int>(info.stack_entries * stride)));
-                              rq_st(b, rq, RQ_TRAV_WATERMARK, wm);
-                           }
                         }
                         nir_pop_if(b, nullptr);
                      }
+                     nir_def *wm = nir_imax(
+                         b, rq_ld(b, rq, RQ_TRAV_WATERMARK),
+                         nir_iadd_imm(b, rq_ld(b, rq, RQ_TRAV_STACK),
+                                      -static_cast<int>(info.stack_entries * stride)));
+                     rq_st(b, rq, RQ_TRAV_WATERMARK, wm);
                      rq_st(b, rq, RQ_TRAV_CUR_NODE, nir_channel(b, res, 0));
                   }
                   nir_push_else(b, nullptr);
