@@ -1,6 +1,6 @@
 # NativeMetal-AMD
 
-Standalone AMD RDNA 4 (GFX1200 / GFX1201) fork of [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) implementing a C++20 `AIR -> NIR -> ACO -> GFX12 ISA` compiler pipeline without `libLLVM` or SPIR-V (`libvtn`) for [Garnet](https://github.com/InSnh-Gd/Garnet).
+Standalone AMD RDNA 4 (GFX1200 / GFX1201) fork of [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) implementing a C++20 `AIR -> NIR -> ACO -> GFX12 ISA` compiler pipeline without `libLLVM` or SPIR-V (`libvtn`) for [GarnetRX](https://github.com/InSnh-Gd/GarnetRX).
 
 ## Provenance & Licensing
 
