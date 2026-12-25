@@ -1216,7 +1216,9 @@ private:
 
     nir_def *try_fold_const_global_load(nir_variable *var, nir_def *byte_off, uint32_t res_tid);
 
-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u);
+    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out,
+                    uint32_t load_val_id = 0u,
+                    enum gl_access_qualifier extra_access = static_cast<enum gl_access_qualifier>(0));
 
     static bool ptr_tree_is_dead_or_null(const PointerRef &p, int depth = 0);
 
@@ -1224,7 +1226,8 @@ private:
 
     static bool ptr_tree_has_writable_leaf(const PointerRef &p, int depth = 0);
 
-    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align);
+    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align,
+                     enum gl_access_qualifier extra_access = static_cast<enum gl_access_qualifier>(0));
 
     bool lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32_t opcode, AirVal &out);
 
@@ -1245,13 +1248,15 @@ private:
                           nir_atomic_op aop,
                           nir_def *val,
                           bool force_local,
-                          nir_def *&out_def);
+                          nir_def *&out_def,
+                          enum gl_access_qualifier extra_access = ACCESS_COHERENT);
 
     bool lower_atomic_cmpxchg(const PointerRef &ptr,
                               nir_def *cmp,
                               nir_def *nw,
                               bool force_local,
-                              nir_def *&out_def);
+                              nir_def *&out_def,
+                              enum gl_access_qualifier extra_access = ACCESS_COHERENT);
 
     bool lower_texture_call(const std::string &name,
                             const AirInst &inst,

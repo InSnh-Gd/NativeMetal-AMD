@@ -746,11 +746,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             name == "air.get_num_samples") {
             const uint32_t raw_ns = opts_.single_sample
                 ? 1u
-                : ((opts_.raster_sample_count > 1u)
-                       ? opts_.raster_sample_count
-                       : ((entry_.stage == AirStage::Fragment && opts_.local_size_override[0] > 1u)
-                              ? opts_.local_size_override[0]
-                              : 1u));
+                : ((opts_.raster_sample_count > 1u) ? opts_.raster_sample_count : 1u);
             const uint32_t ns = (raw_ns == 2u || raw_ns == 4u || raw_ns == 8u) ? raw_ns : 1u;
             out.ssa = (name == "air.get_num_samples.i16")
                 ? nir_imm_intN_t(&b_, ns, 16)
@@ -794,17 +790,36 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
 
-        // Pack / Unpack helpers (both air.unpack.unorm4x8.* and air.unpack.unorm.4x8.* spellings)
+        // Pack / Unpack helpers (both air.unpack.unorm4x8.* and air.unpack.unorm.4x8.* spellings).
+        // Honor inst.type_id for 16-bit half outputs; when allow_fp16 is disabled, round through
+        // f16 -> f32 so value precision matches half while keeping 32-bit SSA consistency.
+        auto finalize_unpack_result = [&](nir_def *v) -> nir_def * {
+            uint32_t dnc = 1, dbs = 32; bool dfp = true;
+            const bool has_ty = get_vec_info(inst.type_id, dnc, dbs, dfp);
+            const bool is_half_ty =
+                (inst.type_id < cur_mod_->types.size()) &&
+                (cur_mod_->types[inst.type_id].kind == TypeKind::Half ||
+                 (cur_mod_->types[inst.type_id].kind == TypeKind::Vector &&
+                  cur_mod_->types[inst.type_id].elem_type < cur_mod_->types.size() &&
+                  cur_mod_->types[cur_mod_->types[inst.type_id].elem_type].kind == TypeKind::Half));
+            const bool want_half_prec = is_half_ty || contains(name, "f16");
+            if ((has_ty && dbs == 16u) || (!has_ty && want_half_prec && opts_.allow_fp16)) {
+                return nir_f2f16(&b_, v);
+            }
+            if (want_half_prec) {
+                return nir_f2f32(&b_, nir_f2f16(&b_, v));
+            }
+            return v;
+        };
         if ((starts_with(name, "air.unpack.unorm.rgb10a2.") || starts_with(name, "air.unpack.unorm10a2.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *u = as_u32(args[0].ssa);
-            const uint32_t bs = (contains(name, "f16") && opts_.allow_fp16) ? 16u : 32u;
             nir_def *c0 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, u, 0x3FF)), 1.0 / 1023.0);
             nir_def *c1 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 10), 0x3FF)), 1.0 / 1023.0);
             nir_def *c2 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 20), 0x3FF)), 1.0 / 1023.0);
             nir_def *c3 = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_ushr_imm(&b_, u, 30)), 1.0 / 3.0);
             nir_def *v = nir_vec4(&b_, c0, c1, c2, c3);
-            out.ssa = (bs == 16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.rgb10a2.") || starts_with(name, "air.pack.unorm10a2.")) &&
@@ -822,7 +837,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.4x8.") || starts_with(name, "air.pack.unorm4x8.")) &&
@@ -835,7 +850,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(name, "air.unpack.snorm.4x8.") || starts_with(name, "air.unpack.snorm4x8.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_snorm_4x8(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
         if ((starts_with(name, "air.pack.snorm.4x8.") || starts_with(name, "air.pack.snorm4x8.")) &&
@@ -848,7 +863,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(name, "air.unpack.unorm.2x16.") || starts_with(name, "air.unpack.unorm2x16.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_unorm_2x16(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
         if ((starts_with(name, "air.pack.unorm.2x16.") || starts_with(name, "air.pack.unorm2x16.")) &&
@@ -861,7 +876,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(name, "air.unpack.snorm.2x16.") || starts_with(name, "air.unpack.snorm2x16.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *v = nir_unpack_snorm_2x16(&b_, as_u32(args[0].ssa));
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
         if ((starts_with(name, "air.pack.snorm.2x16.") || starts_with(name, "air.pack.snorm2x16.")) &&
@@ -891,7 +906,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *g = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 5), 0x3F)), 1.0 / 63.0);
             nir_def *bl = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, u, 11), 0x1F)), 1.0 / 31.0);
             nir_def *v = nir_vec3(&b_, r, g, bl);
-            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+            out.ssa = finalize_unpack_result(v);
             return true;
         }
 
@@ -921,13 +936,17 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             _nir_build_barrier(&b_, idx);
             return true;
         }
-        if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
-            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
-            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
+        if ((starts_with(name, "air.store.device_coherent.") ||
+             starts_with(name, "air.store.system_coherent.")) && args.size() >= 2) {
+            const auto coh = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4, coh);
+            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4, coh);
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
         }
-        if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
-            return lower_load(args[0].ptr, inst.type_id, 4, out);
+        if ((starts_with(name, "air.load.device_coherent.") ||
+             starts_with(name, "air.load.system_coherent.")) && !args.empty() && args[0].is_ptr) {
+            const auto coh = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            return lower_load(args[0].ptr, inst.type_id, 4, out, 0u, coh);
         }
         if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
             args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
@@ -953,13 +972,65 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
             }
             const PointerRef &ptr = args[0].ptr;
+            const nir_variable_mode atom_modes =
+                is_local ? nir_var_mem_shared
+                         : static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_global);
+            auto decode_atomic_sync = [&](size_t order_idx, size_t fail_order_idx, size_t scope_idx,
+                                          bool &want_release, bool &want_acquire, mesa_scope &mscope) {
+                uint64_t ord = 0u;
+                if (order_idx < args.size() && args[order_idx].ssa) {
+                    if (!eval_const_u64(args[order_idx].ssa, ord)) ord = 5u;
+                }
+                uint64_t ford = 0u;
+                if (fail_order_idx < args.size() && args[fail_order_idx].ssa) {
+                    if (!eval_const_u64(args[fail_order_idx].ssa, ford)) ford = 5u;
+                }
+                want_release = (ord == 3u || ord == 4u || ord == 5u);
+                want_acquire = (ord == 2u || ord == 4u || ord == 5u) ||
+                               (ford == 2u || ford == 4u || ford == 5u);
+                mscope = is_local ? SCOPE_WORKGROUP : SCOPE_DEVICE;
+                uint64_t sc = 0xFFFFu;
+                if (scope_idx < args.size() && args[scope_idx].ssa && eval_const_u64(args[scope_idx].ssa, sc)) {
+                    switch (sc) {
+                        case 0u: mscope = SCOPE_INVOCATION; break;
+                        case 4u: mscope = SCOPE_SUBGROUP; break;
+                        case 1u: mscope = SCOPE_WORKGROUP; break;
+                        case 2u:
+                        case 3u: mscope = SCOPE_DEVICE; break;
+                        default: break;
+                    }
+                }
+            };
+            auto emit_atomic_barrier = [&](bool is_release, mesa_scope mscope) {
+                if (mscope <= SCOPE_INVOCATION) return;
+                struct _nir_barrier_indices bidx{};
+                bidx.execution_scope = SCOPE_NONE;
+                bidx.memory_scope = mscope;
+                bidx.memory_modes = atom_modes;
+                bidx.memory_semantics = static_cast<nir_memory_semantics>(
+                    is_release ? (NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE)
+                               : (NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE));
+                _nir_build_barrier(&b_, bidx);
+            };
+
             if (contains(name, ".load.")) {
-                return lower_load(ptr, inst.type_id, 4, out);
+                bool rel = false, acq = false; mesa_scope mscope = SCOPE_DEVICE;
+                decode_atomic_sync(1u, SIZE_MAX, 2u, rel, acq, mscope);
+                const auto lacc = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                if (!lower_load(ptr, inst.type_id, 4, out, 0u, lacc)) return false;
+                if (acq) emit_atomic_barrier(false, mscope);
+                return true;
             }
             if (contains(name, ".store.") && args.size() >= 2) {
-                return lower_store(ptr, args[1], 4);
+                bool rel = false, acq = false; mesa_scope mscope = SCOPE_DEVICE;
+                decode_atomic_sync(2u, SIZE_MAX, 3u, rel, acq, mscope);
+                if (rel) emit_atomic_barrier(true, mscope);
+                const auto sacc = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                return lower_store(ptr, args[1], 4, sacc);
             }
             if (contains(name, ".cmpxchg.")) {
+                bool rel = false, acq = false; mesa_scope mscope = SCOPE_DEVICE;
+                decode_atomic_sync(3u, 4u, 5u, rel, acq, mscope);
                 // AIR compare-exchange-weak takes a pointer to the expected value:
                 //   (ptr addrspace(1) addr, ptr expected, i32 desired, order, order, scope, volatile)
                 // Load *expected, run the hardware CAS, then write the observed value back to
@@ -970,8 +1041,11 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                     if (!expected.ssa) {
                         return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing expected value");
                     }
+                    if (rel) emit_atomic_barrier(true, mscope);
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, expected.ssa, args[2].ssa, is_local, old)) return false;
+                    if (!lower_atomic_cmpxchg(ptr, expected.ssa, args[2].ssa, is_local, old, ACCESS_COHERENT))
+                        return false;
+                    if (acq) emit_atomic_barrier(false, mscope);
                     AirVal observed;
                     observed.type_id = inst.type_id;
                     observed.ssa = old;
@@ -981,13 +1055,18 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 }
                 // Legacy scalar form: (ptr, expected_value, desired_value, ...).
                 if (args.size() >= 3 && args[1].ssa && args[2].ssa) {
+                    if (rel) emit_atomic_barrier(true, mscope);
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old, ACCESS_COHERENT))
+                        return false;
+                    if (acq) emit_atomic_barrier(false, mscope);
                     out.ssa = old;
                     return true;
                 }
             }
             if (args.size() >= 2 && args[1].ssa) {
+                bool rel = false, acq = false; mesa_scope mscope = SCOPE_DEVICE;
+                decode_atomic_sync(2u, SIZE_MAX, 3u, rel, acq, mscope);
                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
                 const bool is_s = contains(name, ".s.");
                 nir_def *val = args[1].ssa;
@@ -1002,8 +1081,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 else if (contains(name, ".max.")) op_str = "max";
                 else return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
                 const nir_atomic_op aop = map_atomic_op(op_str, is_s, is_fp);
+                if (rel) emit_atomic_barrier(true, mscope);
                 nir_def *old = nullptr;
-                if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
+                if (!lower_atomic_rmw(ptr, aop, val, is_local, old, ACCESS_COHERENT)) return false;
+                if (acq) emit_atomic_barrier(false, mscope);
                 out.ssa = old;
                 return true;
             }

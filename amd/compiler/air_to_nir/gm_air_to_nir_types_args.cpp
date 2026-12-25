@@ -1160,6 +1160,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::LayerId: {
                 uint32_t lbase = 0;
                 if (!alloc_frag_input_base(lbase)) return false;
+                meta_.input_interp_by_slot[VARYING_SLOT_LAYER] = 1u;
                 struct _nir_load_input_indices idx{};
                 idx.base = static_cast<int>(lbase);
                 idx.range = 1;
@@ -1172,6 +1173,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::ViewportIndex: {
                 uint32_t vbase = 0;
                 if (!alloc_frag_input_base(vbase)) return false;
+                meta_.input_interp_by_slot[VARYING_SLOT_VIEWPORT] = 1u;
                 struct _nir_load_input_indices idx{};
                 idx.base = static_cast<int>(vbase);
                 idx.range = 1;
@@ -1189,6 +1191,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     // for primitive ID.
                     uint32_t pbase = 0;
                     if (!alloc_frag_input_base(pbase)) return false;
+                    meta_.input_interp_by_slot[VARYING_SLOT_PRIMITIVE_ID] = 1u;
                     struct _nir_load_input_indices idx{};
                     idx.base = static_cast<int>(pbase);
                     idx.range = 1;
@@ -1218,8 +1221,10 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
                 const bool is_ms_fb = !opts_.single_sample &&
                                       (arg.tex_dim == 6u || arg.sample_interp ||
-                                       (entry_.stage == AirStage::Fragment &&
-                                        (opts_.raster_sample_count > 1u || opts_.local_size_override[0] > 1u)));
+                                       (entry_.stage == AirStage::Fragment && opts_.raster_sample_count > 1u));
+                const bool is_signed_int = !fp && (starts_with(arg.type_name, "char") ||
+                                                   starts_with(arg.type_name, "short") ||
+                                                   starts_with(arg.type_name, "int"));
                 // Lower [[color(i)]] framebuffer fetch through the Stage Binding Table handle.
                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 3u : 2u);
                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
@@ -1229,7 +1234,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 tex->is_array = true;
                 tex->coord_components = 3;
                 tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
-                                    : static_cast<nir_alu_type>(nir_type_uint | bs);
+                                    : static_cast<nir_alu_type>((is_signed_int ? nir_type_int : nir_type_uint) | bs);
                 unsigned si = 0;
                 if (opts_.bindless) {
                     tex->src[si++] = nir_tex_src_for_ssa(

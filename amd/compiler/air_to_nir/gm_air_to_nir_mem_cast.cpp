@@ -262,7 +262,14 @@ nir_def * AirToNirLowerer::try_fold_const_global_load(nir_variable *var, nir_def
         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
     }
 
-bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id) {
+bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out,
+                                 uint32_t load_val_id, enum gl_access_qualifier extra_access) {
+        const bool is_coh_or_vol =
+            (static_cast<unsigned>(extra_access) & (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0u;
+        auto merge_acc = [&](unsigned base) -> enum gl_access_qualifier {
+            if (is_coh_or_vol) base &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
+            return static_cast<enum gl_access_qualifier>(base | static_cast<unsigned>(extra_access));
+        };
         out.type_id = res_tid;
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
@@ -388,7 +395,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                                                     : nir_imm_int(&b_, static_cast<int>(foff));
                 }
                 AirVal fv;
-                if (!lower_load(fp, st.fields[fi], 1, fv)) return false;
+                if (!lower_load(fp, st.fields[fi], 1, fv, 0u, extra_access)) return false;
                 out.agg.push_back(std::move(fv));
             }
             return true;
@@ -408,7 +415,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                                                     : nir_imm_int(&b_, static_cast<int>(ei * stride));
                 }
                 AirVal ev;
-                if (!lower_load(ep, at.elem_type, 1, ev)) return false;
+                if (!lower_load(ep, at.elem_type, 1, ev, 0u, extra_access)) return false;
                 out.agg.push_back(std::move(ev));
             }
             return true;
@@ -442,14 +449,15 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_load(chosen, res_tid, align, out);
+                return lower_load(chosen, res_tid, align, out, 0u, extra_access);
             }
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
             tp.byte_offset = off;
             fp_p.byte_offset = off;
             AirVal tv, fv;
-            if (!lower_load(tp, res_tid, align, tv) || !lower_load(fp_p, res_tid, align, fv)) return false;
+            if (!lower_load(tp, res_tid, align, tv, 0u, extra_access) ||
+                !lower_load(fp_p, res_tid, align, fv, 0u, extra_access)) return false;
             if (!tv.is_ptr || !fv.is_ptr) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "Selected pointer load yielded non-pointer");
             const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
             out.is_ptr = true;
@@ -553,9 +561,10 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             if (ptr.kind == PtrKind::GlobalAddr) {
                 nir_def *addr = effective_global_va(ptr);
                 struct _nir_load_global_indices gidx{};
-                if (ptr.is_constant_space) {
-                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-                }
+                unsigned base_acc = ptr.is_constant_space
+                                        ? static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                                        : 0u;
+                gidx.access = merge_acc(base_acc);
                 gidx.align_mul = std::max(8u, align);
                 gidx.align_offset = 0;
                 nir_def *pair = _nir_build_load_global(&b_, 2, 32, addr, gidx);
@@ -568,7 +577,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 // spvDynamicOffsets into base_va + dyn_off when present!) so constant offsets
                 // lower to hardware ubo_load in the preamble and dynamic offsets use legacy backend's
                 // dedicated Constant Cache (ubo_load) with zero TP contention or SP Memory Read!
-                if (load_val_id != 0u && !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                if (!is_coh_or_vol && load_val_id != 0u && !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
                     can_promote_argbuf_tp_in_stage()) {
                     uint32_t tp_slot = UINT32_MAX;
                     bool has_folded_dyn = false;
@@ -652,11 +661,13 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                     !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
                     ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
                 (void)is_cfg_ro_direct;
+                unsigned base_acc = 0u;
                 if (ptr.address_space == 2u) {
-                    idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                    base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                 } else if (!(ptr.access & GM_AIR_ACCESS_WRITE)) {
-                    idx.access = ACCESS_NON_WRITEABLE;
+                    base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE);
                 }
+                idx.access = merge_acc(base_acc);
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
                 nir_def *pair = _nir_build_load_ssbo(&b_, 2, 32, buf, off, idx);
@@ -789,9 +800,8 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
-            const enum gl_access_qualifier gacc = ptr.is_constant_space
-                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : static_cast<enum gl_access_qualifier>(0);
+            const enum gl_access_qualifier gacc = merge_acc(
+                ptr.is_constant_space ? static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) : 0u);
             nir_def *v = nullptr;
             if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
@@ -825,7 +835,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             nir_def *buf = opts_.bindless
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
-            if (ptr.is_promoted_tp_u8_buf && opts_.bindless && load_bs == 8u && nc == 1u) {
+            if (!is_coh_or_vol && ptr.is_promoted_tp_u8_buf && opts_.bindless && load_bs == 8u && nc == 1u) {
                 // Pure-i8 promoted Tier-2 ArgBuf buffer packed as 1D u8_buf 1D buffer texture:
                 // emit single-instruction nir_texop_txf (GLSL_SAMPLER_DIM_BUF) -> hardware
                 // `isam.base1.1d (u32)(x)` through 32 KiB/SP TP L1 cache (zero shift/mask/cov)!
@@ -860,11 +870,13 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             // Scalar cache (SMEM/K$) reordering is permitted strictly for Metal constant
             // address space (addrspace(2)); device buffers remain on VMEM to stay coherent
             // with writable aliases in the same dispatch or command buffer.
+            unsigned base_acc = 0u;
             if (ptr.address_space == 2u) {
-                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             } else if (!(ptr.access & GM_AIR_ACCESS_WRITE)) {
-                idx.access = ACCESS_NON_WRITEABLE;
+                base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE);
             }
+            idx.access = merge_acc(base_acc);
             idx.align_mul = eff_align;
             idx.align_offset = 0;
             nir_def *v = nullptr;
@@ -1028,7 +1040,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_load(chosen, res_tid, align, out);
+                return lower_load(chosen, res_tid, align, out, 0u, extra_access);
             }
             const bool t_dead = ptr_tree_is_dead_or_null(*ptr.sel_true);
             const bool f_dead = ptr_tree_is_dead_or_null(*ptr.sel_false);
@@ -1040,21 +1052,21 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 // Fall through to honest failure below
             } else if (t_ok && !f_ok && !f_dead) {
                 tp.byte_offset = off;
-                return lower_load(tp, res_tid, align, out);
+                return lower_load(tp, res_tid, align, out, 0u, extra_access);
             } else if (f_ok && !t_ok && !t_dead) {
                 fp_p.byte_offset = off;
-                return lower_load(fp_p, res_tid, align, out);
+                return lower_load(fp_p, res_tid, align, out, 0u, extra_access);
             } else {
                 nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
                 tp.byte_offset = off;
                 fp_p.byte_offset = off;
                 nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
                 AirVal tv = t_ok ? AirVal{} : make_zero_val(res_tid);
-                if (t_ok && !lower_load(tp, res_tid, align, tv)) return false;
+                if (t_ok && !lower_load(tp, res_tid, align, tv, 0u, extra_access)) return false;
                 if (tv.ssa) nir_store_var(&b_, tmp, tv.ssa, (1u << tv.ssa->num_components) - 1u);
                 nir_push_else(&b_, nif);
                 AirVal fv = f_ok ? AirVal{} : make_zero_val(res_tid);
-                if (f_ok && !lower_load(fp_p, res_tid, align, fv)) return false;
+                if (f_ok && !lower_load(fp_p, res_tid, align, fv, 0u, extra_access)) return false;
                 if (fv.ssa) nir_store_var(&b_, tmp, fv.ssa, (1u << fv.ssa->num_components) - 1u);
                 nir_pop_if(&b_, nif);
                 out.ssa = nir_load_var(&b_, tmp);
@@ -1134,7 +1146,8 @@ bool AirToNirLowerer::ptr_tree_has_writable_leaf(const PointerRef &p, int depth)
         }
     }
 
-bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align,
+                                  enum gl_access_qualifier extra_access) {
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             return true;
@@ -1152,7 +1165,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                     element.ssa = nir_channel(&b_, lane, i);
                     PointerRef at = ptr;
                     at.byte_offset = nir_iadd_imm(&b_, off, i * lane->bit_size / 8);
-                    if (!lower_store(at, element, lane->bit_size / 8)) return false;
+                    if (!lower_store(at, element, lane->bit_size / 8, extra_access)) return false;
                 }
                 return true;
             }
@@ -1185,7 +1198,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                     fp.byte_offset = fp.byte_offset ? nir_iadd_imm(&b_, fp.byte_offset, static_cast<int>(foff))
                                                     : nir_imm_int(&b_, static_cast<int>(foff));
                 }
-                if (!lower_store(fp, val.agg[fi], 1)) return false;
+                if (!lower_store(fp, val.agg[fi], 1, extra_access)) return false;
             }
             return true;
         }
@@ -1201,7 +1214,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                     ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
                                                     : nir_imm_int(&b_, static_cast<int>(ei * stride));
                 }
-                if (!lower_store(ep, val.agg[ei], 1)) return false;
+                if (!lower_store(ep, val.agg[ei], 1, extra_access)) return false;
             }
             return true;
         }
@@ -1211,7 +1224,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_store(chosen, val, align);
+                return lower_store(chosen, val, align, extra_access);
             }
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
@@ -1219,9 +1232,9 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             fp_p.byte_offset = off;
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
-            bool ok = lower_store(tp, val, align);
+            bool ok = lower_store(tp, val, align, extra_access);
             nir_push_else(&b_, nif);
-            if (ok) ok = lower_store(fp_p, val, align);
+            if (ok) ok = lower_store(fp_p, val, align, extra_access);
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
             return ok;
@@ -1268,6 +1281,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             if (ptr.kind == PtrKind::GlobalAddr) {
                 nir_def *addr = effective_global_va(ptr);
                 struct _nir_store_global_indices gidx{};
+                gidx.access = extra_access;
                 gidx.write_mask = 0x3u;
                 gidx.align_mul = std::max(4u, align);
                 gidx.align_offset = 0;
@@ -1280,6 +1294,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
                 struct _nir_store_ssbo_indices idx{};
+                idx.access = extra_access;
                 idx.write_mask = 0x3u;
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
@@ -1388,6 +1403,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             const uint32_t elem_bytes = std::max(1u, bs / 8u);
             if (nc <= 4u) {
                 struct _nir_store_global_indices gidx{};
+                gidx.access = extra_access;
                 gidx.write_mask = wrmask;
                 gidx.align_mul = eff_align;
                 gidx.align_offset = 0;
@@ -1400,6 +1416,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                     for (uint32_t k = 0; k < chunk; ++k) clanes[k] = nir_channel(&b_, sv, ci + k);
                     nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
                     struct _nir_store_global_indices gidx{};
+                    gidx.access = extra_access;
                     gidx.write_mask = (1u << chunk) - 1u;
                     gidx.align_mul = eff_align;
                     gidx.align_offset = 0;
@@ -1414,6 +1431,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_store_ssbo_indices idx{};
+            idx.access = extra_access;
             idx.write_mask = wrmask;
             idx.align_mul = eff_align;
             idx.align_offset = 0;
@@ -1484,7 +1502,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_store(chosen, val, align);
+                return lower_store(chosen, val, align, extra_access);
             }
             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
             const bool f_writable = ptr_tree_has_writable_leaf(*ptr.sel_false);
@@ -1500,10 +1518,10 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
             bool ok = true;
-            if (t_writable) ok = lower_store(tp, val, align);
+            if (t_writable) ok = lower_store(tp, val, align, extra_access);
             if (f_writable) {
                 nir_push_else(&b_, nif);
-                if (ok) ok = lower_store(fp_p, val, align);
+                if (ok) ok = lower_store(fp_p, val, align, extra_access);
             }
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
@@ -1835,7 +1853,7 @@ nir_def * AirToNirLowerer::lower_air_convert(const std::string &name, nir_def *s
         return nullptr;
     }
 
-bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop, nir_def *val, bool force_local, nir_def *&out_def) {
+bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop, nir_def *val, bool force_local, nir_def *&out_def, enum gl_access_qualifier extra_access) {
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
         if (ptr.kind == PtrKind::PredicatedOff) {
             out_def = nir_imm_zero(&b_, val ? val->num_components : 1u, val ? val->bit_size : 32u);
@@ -1846,7 +1864,7 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_atomic_rmw(chosen, aop, val, force_local, out_def);
+                return lower_atomic_rmw(chosen, aop, val, force_local, out_def, extra_access);
             }
             const struct glsl_type *vt = (val->bit_size == 64) ? glsl_uint64_t_type()
                                        : ((val->bit_size == 16) ? glsl_uint16_t_type() : glsl_uint_type());
@@ -1858,11 +1876,11 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
             nir_def *tv = nullptr;
-            bool ok = lower_atomic_rmw(tp, aop, val, force_local, tv);
+            bool ok = lower_atomic_rmw(tp, aop, val, force_local, tv, extra_access);
             if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
             nir_push_else(&b_, nif);
             nir_def *fv = nullptr;
-            if (ok) ok = lower_atomic_rmw(fp_p, aop, val, force_local, fv);
+            if (ok) ok = lower_atomic_rmw(fp_p, aop, val, force_local, fv, extra_access);
             if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
@@ -1875,6 +1893,7 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
             // and only reads src[0] -> fold shared_base + off into src[0] and set idx.base = 0!
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_shared_atomic_indices idx{};
+            idx.access = extra_access;
             idx.base = 0;
             idx.atomic_op = aop;
             out_def = _nir_build_shared_atomic(&b_, val->bit_size, sh_off, val, idx);
@@ -1883,6 +1902,7 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_indices gidx{};
+            gidx.access = extra_access;
             gidx.atomic_op = aop;
             out_def = _nir_build_global_atomic(&b_, val->bit_size, addr, val, gidx);
             return true;
@@ -1893,12 +1913,13 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_indices idx{};
+        idx.access = extra_access;
         idx.atomic_op = aop;
         out_def = _nir_build_ssbo_atomic(&b_, val->bit_size, buf, off, val, idx);
         return true;
     }
 
-bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, nir_def *nw, bool force_local, nir_def *&out_def) {
+bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, nir_def *nw, bool force_local, nir_def *&out_def, enum gl_access_qualifier extra_access) {
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
         if (ptr.kind == PtrKind::PredicatedOff) {
             out_def = nir_imm_zero(&b_, cmp ? cmp->num_components : 1u, cmp ? cmp->bit_size : 32u);
@@ -1909,7 +1930,7 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_atomic_cmpxchg(chosen, cmp, nw, force_local, out_def);
+                return lower_atomic_cmpxchg(chosen, cmp, nw, force_local, out_def, extra_access);
             }
             const struct glsl_type *vt = (cmp->bit_size == 64) ? glsl_uint64_t_type()
                                        : ((cmp->bit_size == 16) ? glsl_uint16_t_type() : glsl_uint_type());
@@ -1921,11 +1942,11 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
             nir_def *tv = nullptr;
-            bool ok = lower_atomic_cmpxchg(tp, cmp, nw, force_local, tv);
+            bool ok = lower_atomic_cmpxchg(tp, cmp, nw, force_local, tv, extra_access);
             if (ok && tv) nir_store_var(&b_, tmp, tv, 1);
             nir_push_else(&b_, nif);
             nir_def *fv = nullptr;
-            if (ok) ok = lower_atomic_cmpxchg(fp_p, cmp, nw, force_local, fv);
+            if (ok) ok = lower_atomic_cmpxchg(fp_p, cmp, nw, force_local, fv, extra_access);
             if (ok && fv) nir_store_var(&b_, tmp, fv, 1);
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
@@ -1937,6 +1958,7 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
             // shared atomic offset folding: fold shared_base + off into src[0] and set idx.base = 0!
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_shared_atomic_swap_indices idx{};
+            idx.access = extra_access;
             idx.base = 0;
             idx.atomic_op = nir_atomic_op_cmpxchg;
             out_def = _nir_build_shared_atomic_swap(&b_, cmp->bit_size, sh_off, cmp, nw, idx);
@@ -1945,6 +1967,7 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_swap_indices gidx{};
+            gidx.access = extra_access;
             gidx.atomic_op = nir_atomic_op_cmpxchg;
             out_def = _nir_build_global_atomic_swap(&b_, cmp->bit_size, addr, cmp, nw, gidx);
             return true;
@@ -1955,6 +1978,7 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_swap_indices idx{};
+        idx.access = extra_access;
         idx.atomic_op = nir_atomic_op_cmpxchg;
         out_def = _nir_build_ssbo_atomic_swap(&b_, cmp->bit_size, buf, off, cmp, nw, idx);
         return true;

@@ -356,6 +356,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
+                idx.access = ACCESS_COHERENT;
                 idx.src_type = store_src_type;
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
             } else {
@@ -363,6 +364,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
+                idx.access = ACCESS_COHERENT;
                 idx.src_type = store_src_type;
                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
                                        coord, eff_sample_idx, color, lod, idx);
@@ -453,6 +455,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.image_dim = dim;
                     aidx.image_array = is_array;
                     aidx.format = afmt;
+                    aidx.access = ACCESS_COHERENT;
                     aidx.atomic_op = nir_atomic_op_cmpxchg;
                     old_scalar = _nir_build_bindless_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
                 } else {
@@ -460,6 +463,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.image_dim = dim;
                     aidx.image_array = is_array;
                     aidx.format = afmt;
+                    aidx.access = ACCESS_COHERENT;
                     aidx.atomic_op = nir_atomic_op_cmpxchg;
                     old_scalar = _nir_build_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
                 }
@@ -478,6 +482,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.image_dim = dim;
                     aidx.image_array = is_array;
                     aidx.format = afmt;
+                    aidx.access = ACCESS_COHERENT;
                     aidx.atomic_op = aop;
                     old_scalar = _nir_build_bindless_image_atomic(&b_, val_s->bit_size, h, coord, sample0, val_s, aidx);
                 } else {
@@ -485,6 +490,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.image_dim = dim;
                     aidx.image_array = is_array;
                     aidx.format = afmt;
+                    aidx.access = ACCESS_COHERENT;
                     aidx.atomic_op = aop;
                     old_scalar = _nir_build_image_atomic(&b_, val_s->bit_size, h, coord, sample0, val_s, aidx);
                 }
@@ -623,6 +629,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_CUBE);
                 nir_intrinsic_set_image_array(load, is_array);
                 nir_intrinsic_set_format(load, PIPE_FORMAT_NONE);
+                if ((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u || contains(name, ".device_coherent.")) {
+                    nir_intrinsic_set_access(load, ACCESS_COHERENT);
+                }
                 nir_intrinsic_set_dest_type(load, dest_alu);
                 nir_def_init(&load->instr, &load->def, comps, bits);
                 nir_builder_instr_insert(&b_, &load->instr);
@@ -633,11 +642,19 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
                 arr_idx = as_u32(args[ai++].ssa);
             }
-            // Wire optional vector texel offset (e.g. <2 x i32> / <2 x i16>) directly onto spatial coord!
-            if (!is_ms && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components > 1) {
-                nir_def *off_v = as_i32_sext(args[ai++].ssa);
-                if (!is_const_zero_vec(off_v)) {
-                    coord = nir_iadd(&b_, resize_vec(coord, spatial_c), resize_vec(off_v, spatial_c));
+            // Wire optional texel offset (vector <2/3 x i32/i16> for 2D/3D, or scalar i32/i16 for
+            // 1D when trailing (offset, lod, access) operands are present) directly onto spatial coord.
+            if (!is_ms && ai < args.size() && args[ai].ssa) {
+                const bool is_vec_offset = (spatial_c > 1u && args[ai].ssa->num_components > 1u);
+                const bool is_1d_scalar_offset =
+                    (dim == GLSL_SAMPLER_DIM_1D && spatial_c == 1u &&
+                     args[ai].ssa->num_components == 1u && (ai + 2u) < args.size() &&
+                     args[ai + 1u].ssa && args[ai + 2u].ssa);
+                if (is_vec_offset || is_1d_scalar_offset) {
+                    nir_def *off_v = as_i32_sext(args[ai++].ssa);
+                    if (!is_const_zero_vec(off_v)) {
+                        coord = nir_iadd(&b_, resize_vec(coord, spatial_c), resize_vec(off_v, spatial_c));
+                    }
                 }
             }
             if (is_array && arr_idx) {
@@ -650,24 +667,39 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
-            // A texture instruction may be merged with, or moved across, the shader's own writes. A
-            // texture the shader can write is therefore read with an image load. Cube reads stay on the
-            // sampler path, which selects the face; sparse reads need its residency status.
-            if (opts_.bindless && !feedback && (rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u &&
+            // A texture instruction may be merged with, or moved across, the shader's own writes
+            // or device-coherent writes. Writable or device_coherent textures therefore read with
+            // an ACCESS_COHERENT image load (using sparse_load when residency feedback is needed).
+            const bool is_dev_coh_tex = contains(name, ".device_coherent.");
+            if (opts_.bindless && (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) || is_dev_coh_tex) &&
                 dim != GLSL_SAMPLER_DIM_CUBE) {
                 const bool one_sample = is_ms && opts_.single_sample;
                 nir_def *zero = nir_imm_int(&b_, 0);
                 nir_def *sel = extra->num_components > 1u ? nir_channel(&b_, extra, 0) : extra;
+                const enum glsl_sampler_dim img_dim = one_sample ? GLSL_SAMPLER_DIM_2D : dim;
+                const bool has_lod = !is_ms && dim != GLSL_SAMPLER_DIM_BUF;
+                nir_def *handle = make_tex_bindless_handle(rtex_ptr);
+                nir_def *icoord = resize_vec(resize_vec(coord, ccomps), 4);
+                nir_def *isample = (is_ms && !one_sample) ? sel : zero;
+                nir_def *ilod = has_lod ? sel : zero;
+                if (feedback) {
+                    struct _nir_bindless_image_sparse_load_indices sli{};
+                    sli.image_dim = img_dim;
+                    sli.image_array = is_array;
+                    sli.format = PIPE_FORMAT_NONE;
+                    sli.access = ACCESS_COHERENT;
+                    sli.dest_type = dest_alu;
+                    return unpack_result(_nir_build_bindless_image_sparse_load(
+                        &b_, 5, bits, handle, icoord, isample, ilod, sli));
+                }
                 struct _nir_bindless_image_load_indices li{};
-                li.image_dim = one_sample ? GLSL_SAMPLER_DIM_2D : dim;
+                li.image_dim = img_dim;
                 li.image_array = is_array;
                 li.format = PIPE_FORMAT_NONE;
+                li.access = ACCESS_COHERENT;
                 li.dest_type = dest_alu;
-                const bool has_lod = !is_ms && dim != GLSL_SAMPLER_DIM_BUF;
                 return unpack_result(_nir_build_bindless_image_load(
-                    &b_, 4, bits, make_tex_bindless_handle(rtex_ptr),
-                    resize_vec(resize_vec(coord, ccomps), 4), is_ms && !one_sample ? sel : zero,
-                    has_lod ? sel : zero, li));
+                    &b_, 4, bits, handle, icoord, isample, ilod, li));
             }
 
             std::vector<nir_tex_src> srcs;
@@ -977,12 +1009,23 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
         args[1].ptr.address_space!=4 || !vec2(3) || !vec2(5) || !args[6].ssa ||
         !zero(7))
         return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock operation "+name);
-    const bool is_f32 = contains(name, ".v4f32") || contains(name, ".v2f32") || contains(name, ".f32");
-    const unsigned elem_bits = is_f32 ? 32u : 16u;
-    const unsigned count = (contains(name, ".v4f16") || contains(name, ".v4f32")) ? 4u
-                         : (contains(name, ".v2f16") || contains(name, ".v2f32")) ? 2u
-                         : (contains(name, ".f16") || contains(name, ".f32"))     ? 1u
-                                                                                  : 0u;
+    const size_t dot = name.rfind('.');
+    const std::string tail = (dot != std::string::npos) ? name.substr(dot + 1u) : std::string();
+    const bool is_fp = (tail == "v4f32" || tail == "v2f32" || tail == "f32" ||
+                        tail == "v4f16" || tail == "v2f16" || tail == "f16");
+    const bool is_int = (tail == "v4i32" || tail == "v2i32" || tail == "i32" ||
+                         tail == "v4i16" || tail == "v2i16" || tail == "i16");
+    const bool is_signed = is_int && contains(name, ".s.");
+    const unsigned elem_bits =
+        (tail == "v4f32" || tail == "v2f32" || tail == "f32" ||
+         tail == "v4i32" || tail == "v2i32" || tail == "i32") ? 32u : 16u;
+    const unsigned count =
+        (tail == "v4f16" || tail == "v4f32" || tail == "v4i16" || tail == "v4i32") ? 4u
+      : (tail == "v2f16" || tail == "v2f32" || tail == "v2i16" || tail == "v2i32") ? 2u
+      : (tail == "f16"   || tail == "f32"   || tail == "i16"   || tail == "i32")   ? 1u
+                                                                                    : 0u;
+    if (!is_fp && !is_int)
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock element type: " + name);
     uint64_t region=0;
     if (!count || count*(elem_bits/8u)>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
         (region && !vec2(4)))
@@ -1017,14 +1060,20 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
     nir_def *address=nir_iadd(&b_,base,nir_imul_imm(&b_,index,imageblock_stride_));
     struct _nir_load_shared_indices load{};
     load.align_mul=elem_bits/8u;
-    nir_def *v=_nir_build_load_shared(&b_,count,elem_bits,address,load);
-    nir_def *color=resize_vec(v->bit_size == 32 ? v : nir_f2f32(&b_,v),4);
-    nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
+    nir_def *v = _nir_build_load_shared(&b_, count, elem_bits, address, load);
+    nir_def *v32 = v;
+    if (v->bit_size != 32u) {
+        if (is_fp) v32 = nir_f2f32(&b_, v);
+        else v32 = is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v);
+    }
+    nir_def *color = resize_vec(v32, 4);
+    nir_def *coord = resize_vec(nir_iadd(&b_, dst, delta), 4);
     struct _nir_bindless_image_store_indices write{};
-    write.image_dim=GLSL_SAMPLER_DIM_2D;
-    write.format=PIPE_FORMAT_NONE;
-    write.src_type=nir_type_float32;
-    _nir_build_bindless_image_store(&b_,texture,coord,nir_imm_int(&b_,0),color,lod,write);
+    write.image_dim = GLSL_SAMPLER_DIM_2D;
+    write.format = PIPE_FORMAT_NONE;
+    write.access = ACCESS_COHERENT;
+    write.src_type = is_fp ? nir_type_float32 : (is_signed ? nir_type_int32 : nir_type_uint32);
+    _nir_build_bindless_image_store(&b_, texture, coord, nir_imm_int(&b_, 0), color, lod, write);
     nir_pop_loop(&b_,x.first);
     nir_pop_loop(&b_,y.first);
     return true;

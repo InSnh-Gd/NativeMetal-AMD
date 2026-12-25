@@ -1690,8 +1690,13 @@ bool link_fragment_inputs_by_name(const GmAirReflectionMeta &producer, GmAirNirO
     std::unordered_map<uint32_t, uint32_t> interp;
     for (const auto &[slot, name] : fragment.meta.input_name_by_slot)
         if (is_generic(slot) && (read & BITFIELD64_BIT(slot))) names[remap[slot]] = name;
-    for (const auto &[slot, mode] : fragment.meta.input_interp_by_slot)
-        if (is_generic(slot) && (read & BITFIELD64_BIT(slot))) interp[remap[slot]] = mode;
+    for (const auto &[slot, mode] : fragment.meta.input_interp_by_slot) {
+        if (is_generic(slot)) {
+            if (read & BITFIELD64_BIT(slot)) interp[remap[slot]] = mode;
+        } else {
+            interp[slot] = mode;
+        }
+    }
     fragment.meta.input_name_by_slot = std::move(names);
     fragment.meta.input_interp_by_slot = std::move(interp);
     return true;

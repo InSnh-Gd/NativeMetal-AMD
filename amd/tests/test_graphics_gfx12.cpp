@@ -799,7 +799,8 @@ test_tensor_stages(const struct radeon_info &rad, const nir_shader_compiler_opti
 
 /* AIR functions of fixtures/air_binding_regressions.bc. */
 bool
-test_binding_air(const nir_shader_compiler_options &nir_opts, const fs::path &bc)
+test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_options &nir_opts,
+                 const fs::path &bc)
 {
    std::vector<uint8_t> raw;
    GM_CHECK(read_file_bytes(bc, raw), "read air_binding_regressions.bc");
@@ -810,54 +811,187 @@ test_binding_air(const nir_shader_compiler_options &nir_opts, const fs::path &bc
 
    gm::air::GmAirCompilerOptions copts;
    copts.nir_options = &nir_opts;
-   gm::air::GmAirLoweringOptions lopts;
-   lopts.bindless = true;
-   lopts.tier2_argbuf = true;
    unsigned seen = 0;
    for (const auto &ep : mod.entries) {
+      gm::air::GmAirLoweringOptions lopts;
+      lopts.bindless = true;
+      lopts.tier2_argbuf = true;
+      if (ep.func_name == "fs_semantics_parity") {
+         /* Single-sample FS with stale local_size_override[0]==4 must NOT misclassify as MSAA. */
+         lopts.raster_sample_count = 1u;
+         lopts.local_size_override[0] = 4u;
+      } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel") {
+         lopts.local_size_override[0] = 64u;
+         lopts.local_size_override[1] = 1u;
+         lopts.local_size_override[2] = 1u;
+      }
       gm::air::GmAirNirOutput out = gm::air::lower_air_to_nir(copts, mod, ep, lopts);
       GM_CHECK(out.status == gm::air::GM_AIR_OK && out.nir, out.error_detail.c_str());
-      unsigned stores = 0, size_queries = 0, lod_queries = 0, level_queries = 0, texel_fetches = 0, cube_loads = 0, by_six = 0;
+      unsigned stores = 0, size_queries = 0, lod_queries = 0, level_queries = 0;
+      unsigned texel_fetches = 0, texel_fetches_ms = 0, cube_loads = 0, by_six = 0;
+      unsigned coh_loads = 0, coh_stores = 0, coh_atomics = 0;
+      unsigned rel_barriers = 0, acq_barriers = 0;
+      unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0;
+      unsigned txf_1d_offset_lod0 = 0, unpack_f16_ops = 0;
+      unsigned fb_signed_int_2d = 0, ms_num_samples_bad = 0;
       nir_foreach_function_impl (impl, out.nir) {
          nir_foreach_block (blk, impl) {
             nir_foreach_instr (ins, blk) {
                if (ins->type == nir_instr_type_tex) {
-                  const nir_texop op = nir_instr_as_tex(ins)->op;
+                  const nir_tex_instr *tex = nir_instr_as_tex(ins);
+                  const nir_texop op = tex->op;
                   lod_queries += op == nir_texop_lod;
                   level_queries += op == nir_texop_query_levels;
                   texel_fetches += op == nir_texop_txf;
+                  texel_fetches_ms += op == nir_texop_txf_ms;
+                  if (op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_1D) {
+                     int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+                     int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+                     if (ci >= 0 && li >= 0 && nir_src_is_const(tex->src[li].src) &&
+                         nir_src_as_uint(tex->src[li].src) == 0u) {
+                        nir_instr *cins = nir_def_instr(tex->src[ci].src.ssa);
+                        if (cins && cins->type == nir_instr_type_alu &&
+                            nir_instr_as_alu(cins)->op == nir_op_iadd) {
+                           ++txf_1d_offset_lod0;
+                        }
+                     }
+                  }
+                  if (op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                      tex->dest_type == nir_type_int32) {
+                     ++fb_signed_int_2d;
+                  }
                } else if (ins->type == nir_instr_type_alu) {
                   const nir_alu_instr *alu = nir_instr_as_alu(ins);
                   by_six += alu->op == nir_op_udiv && nir_src_is_const(alu->src[1].src) &&
                             nir_src_as_uint(alu->src[1].src) == 6u;
+                  if (alu->op == nir_op_f2f16 && alu->def.bit_size == 16u &&
+                      alu->def.num_components == 4u) {
+                     ++unpack_f16_ops;
+                  }
                } else if (ins->type == nir_instr_type_intrinsic) {
-                  const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+                  const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+                  const nir_intrinsic_op op = intr->intrinsic;
                   stores += op == nir_intrinsic_store_global || op == nir_intrinsic_store_ssbo;
                   size_queries += op == nir_intrinsic_get_ssbo_size;
-                  if (op == nir_intrinsic_bindless_image_load || op == nir_intrinsic_bindless_image_sparse_load)
-                     cube_loads += nir_intrinsic_image_dim(nir_instr_as_intrinsic(ins)) == GLSL_SAMPLER_DIM_CUBE &&
-                                   nir_intrinsic_image_array(nir_instr_as_intrinsic(ins));
+                  if (op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_global) {
+                     unsigned acc = nir_intrinsic_access(intr);
+                     if ((acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) ==
+                             (ACCESS_COHERENT | ACCESS_VOLATILE) &&
+                         (acc & ACCESS_CAN_REORDER) == 0u) {
+                        ++coh_loads;
+                     }
+                  }
+                  if (op == nir_intrinsic_store_ssbo || op == nir_intrinsic_store_global) {
+                     unsigned acc = nir_intrinsic_access(intr);
+                     if ((acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) ==
+                         (ACCESS_COHERENT | ACCESS_VOLATILE)) {
+                        ++coh_stores;
+                     }
+                  }
+                  if (op == nir_intrinsic_ssbo_atomic || op == nir_intrinsic_global_atomic) {
+                     if ((nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u) ++coh_atomics;
+                  }
+                  if (op == nir_intrinsic_barrier &&
+                      nir_intrinsic_execution_scope(intr) == SCOPE_NONE &&
+                      nir_intrinsic_memory_scope(intr) == SCOPE_DEVICE) {
+                     unsigned sem = nir_intrinsic_memory_semantics(intr);
+                     if ((sem & (NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE)) ==
+                         (NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE))
+                        ++rel_barriers;
+                     if ((sem & (NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE)) ==
+                         (NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE))
+                        ++acq_barriers;
+                  }
+                  if (op == nir_intrinsic_bindless_image_store) {
+                     if ((nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u) ++coh_img_stores;
+                     if (nir_intrinsic_src_type(intr) == nir_type_uint32 &&
+                         (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u)
+                        ++int_img_stores;
+                  }
+                  if (op == nir_intrinsic_bindless_image_sparse_load &&
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+                      (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u) {
+                     ++coh_sparse_img_loads;
+                  }
+                  if (op == nir_intrinsic_bindless_image_load ||
+                      op == nir_intrinsic_bindless_image_sparse_load)
+                     cube_loads += nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_CUBE &&
+                                   nir_intrinsic_image_array(intr);
+               } else if (ins->type == nir_instr_type_load_const && ep.func_name == "fs_semantics_parity") {
+                  const nir_load_const_instr *lc = nir_instr_as_load_const(ins);
+                  if (lc->def.num_components == 1u && lc->def.bit_size == 32u && lc->value[0].u32 == 4u)
+                     ++ms_num_samples_bad;
                }
             }
          }
       }
-      ralloc_free(out.nir);
-      if (ep.func_name == "argbuf_write_kernel")
+      if (ep.func_name == "argbuf_write_kernel") {
          GM_CHECK(stores == 2u, "a writable argument buffer takes stores like any device buffer");
-      else if (ep.func_name == "null_buffer_fs")
+      } else if (ep.func_name == "null_buffer_fs") {
          GM_CHECK(size_queries == 1u, "graphics null test reads the buffer length");
-      else if (ep.func_name == "lod_query_fs")
+      } else if (ep.func_name == "lod_query_fs") {
          GM_CHECK(lod_queries == 2u, "clamped and unclamped LOD queries");
-      else if (ep.func_name == "cube_read_kernel")
-      {
+      } else if (ep.func_name == "cube_read_kernel") {
          GM_CHECK(texel_fetches == 0u && cube_loads == 1u, "cube reads load the face as an array layer");
          GM_CHECK(by_six == 1u, "cube array size counts cubes, not faces");
-      }
-      else if (ep.func_name == "mips_1d_kernel")
+      } else if (ep.func_name == "mips_1d_kernel") {
          GM_CHECK(level_queries == 0u, "1D textures report zero mip levels");
+      } else if (ep.func_name == "coh_atomic_kernel") {
+         GM_CHECK(coh_loads == 1u && coh_stores == 1u,
+                  "device_coherent load/store must carry ACCESS_COHERENT|ACCESS_VOLATILE without CAN_REORDER");
+         GM_CHECK(coh_atomics == 1u && rel_barriers == 1u && acq_barriers == 1u,
+                  "acq_rel device atomic must emit ACCESS_COHERENT plus release/acquire memory-model barriers");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(), ("coh_atomic_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "tex_coherence_1d_kernel") {
+         GM_CHECK(coh_img_stores == 2u && int_img_stores == 1u,
+                  "image_store and integer write_imageblock_slice must emit ACCESS_COHERENT and uint32 src_type");
+         GM_CHECK(coh_sparse_img_loads == 1u && texel_fetches == 1u,
+                  "sparse read_write 2D texture must use coherent bindless_image_sparse_load (never txf)");
+         GM_CHECK(txf_1d_offset_lod0 == 1u,
+                  "1D read_texture_1d scalar offset must add to coord and keep lod=0");
+         GM_CHECK(unpack_f16_ops >= 1u, "air.unpack.unorm.4x8.v4f16 must emit f2f16");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(), ("tex_coherence_1d_kernel ACO failed: " + ares.error).c_str());
+
+         /* Also verify allow_fp16 == false preserves f16 rounding via f2f16->f2f32 and compiles cleanly. */
+         gm::air::GmAirLoweringOptions lopts_no16 = lopts;
+         lopts_no16.allow_fp16 = false;
+         gm::air::GmAirNirOutput out_no16 = gm::air::lower_air_to_nir(copts, mod, ep, lopts_no16);
+         GM_CHECK(out_no16.status == gm::air::GM_AIR_OK && out_no16.nir, out_no16.error_detail.c_str());
+         unsigned no16_f2f16 = 0u;
+         nir_foreach_function_impl (impl, out_no16.nir) {
+            nir_foreach_block (blk, impl) {
+               nir_foreach_instr (ins, blk) {
+                  if (ins->type == nir_instr_type_alu && nir_instr_as_alu(ins)->op == nir_op_f2f16)
+                     ++no16_f2f16;
+               }
+            }
+         }
+         GM_CHECK(no16_f2f16 >= 1u, "air.unpack.* with allow_fp16=false must still quantize through f2f16");
+         GmAcoComputeResult ares_no16 = gm_mesa_compile_compute_nir_gfx12(out_no16.nir, &rad, aopts);
+         ralloc_free(out_no16.nir);
+         GM_CHECK(ares_no16.ok && !ares_no16.code.empty(),
+                  ("tex_coherence_1d_kernel(allow_fp16=false) ACO failed: " + ares_no16.error).c_str());
+      } else if (ep.func_name == "fs_semantics_parity") {
+         GM_CHECK(texel_fetches_ms == 0u && fb_signed_int_2d == 1u && ms_num_samples_bad == 0u,
+                  "single-sample FS with local_size_override must use 2D txf, int32 dest_type, and num_samples=1");
+         auto has_flat = [&](uint32_t slot) {
+            auto it = out.meta.input_interp_by_slot.find(slot);
+            return it != out.meta.input_interp_by_slot.end() && it->second == 1u;
+         };
+         GM_CHECK(has_flat(VARYING_SLOT_LAYER) && has_flat(VARYING_SLOT_VIEWPORT) &&
+                      has_flat(VARYING_SLOT_PRIMITIVE_ID),
+                  "FS LayerId, ViewportIndex, and PrimitiveId must record INTERP_MODE_FLAT metadata");
+      }
+      ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 5u, "all binding regression entry points");
+   GM_CHECK(seen == 8u, "all binding regression entry points");
    return true;
 }
 
@@ -1799,9 +1933,9 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    std::printf("  [PASS] tensor_stages (vertex, fragment, object + mesh tensors, argument buffer, single-thread product)\n");
    ++g_pass;
 
-   if (!test_binding_air(nir_opts, "fixtures/air_binding_regressions.bc"))
+   if (!test_binding_air(rad, nir_opts, "fixtures/air_binding_regressions.bc"))
       return false;
-   std::printf("  [PASS] binding_air (argbuf writes + null test + LOD query + 1D levels + cube read)\n");
+   std::printf("  [PASS] binding_air (argbuf + null + LOD + 1D offset + cube + coherency/atomics + sparse rw + int imgblk + FS semantics)\n");
    ++g_pass;
 
    if (!test_color_formats_dual_src_a2c_kcache(rad, nir_opts))
