@@ -820,7 +820,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          /* Single-sample FS with stale local_size_override[0]==4 must NOT misclassify as MSAA. */
          lopts.raster_sample_count = 1u;
          lopts.local_size_override[0] = 4u;
-      } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel") {
+      } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel" ||
+                 ep.func_name == "math_edge_cases_kernel") {
          lopts.local_size_override[0] = 64u;
          lopts.local_size_override[1] = 1u;
          lopts.local_size_override[2] = 1u;
@@ -834,6 +835,7 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0;
       unsigned txf_1d_offset_lod0 = 0, unpack_f16_ops = 0;
       unsigned fb_signed_int_2d = 0, ms_num_samples_bad = 0;
+      unsigned fround_even_ops = 0, ftrunc_ops = 0, f2f32_ops = 0, feq_ops = 0;
       nir_foreach_function_impl (impl, out.nir) {
          nir_foreach_block (blk, impl) {
             nir_foreach_instr (ins, blk) {
@@ -868,6 +870,10 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                       alu->def.num_components == 4u) {
                      ++unpack_f16_ops;
                   }
+                  if (alu->op == nir_op_fround_even) ++fround_even_ops;
+                  if (alu->op == nir_op_ftrunc) ++ftrunc_ops;
+                  if (alu->op == nir_op_f2f32) ++f2f32_ops;
+                  if (alu->op == nir_op_feq) ++feq_ops;
                } else if (ins->type == nir_instr_type_intrinsic) {
                   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
                   const nir_intrinsic_op op = intr->intrinsic;
@@ -987,11 +993,20 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          GM_CHECK(has_flat(VARYING_SLOT_LAYER) && has_flat(VARYING_SLOT_VIEWPORT) &&
                       has_flat(VARYING_SLOT_PRIMITIVE_ID),
                   "FS LayerId, ViewportIndex, and PrimitiveId must record INTERP_MODE_FLAT metadata");
+      } else if (ep.func_name == "math_edge_cases_kernel") {
+         GM_CHECK(fround_even_ops == 0u && ftrunc_ops >= 2u,
+                  "air.round.* must lower to half-away-from-zero (ftrunc), never nir_op_fround_even");
+         GM_CHECK(f2f32_ops >= 2u && feq_ops >= 1u,
+                  "FP16 air.asin/acos must promote via f2f32 and air.pow must handle y==0 -> 1.0");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(), ("math_edge_cases_kernel ACO failed: " + ares.error).c_str());
       }
       ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 8u, "all binding regression entry points");
+   GM_CHECK(seen == 9u, "all binding regression entry points");
    return true;
 }
 
@@ -1011,6 +1026,7 @@ test_prologs_and_epilogs(const struct radeon_info &rad, const nir_shader_compile
       };
       gm_aco_compiled_shader prolog = gm_mesa_compile_vs_prolog_gfx12(&rad, vp);
       GM_CHECK(prolog.ok && !prolog.code.empty(), prolog.error.c_str());
+      GM_CHECK(!prolog.config.wgp_mode, "GFX12 VS prolog must compile in CU mode (wgp_mode=false)");
    }
 
    /* PS prolog */
@@ -1023,6 +1039,7 @@ test_prologs_and_epilogs(const struct radeon_info &rad, const nir_shader_compile
       pp.spi_ps_input_addr = pp.spi_ps_input_ena;
       gm_aco_compiled_shader prolog = gm_mesa_compile_ps_prolog_gfx12(&rad, pp);
       GM_CHECK(prolog.ok && !prolog.code.empty(), prolog.error.c_str());
+      GM_CHECK(!prolog.config.wgp_mode, "GFX12 PS prolog must compile in CU mode (wgp_mode=false)");
    }
 
    /* PS epilogs across BGRA8Unorm, RGBA8Unorm, RGB10A2Unorm, RGBA16Float, Dual-Src, A2C+Depth */
@@ -1039,6 +1056,7 @@ test_prologs_and_epilogs(const struct radeon_info &rad, const nir_shader_compile
       ep.colors_written_mask = 0x1;
       gm_aco_compiled_shader epilog = gm_mesa_compile_ps_epilog_gfx12(&rad, ep);
       GM_CHECK(epilog.ok && !epilog.code.empty(), epilog.error.c_str());
+      GM_CHECK(!epilog.config.wgp_mode, "GFX12 PS epilog must compile in CU mode (wgp_mode=false)");
       GM_CHECK(has_exp_target(epilog.disasm, "mrt0"), "PS epilog must emit exp mrt0");
    }
    {

@@ -26,6 +26,11 @@ declare <4 x half> @air.unpack.unorm.4x8.v4f16(i32)
 declare i8 addrspace(4)* @air.imageblock_data(<2 x i32>, i32, i32)
 declare void @air.write_imageblock_slice_to_texture_2d.i16.v4i32(%struct._texture_2d_t addrspace(1)*, i8 addrspace(4)*, i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
 declare i32 @air.get_num_samples.i32()
+declare float @air.round.f32(float)
+declare half @air.round.f16(half)
+declare half @air.asin.f16(half)
+declare half @air.acos.f16(half)
+declare float @air.pow.f32(float, float)
 
 define void @argbuf_write_kernel(%struct.Args addrspace(1)* %args, i64 addrspace(1)* %src, i32 addrspace(1)* %out) {
 entry:
@@ -114,9 +119,29 @@ entry:
   ret <4 x i32> %v0
 }
 
+define void @math_edge_cases_kernel(float addrspace(1)* %in_f, half addrspace(1)* %in_h, float addrspace(1)* %out, i32 %tid) {
+entry:
+  %pf = getelementptr inbounds float, float addrspace(1)* %in_f, i32 %tid
+  %ph = getelementptr inbounds half, half addrspace(1)* %in_h, i32 %tid
+  %x = load float, float addrspace(1)* %pf, align 4
+  %h = load half, half addrspace(1)* %ph, align 2
+  %rf = call float @air.round.f32(float %x)
+  %rh = call half @air.round.f16(half %h)
+  %as = call half @air.asin.f16(half %h)
+  %ac = call half @air.acos.f16(half %h)
+  %pw = call float @air.pow.f32(float %x, float %rf)
+  %sum_h0 = fadd half %rh, %as
+  %sum_h1 = fadd half %sum_h0, %ac
+  %sum_f = fpext half %sum_h1 to float
+  %res = fadd float %pw, %sum_f
+  %po = getelementptr inbounds float, float addrspace(1)* %out, i32 %tid
+  store float %res, float addrspace(1)* %po, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70}
+!air.kernel = !{!10, !40, !50, !60, !70, !90}
 !air.fragment = !{!20, !30, !80}
 
 !0 = !{i32 2, i32 7, i32 0}
@@ -176,3 +201,9 @@ entry:
 !85 = !{i32 2, !"air.viewport_array_index", !"air.arg_type_name", !"uint", !"air.arg_name", !"vp"}
 !86 = !{i32 3, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"prim"}
 !87 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"int4"}
+!90 = !{ptr @math_edge_cases_kernel, !2, !91}
+!91 = !{!92, !93, !94, !95}
+!92 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in_f"}
+!93 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half", !"air.arg_name", !"in_h"}
+!94 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!95 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

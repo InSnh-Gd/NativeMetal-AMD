@@ -256,6 +256,9 @@ void gm_mesa_cleanup_air_nir(nir_shader *nir);
  */
 void gm_mesa_scalarize_bool_vectors_pre_aco(nir_shader *nir);
 
+/* Returns true if any function implementation in nir contains a CF loop (including inside ifs). */
+bool gm_mesa_nir_shader_has_loops(const nir_shader *nir);
+
 /* Shared GFX12 subgroup lowering options matching RADV (radv_shader.c). */
 inline nir_lower_subgroups_options gm_mesa_default_subgroup_opts(unsigned wave_size) {
    nir_lower_subgroups_options o = {};

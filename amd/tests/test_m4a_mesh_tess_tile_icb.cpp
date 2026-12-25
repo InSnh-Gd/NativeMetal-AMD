@@ -622,10 +622,13 @@ void check_tess_stage_in(enum radeon_family fam, const struct radeon_info &rad_i
             auto plain = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h);
             h.instance_id_patch_slot = slot;
             auto hs = gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h);
+            const bool needs_wg_barrier = (32u % h.control_point_count) != 0u;
             check(plain.ok && hs.ok && hs.code != plain.code &&
                       hs.num_user_sgprs == GmTessCtrlUserSgprLayout::kNumUserSgprs &&
-                      hs.disasm.find("buffer_store") != std::string::npos,
-                  (tag + "compile the hull shader that passes the instance values").c_str(), hs.error);
+                      hs.disasm.find("buffer_store") != std::string::npos &&
+                      (!needs_wg_barrier || hs.disasm.find("s_barrier") != std::string::npos),
+                  (tag + "compile the hull shader that passes the instance values (with LS->HS barrier when patch crosses waves)").c_str(),
+                  hs.error);
             if (stage_in) {
                 h.vertex_descriptor = nullptr;
                 check(!gm_mesa_compile_tess_ctrl_passthrough_gfx12(&rad_info, h).ok,
@@ -695,6 +698,12 @@ int main(int argc, char **argv) {
                     auto compiled = gm_mesa_compile_task_gfx12(nir_out.nir, &rad_info, topts);
                     check(compiled.ok && !compiled.code.empty(),
                           (std::string("ACO compile Task shader ") + ftag).c_str(), compiled.error);
+                    /* Fail-closed GFX12 64 KiB LDS ceiling guard for Task shaders */
+                    nir_out.nir->info.shared_size = 73728u;
+                    auto oversize_task = gm_mesa_compile_task_gfx12(nir_out.nir, &rad_info, topts);
+                    check(!oversize_task.ok && oversize_task.error.find("65536") != std::string::npos,
+                          (std::string("fail-closed Task LDS > 65536 B ") + ftag).c_str(),
+                          oversize_task.error);
                     ralloc_free(nir_out.nir);
                 }
             }
@@ -725,6 +734,109 @@ int main(int argc, char **argv) {
                 }
                 if (m_out.nir) ralloc_free(m_out.nir);
                 if (f_out.nir) ralloc_free(f_out.nir);
+            }
+        }
+
+        /* 2a. Paired FS inline_buffer_mask propagation + Mesh signed short widening +
+         *     PatchControlPoint element stride/i8 narrowing + imageblock LDS align_mul */
+        {
+            const AirEntryPointMeta *mep = find_entry(mod, "mesh_signed_short_out");
+            const AirEntryPointMeta *fep = find_entry(mod, "frag_inline_buf");
+            check(mep && fep, (std::string("metadata mesh_signed_short_out + frag_inline_buf ") + ftag).c_str());
+            if (mep && fep) {
+                GmAirLoweringOptions lopts;
+                auto m_out = lower_air_to_nir(copts, mod, *mep, lopts);
+                auto f_out = lower_air_to_nir(copts, mod, *fep, lopts);
+                check(m_out.status == GM_AIR_OK && m_out.nir && f_out.status == GM_AIR_OK && f_out.nir,
+                      (std::string("lower mesh_signed_short_out + frag_inline_buf ") + ftag).c_str(),
+                      m_out.error_detail + f_out.error_detail);
+                if (m_out.nir && f_out.nir) {
+                    unsigned i2i32_cnt = 0u, signed_store_cnt = 0u;
+                    nir_foreach_function_impl (impl, m_out.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (ins, blk) {
+                                if (ins->type == nir_instr_type_alu &&
+                                    nir_instr_as_alu(ins)->op == nir_op_i2i32) {
+                                    ++i2i32_cnt;
+                                } else if (ins->type == nir_instr_type_intrinsic) {
+                                    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+                                    if (intr->intrinsic == nir_intrinsic_store_per_vertex_output &&
+                                        nir_intrinsic_src_type(intr) == nir_type_int32) {
+                                        ++signed_store_cnt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check(i2i32_cnt >= 1u && signed_store_cnt >= 1u,
+                          (std::string("mesh signed short2 widens via i2i32 / nir_type_int32 ") + ftag).c_str());
+                    GmMeshCompileOptions mopts;
+                    mopts.family = fam;
+                    auto pipe = gm_mesa_compile_mesh_gfx12(m_out.nir, f_out.nir, &rad_info, mopts);
+                    check(pipe.ok && pipe.mesh.ok && pipe.fs.ok && pipe.fs.inline_buffer_mask != 0u,
+                          (std::string("Mesh paired FS propagates inline_buffer_mask ") + ftag).c_str(),
+                          pipe.error);
+                }
+                if (m_out.nir) ralloc_free(m_out.nir);
+                if (f_out.nir) ralloc_free(f_out.nir);
+            }
+
+            const AirEntryPointMeta *tep = find_entry(mod, "post_tess_stride_i8_cp");
+            check(tep != nullptr, (std::string("metadata post_tess_stride_i8_cp ") + ftag).c_str());
+            if (tep) {
+                GmAirLoweringOptions lopts;
+                auto t_out = lower_air_to_nir(copts, mod, *tep, lopts);
+                check(t_out.status == GM_AIR_OK && t_out.nir,
+                      (std::string("lower post_tess_stride_i8_cp ") + ftag).c_str(), t_out.error_detail);
+                if (t_out.nir) {
+                    unsigned ushr3_cnt = 0u, u2u8_cnt = 0u;
+                    nir_foreach_function_impl (impl, t_out.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (ins, blk) {
+                                if (ins->type == nir_instr_type_alu) {
+                                    const nir_alu_instr *alu = nir_instr_as_alu(ins);
+                                    if (alu->op == nir_op_ushr && nir_src_is_const(alu->src[1].src) &&
+                                        nir_src_as_uint(alu->src[1].src) == 3u)
+                                        ++ushr3_cnt;
+                                    if (alu->op == nir_op_u2u8)
+                                        ++u2u8_cnt;
+                                }
+                            }
+                        }
+                    }
+                    check(ushr3_cnt >= 1u && u2u8_cnt >= 1u,
+                          (std::string("PatchControlPoint uses element stride (8B->ushr 3) and i8 narrowing ") + ftag).c_str());
+                    ralloc_free(t_out.nir);
+                }
+            }
+
+            const AirEntryPointMeta *ibep = find_entry(mod, "tile_imageblock_align_edge");
+            check(ibep != nullptr, (std::string("metadata tile_imageblock_align_edge ") + ftag).c_str());
+            if (ibep) {
+                GmAirLoweringOptions lopts;
+                auto ib_out = lower_air_to_nir(copts, mod, *ibep, lopts);
+                check(ib_out.status == GM_AIR_OK && ib_out.nir,
+                      (std::string("lower tile_imageblock_align_edge ") + ftag).c_str(), ib_out.error_detail);
+                if (ib_out.nir) {
+                    unsigned load_shared_cnt = 0u, bad_align_cnt = 0u;
+                    nir_foreach_function_impl (impl, ib_out.nir) {
+                        nir_foreach_block (blk, impl) {
+                            nir_foreach_instr (ins, blk) {
+                                if (ins->type == nir_instr_type_intrinsic) {
+                                    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+                                    if (intr->intrinsic == nir_intrinsic_load_shared) {
+                                        ++load_shared_cnt;
+                                        if (nir_intrinsic_align_mul(intr) > 1u)
+                                            ++bad_align_cnt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check(load_shared_cnt == 2u && bad_align_cnt == 0u,
+                          (std::string("imageblock i8/dynamic-offset LDS loads keep align_mul==1 ") + ftag).c_str());
+                    ralloc_free(ib_out.nir);
+                }
             }
         }
 

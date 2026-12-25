@@ -716,19 +716,9 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
    }
    if (!nir->info.internal && nir->info.ray_queries == 0u &&
-       gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM")) {
-      bool has_loop = false;
-      nir_foreach_function_impl (impl, nir) {
-         foreach_list_typed (nir_cf_node, node, node, &impl->body) {
-            if (node->type == nir_cf_node_loop) {
-               has_loop = true;
-               break;
-            }
-         }
-         if (has_loop) break;
-      }
-      if (has_loop)
-         NIR_PASS(_, nir, nir_opt_gcm, false);
+       gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM") &&
+       gm_mesa_nir_shader_has_loops(nir)) {
+      NIR_PASS(_, nir, nir_opt_gcm, false);
    }
 
    const ac_nir_lower_intrinsics_to_args_options args_opts = {
@@ -827,7 +817,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_lower_memory_model);
-   NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    /* Scalarize any remaining 1-bit boolean vectors before ACO isel; never run vec4

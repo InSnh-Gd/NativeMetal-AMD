@@ -236,15 +236,60 @@ declare void @air.set_primitive_id_mesh(ptr addrspace(7), i32, i32)
 declare void @air.set_render_target_array_index_mesh.i32(ptr addrspace(7), i32, i32)
 declare void @air.set_viewport_array_index_mesh.i32(ptr addrspace(7), i32, i32)
 declare void @air.set_primitive_culled_mesh(ptr addrspace(7), i32, i1)
+declare void @air.set_vertex_data_mesh.v2i16(ptr addrspace(7), i32, i32, <2 x i16>)
+declare i8 @air.imageblock_read.i8(ptr addrspace(4), <2 x i32>)
+declare float @air.imageblock_read.f32.off(ptr addrspace(4), <2 x i32>, i32)
+
+define void @mesh_signed_short_out(ptr addrspace(7) %out, i32 %tid) local_unnamed_addr {
+  %s16 = trunc i32 %tid to i16
+  %v0 = insertelement <2 x i16> undef, i16 %s16, i32 0
+  %v1 = insertelement <2 x i16> %v0, i16 -3, i32 1
+  call void @air.set_position_mesh(ptr addrspace(7) %out, i32 %tid, <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>)
+  call void @air.set_vertex_data_mesh.v2i16(ptr addrspace(7) %out, i32 0, i32 %tid, <2 x i16> %v1)
+  call void @air.set_index_mesh(ptr addrspace(7) %out, i32 0, i8 0)
+  call void @air.set_index_mesh(ptr addrspace(7) %out, i32 1, i8 1)
+  call void @air.set_index_mesh(ptr addrspace(7) %out, i32 2, i8 2)
+  call void @air.set_primitive_count_mesh(ptr addrspace(7) %out, i32 1)
+  ret void
+}
+
+define <4 x float> @frag_inline_buf(<4 x float> %v, ptr addrspace(1) %buf) local_unnamed_addr {
+  %c = load float, ptr addrspace(1) %buf, align 4
+  %r = insertelement <4 x float> %v, float %c, i32 0
+  ret <4 x float> %r
+}
+
+define <4 x float> @post_tess_stride_i8_cp(<3 x float> %bc, i32 %pid, ptr %cp2, ptr %cp8) local_unnamed_addr {
+  %p2 = getelementptr <2 x float>, ptr %cp2, i32 %pid
+  %v2 = load <2 x float>, ptr %p2, align 8
+  %p8 = getelementptr i8, ptr %cp8, i32 %pid
+  %v8 = load i8, ptr %p8, align 1
+  %f8 = uitofp i8 %v8 to float
+  %x = extractelement <2 x float> %v2, i32 0
+  %y = extractelement <2 x float> %v2, i32 1
+  %r0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  %r1 = insertelement <4 x float> %r0, float %y, i32 1
+  %r2 = insertelement <4 x float> %r1, float %f8, i32 2
+  ret <4 x float> %r2
+}
+
+define void @tile_imageblock_align_edge(ptr addrspace(4) %ib, <2 x i32> %xy, ptr addrspace(1) %out, i32 %dyn_off) local_unnamed_addr {
+  %b = call i8 @air.imageblock_read.i8(ptr addrspace(4) %ib, <2 x i32> %xy)
+  %f = call float @air.imageblock_read.f32.off(ptr addrspace(4) %ib, <2 x i32> %xy, i32 %dyn_off)
+  %bf = uitofp i8 %b to float
+  %s = fadd float %bf, %f
+  store float %s, ptr addrspace(1) %out, align 4
+  ret void
+}
 
 !air.version = !{!0}
 !air.language_version = !{!1}
 !air.kernel = !{!80, !90}
 !air.object = !{!10}
-!air.mesh = !{!20, !30, !230, !250}
-!air.vertex = !{!40, !50, !200}
-!air.tile = !{!60}
-!air.fragment = !{!70, !210, !220, !240, !260}
+!air.mesh = !{!20, !30, !230, !250, !270}
+!air.vertex = !{!40, !50, !200, !290}
+!air.tile = !{!60, !300}
+!air.fragment = !{!70, !210, !220, !240, !260, !280}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -372,3 +417,25 @@ declare void @air.set_primitive_culled_mesh(ptr addrspace(7), i32, i1)
 !261 = !{!262, !263}
 !262 = !{i32 0, !"air.fragment_input", !"generated(1kj)", !"air.flat", !"air.arg_type_name", !"uint"}
 !263 = !{i32 1, !"air.primitive_id", !"air.arg_type_name", !"uint"}
+
+!270 = !{ptr @mesh_signed_short_out, !11, !271}
+!271 = !{!272, !238}
+!272 = !{i32 0, !"air.mesh", !273, !"air.arg_type_name", !"mesh<VS, PS, 4, 2, triangle>"}
+!273 = !{!"air.mesh_type_info", !274, !11, i32 4, i32 2, !"air.triangle"}
+!274 = !{!42, !275}
+!275 = !{!"air.mesh_vertex_data", i32 0, !"user(locn0)", !"air.arg_type_name", !"short2"}
+
+!280 = !{ptr @frag_inline_buf, !71, !281}
+!281 = !{!282, !283}
+!282 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4"}
+!283 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}
+
+!290 = !{ptr @post_tess_stride_i8_cp, !291, !292, !49}
+!291 = !{!42}
+!292 = !{!45, !46, !293, !294}
+!293 = !{i32 2, !"air.patch_control_point", i32 0, !"air.arg_type_name", !"float2*"}
+!294 = !{i32 3, !"air.patch_control_point", i32 1, !"air.arg_type_name", !"uchar*"}
+
+!300 = !{ptr @tile_imageblock_align_edge, !61, !301, !66}
+!301 = !{!63, !64, !65, !302}
+!302 = !{i32 3, !"air.thread_index_in_tile", !"air.arg_type_name", !"uint"}

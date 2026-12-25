@@ -382,6 +382,7 @@ struct AirOutputMeta {
 // intrinsics name it by position in its own list, so each list maps index -> varying location.
 struct AirMeshDataMeta {
     std::string stage_io_tag;
+    std::string type_name;
     uint32_t location = UINT32_MAX;
 };
 

@@ -292,6 +292,10 @@ bool AirToNirLowerer::bind_mesh_tess_tile_arg(const AirArgMeta &arg, uint32_t ti
             nir_def *raw = _nir_build_load_input(&b_, nc, 32, nir_imm_int(&b_, 0), idx);
             if (bs == 16u)
                 raw = fp ? nir_f2f16(&b_, raw) : nir_u2u16(&b_, raw);
+            else if (bs == 8u)
+                raw = nir_u2u8(&b_, raw);
+            else if (bs == 1u)
+                raw = nir_i2b(&b_, raw);
             av.ssa = raw;
             b_.shader->info.patch_inputs_read |= (1u << loc);
             return true;
@@ -424,6 +428,8 @@ bool AirToNirLowerer::lower_control_point_call(const AirInst &inst,
             raw = fp ? nir_f2f16(&b_, raw) : nir_u2u16(&b_, raw);
         else if (bs == 8u)
             raw = nir_u2u8(&b_, raw);
+        else if (bs == 1u)
+            raw = nir_i2b(&b_, raw);
         AirVal v;
         v.type_id = member;
         v.ssa = raw;
@@ -440,8 +446,21 @@ bool AirToNirLowerer::lower_patch_cp_load(const PointerRef &ptr,
     bool fp = true;
     get_vec_info(res_tid, nc, bs, fp);
     nir_def *byte_off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
-    // Each control point occupies a 16-byte varying slot in TCS off-chip VRAM.
-    nir_def *cp_idx = nir_ushr_imm(&b_, byte_off, 4);
+    // Compute per-control-point index from the element's byte stride (unwrapping arrays).
+    uint32_t stride_tid = ptr.pointee_tid;
+    while (stride_tid && stride_tid < cur_mod_->types.size() &&
+           cur_mod_->types[stride_tid].kind == TypeKind::Array) {
+        stride_tid = cur_mod_->types[stride_tid].elem_type;
+    }
+    uint32_t stride = (stride_tid && stride_tid < cur_mod_->types.size())
+                          ? cur_mod_->type_size_bytes(stride_tid)
+                          : 0u;
+    if (stride == 0u && res_tid < cur_mod_->types.size())
+        stride = cur_mod_->type_size_bytes(res_tid);
+    if (stride == 0u) stride = 16u;
+    nir_def *cp_idx = (stride & (stride - 1u)) == 0u
+                          ? nir_ushr_imm(&b_, byte_off, __builtin_ctz(stride))
+                          : nir_udiv_imm(&b_, byte_off, stride);
     const uint32_t loc = ptr.metal_index;
     struct _nir_load_per_vertex_input_indices idx{};
     idx.base = static_cast<int>(loc);
@@ -454,6 +473,10 @@ bool AirToNirLowerer::lower_patch_cp_load(const PointerRef &ptr,
     nir_def *raw = _nir_build_load_per_vertex_input(&b_, nc, 32, cp_idx, nir_imm_int(&b_, 0), idx);
     if (bs == 16u)
         raw = fp ? nir_f2f16(&b_, raw) : nir_u2u16(&b_, raw);
+    else if (bs == 8u)
+        raw = nir_u2u8(&b_, raw);
+    else if (bs == 1u)
+        raw = nir_i2b(&b_, raw);
     out.ssa = raw;
     b_.shader->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_VAR0 + loc);
     return true;
@@ -554,8 +577,13 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
         emit_fn(nir_isub(&b_, pidx_raw, base_c));
         nir_pop_if(&b_, nif);
     };
+    auto is_signed_air_type_name = [&](const std::string &tn) -> bool {
+        return starts_with(tn, "char") || starts_with(tn, "short") ||
+               starts_with(tn, "int") || starts_with(tn, "long");
+    };
     // set_{vertex,primitive}_data_mesh name an attribute by its index in the matching metadata list.
-    auto mesh_data_slot = [&](const std::vector<AirMeshDataMeta> &list, nir_def *index, uint32_t &slot) {
+    auto mesh_data_slot = [&](const std::vector<AirMeshDataMeta> &list, nir_def *index,
+                              uint32_t &slot, bool &is_signed) {
         uint64_t i = 0;
         if (!eval_const_u64(index, i)) return false;
         const uint32_t loc = i < list.size() ? list[i].location
@@ -563,17 +591,30 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
                                              : UINT32_MAX;
         if (loc >= 32u) return false;
         slot = VARYING_SLOT_VAR0 + loc;
-        if (i < list.size() && !list[i].stage_io_tag.empty())
-            meta_.output_name_by_slot[slot] = list[i].stage_io_tag;
+        if (i < list.size()) {
+            if (!list[i].stage_io_tag.empty())
+                meta_.output_name_by_slot[slot] = list[i].stage_io_tag;
+            if (!list[i].type_name.empty())
+                is_signed = is_signed_air_type_name(list[i].type_name);
+        }
         return true;
     };
     // Mesh outputs always travel as 32-bit values, like vertex outputs.
-    auto widen_mesh_value = [&](nir_def *val, uint32_t type_id, nir_alu_type &type) {
+    auto widen_mesh_value = [&](nir_def *val, uint32_t type_id, bool is_signed,
+                                nir_alu_type &type) {
         const bool fp = type_id < cur_mod_->types.size() ? is_fp_type(type_id) : val->bit_size != 1u;
-        type = fp ? nir_type_float32 : nir_type_uint32;
-        if (val->bit_size == 16u) return fp ? nir_f2f32(&b_, val) : nir_u2u32(&b_, val);
-        if (val->bit_size == 1u) return nir_b2i32(&b_, val);
-        return val->bit_size < 32u ? nir_u2u32(&b_, val) : val;
+        if (fp) {
+            type = nir_type_float32;
+            return val->bit_size == 16u ? nir_f2f32(&b_, val) : val;
+        }
+        if (val->bit_size == 1u) {
+            type = nir_type_uint32;
+            return nir_b2i32(&b_, val);
+        }
+        type = is_signed ? nir_type_int32 : nir_type_uint32;
+        if (val->bit_size < 32u)
+            return is_signed ? nir_i2i32(&b_, val) : nir_u2u32(&b_, val);
+        return val;
     };
 
     // 3. Mesh shader: set per-vertex output (position or varying attribute)
@@ -586,13 +627,14 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
         nir_def *vidx = nullptr;
         nir_def *val = nullptr;
         uint32_t slot = VARYING_SLOT_POS;
+        bool val_signed = contains(name, ".s.");
         if (starts_with(name, "air.set_vertex_data_mesh")) {
             // Apple AIR: (mesh_ptr, attr_id, vertex_index, value)
             if (base_arg + 2 >= args.size() || !args[base_arg].ssa ||
                 !args[base_arg + 1].ssa || !args[base_arg + 2].ssa) {
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
             }
-            if (!mesh_data_slot(entry_.mesh_vertex_data, args[base_arg].ssa, slot))
+            if (!mesh_data_slot(entry_.mesh_vertex_data, args[base_arg].ssa, slot, val_signed))
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unknown vertex attribute in " + name);
             vidx = nir_u2u32(&b_, args[base_arg + 1].ssa);
             val = args[base_arg + 2].ssa;
@@ -614,7 +656,7 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
         }
         nir_alu_type val_type = nir_type_float32;
         val = widen_mesh_value(val, args[starts_with(name, "air.set_vertex_data_mesh") ? base_arg + 2 : base_arg + 1].type_id,
-                               val_type);
+                               val_signed, val_type);
         if (slot == VARYING_SLOT_POS && val->num_components != 4u)
             val = resize_vec(val, 4u);
         struct _nir_store_per_vertex_output_indices oi{};
@@ -792,12 +834,13 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
         nir_def *pidx_raw = nullptr;
         nir_def *val = nullptr;
         uint32_t slot = VARYING_SLOT_VAR0;
+        bool val_signed = contains(name, ".s.");
         if (starts_with(name, "air.set_primitive_data_mesh")) {
             if (base_arg + 2 >= args.size() || !args[base_arg].ssa ||
                 !args[base_arg + 1].ssa || !args[base_arg + 2].ssa) {
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid operands for " + name);
             }
-            if (!mesh_data_slot(entry_.mesh_primitive_data, args[base_arg].ssa, slot))
+            if (!mesh_data_slot(entry_.mesh_primitive_data, args[base_arg].ssa, slot, val_signed))
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unknown primitive attribute in " + name);
             pidx_raw = nir_u2u32(&b_, args[base_arg + 1].ssa);
             val = args[base_arg + 2].ssa;
@@ -820,7 +863,7 @@ bool AirToNirLowerer::lower_mesh_object_call(const std::string &name,
         }
         nir_alu_type val_type = nir_type_float32;
         val = widen_mesh_value(val, args[starts_with(name, "air.set_primitive_data_mesh") ? base_arg + 2 : base_arg + 1].type_id,
-                               val_type);
+                               val_signed, val_type);
         auto emit_prim_attr = [&](nir_def *local_pidx) {
             struct _nir_store_per_primitive_output_indices pi{};
             pi.base = static_cast<int>(slot);
@@ -859,6 +902,21 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
         return true;
     }
 
+    auto compute_ib_align = [&](uint32_t elem_bytes, nir_def *extra_off) -> uint32_t {
+        uint32_t a = std::max(1u, elem_bytes);
+        uint32_t stride_align = imageblock_stride_ & (~imageblock_stride_ + 1u);
+        if (stride_align) a = std::min(a, stride_align);
+        if (extra_off) {
+            uint64_t off_c = 0;
+            if (!eval_const_u64(extra_off, off_c)) return 1u;
+            if (off_c != 0u) {
+                uint32_t off_align = static_cast<uint32_t>(off_c & (~off_c + 1u));
+                if (off_align) a = std::min(a, off_align);
+            }
+        }
+        return std::max(1u, a);
+    };
+
     // Tile / compute LDS imageblock typed read:
     //   air.imageblock_read.*(imageblock_ptr, uint2 xy [, uint byte_offset])
     //   air.read_imageblock.*(imageblock_ptr, uint2 xy [, uint byte_offset])
@@ -879,14 +937,16 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
         nir_def *y = nir_umin(&b_, nir_channel(&b_, xy, 1), nir_iadd_imm(&b_, h, -1));
         nir_def *addr = nir_iadd(&b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)),
                                                          imageblock_stride_));
+        nir_def *extra_off = nullptr;
         if (xy_idx + 1 < args.size() && args[xy_idx + 1].ssa) {
-            addr = nir_iadd(&b_, addr, nir_u2u32(&b_, args[xy_idx + 1].ssa));
+            extra_off = args[xy_idx + 1].ssa;
+            addr = nir_iadd(&b_, addr, nir_u2u32(&b_, extra_off));
         }
         uint32_t nc = 4, bs = 32;
         bool fp = true;
         get_vec_info(inst.type_id, nc, bs, fp);
         struct _nir_load_shared_indices load{};
-        load.align_mul = std::max(2u, bs / 8u);
+        load.align_mul = compute_ib_align(std::max(1u, bs / 8u), extra_off);
         out.ssa = _nir_build_load_shared(&b_, nc, bs, addr, load);
         handled = true;
         return true;
@@ -915,12 +975,14 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
         nir_def *y = nir_umin(&b_, nir_channel(&b_, xy, 1), nir_iadd_imm(&b_, h, -1));
         nir_def *addr = nir_iadd(&b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)),
                                                          imageblock_stride_));
+        nir_def *extra_off = nullptr;
         if (val_idx + 2 < args.size() && args[val_idx + 2].ssa) {
-            addr = nir_iadd(&b_, addr, nir_u2u32(&b_, args[val_idx + 2].ssa));
+            extra_off = args[val_idx + 2].ssa;
+            addr = nir_iadd(&b_, addr, nir_u2u32(&b_, extra_off));
         }
         struct _nir_store_shared_indices st{};
         st.write_mask = BITFIELD_MASK(val->num_components);
-        st.align_mul = std::max(2u, val->bit_size / 8u);
+        st.align_mul = compute_ib_align(std::max(1u, val->bit_size / 8u), extra_off);
         _nir_build_store_shared(&b_, val, addr, st);
         handled = true;
         return true;
@@ -958,7 +1020,7 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
         nir_def *addr = nir_iadd(&b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)),
                                                          imageblock_stride_));
         struct _nir_load_shared_indices load{};
-        load.align_mul = std::max(2u, bs / 8u);
+        load.align_mul = compute_ib_align(std::max(1u, bs / 8u), nullptr);
         out.ssa = _nir_build_load_shared(&b_, nc, bs, addr, load);
         handled = true;
         return true;
@@ -996,7 +1058,7 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
                                                          imageblock_stride_));
         struct _nir_store_shared_indices st{};
         st.write_mask = BITFIELD_MASK(val->num_components);
-        st.align_mul = std::max(2u, val->bit_size / 8u);
+        st.align_mul = compute_ib_align(std::max(1u, val->bit_size / 8u), nullptr);
         _nir_build_store_shared(&b_, val, addr, st);
         handled = true;
         return true;

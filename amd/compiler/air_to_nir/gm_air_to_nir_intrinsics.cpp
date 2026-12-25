@@ -1297,9 +1297,26 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = nir_ftrunc(&b_, a0());
             return true;
         }
-        if ((starts_with(op, "air.rint.") || starts_with(op, "air.round.") ||
+        if ((starts_with(op, "air.rint.") ||
              starts_with(op, "llvm.rint.") || starts_with(op, "llvm.roundeven.")) && a0()) {
             out.ssa = nir_fround_even(&b_, a0());
+            return true;
+        }
+        if ((starts_with(op, "air.round.") || starts_with(op, "llvm.round.")) && a0()) {
+            // MSL round(x): round to nearest integer, ties away from zero.
+            // Using t = trunc(x), frac = |x - t|, result = (frac >= 0.5) ? t + copysign(1, x) : t
+            // preserves -0.0, NaN, +-Inf, and exact rounding around 0.5 - ulp and 2^23 - 0.5.
+            nir_def *x = a0();
+            const uint32_t bs = x->bit_size;
+            nir_def *t = nir_ftrunc(&b_, x);
+            nir_def *frac = nir_fabs(&b_, nir_fsub(&b_, x, t));
+            nir_def *sign_mask = (bs == 16u) ? nir_imm_intN_t(&b_, 0x8000u, 16)
+                               : (bs == 64u) ? nir_imm_int64(&b_, static_cast<int64_t>(0x8000000000000000ULL))
+                                             : nir_imm_int(&b_, static_cast<int>(0x80000000u));
+            nir_def *one_bits = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *signed_one = nir_ior(&b_, nir_iand(&b_, x, sign_mask), one_bits);
+            nir_def *away = nir_fadd(&b_, t, signed_one);
+            out.ssa = nir_bcsel(&b_, nir_fge(&b_, frac, nir_imm_floatN_t(&b_, 0.5, bs)), away, t);
             return true;
         }
         if (starts_with(op, "air.fract.") && a0()) {
@@ -1499,7 +1516,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
             nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
             nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v);
-            out.ssa = nir_bcsel(&b_, is_neg, neg_res, mag);
+            nir_def *res = nir_bcsel(&b_, is_neg, neg_res, mag);
+            // IEEE 754 / MSL: pow(x, +-0.0) == 1.0 (including pow(0.0, 0.0) == 1.0).
+            nir_def *y_zero = nir_feq(&b_, y, nir_imm_floatN_t(&b_, 0.0, bs));
+            out.ssa = nir_bcsel(&b_, y_zero, nir_imm_floatN_t(&b_, 1.0, bs), res);
             return true;
         }
         if (starts_with(op, "air.fmod.") && a0() && a1()) {
@@ -1849,20 +1869,35 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = nir_bcsel(&b_, nir_flt(&b_, y, zero), nir_fneg(&b_, r), r);
             return true;
         }
-        if (starts_with(op, "air.asin.") && a0()) {
-            nir_def *x = a0();
+        if ((starts_with(op, "air.asin.") || starts_with(op, "air.acos.")) && a0()) {
+            const bool is_acos = starts_with(op, "air.acos.");
+            nir_def *orig_x = a0();
+            const uint32_t orig_bs = orig_x->bit_size;
+            // Promote FP16 to FP32 so (1 - x^2) never underflows near |x| == 1 and domain
+            // checks produce exact +-pi/2, 0/pi at |x| == 1 and NaN for |x| > 1.
+            nir_def *x = (orig_bs == 16u) ? nir_f2f32(&b_, orig_x) : orig_x;
             const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = build_atan(nir_fdiv(&b_, x, denom));
-            return true;
-        }
-        if (starts_with(op, "air.acos.") && a0()) {
-            nir_def *x = a0();
-            const uint32_t bs = x->bit_size;
-            nir_def *denom = nir_fsqrt(&b_, nir_fmax(&b_, nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.0, bs), nir_fmul(&b_, x, x)),
-                                                     nir_imm_floatN_t(&b_, 1e-20, bs)));
-            out.ssa = nir_fsub(&b_, nir_imm_floatN_t(&b_, 1.5707963267948966, bs), build_atan(nir_fdiv(&b_, x, denom)));
+            nir_def *one = nir_imm_floatN_t(&b_, 1.0, bs);
+            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, bs);
+            nir_def *hpi = nir_imm_floatN_t(&b_, 1.5707963267948966, bs);
+            nir_def *pi = nir_imm_floatN_t(&b_, 3.1415926535897932, bs);
+            nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
+            nir_def *ax = nir_fabs(&b_, x);
+            nir_def *oob = nir_flt(&b_, one, ax);
+            nir_def *at_one = nir_feq(&b_, ax, one);
+            nir_def *rem = nir_fmax(&b_, nir_fsub(&b_, one, nir_fmul(&b_, ax, ax)),
+                                    nir_imm_floatN_t(&b_, 1e-30, bs));
+            nir_def *a = build_atan(nir_fdiv(&b_, x, nir_fsqrt(&b_, rem)));
+            nir_def *is_neg = nir_flt(&b_, x, zero);
+            nir_def *res = nullptr;
+            if (is_acos) {
+                nir_def *edge = nir_bcsel(&b_, is_neg, pi, zero);
+                res = nir_bcsel(&b_, oob, nan_v, nir_bcsel(&b_, at_one, edge, nir_fsub(&b_, hpi, a)));
+            } else {
+                nir_def *edge = nir_bcsel(&b_, is_neg, nir_fneg(&b_, hpi), hpi);
+                res = nir_bcsel(&b_, oob, nan_v, nir_bcsel(&b_, at_one, edge, a));
+            }
+            out.ssa = (orig_bs == 16u) ? nir_f2f16(&b_, res) : res;
             return true;
         }
         // Complete WebGL / WebGPU (ANGLE-Metal & Dawn-Metal) SIMD / Subgroup & Quad operations:

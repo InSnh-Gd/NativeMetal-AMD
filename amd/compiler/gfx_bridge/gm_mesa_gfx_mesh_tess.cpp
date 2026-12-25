@@ -151,6 +151,7 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
    out_fs.num_user_sgprs = fs_args.num_user_sgprs;
    out_fs.uses_stage_table = fs_args.uses_stage_table;
    out_fs.uses_tier2_heap = fs_args.uses_tier2_heap;
+   out_fs.inline_buffer_mask = fs_args.inline_buffer_mask;
    /* Buffers passed directly in user SGPRs: the encoder must know their slots. */
    for (uint8_t i = 0; i < fs_args.num_inline_buffers; ++i)
       out_fs.inline_buffer_slots[i] = fs_args.inline_buffer_slots[i];
@@ -257,6 +258,13 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
                                        AC_HW_COMPUTE_SHADER, wave_size, wg_size);
    nir_validate_shader(task_nir, "gm_mesa_compile_task_gfx12: pre-aco");
 
+   static constexpr uint32_t kGfx12MaxTaskLdsBytes = 65536u;
+   if (task_nir->info.shared_size > kGfx12MaxTaskLdsBytes) {
+      res.error = "task shader LDS size (" + std::to_string(task_nir->info.shared_size) +
+                  " B) exceeds GFX12 65536 B per-workgroup hardware limit";
+      return res;
+   }
+
    struct aco_compiler_options aco_opts = {};
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
@@ -270,12 +278,21 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
    aco_info.wave_size = static_cast<uint8_t>(wave_size);
    aco_info.lds_size = task_nir->info.shared_size;
    aco_info.workgroup_size = wg_size;
-   aco_info.cs.uses_full_subgroups = (wg_size % wave_size) == 0;
+   aco_info.cs.uses_full_subgroups =
+       !task_nir->info.internal && !task_nir->info.workgroup_size_variable &&
+       (wg_size > 0 && (wg_size % wave_size) == 0);
 
    void *raw_out = nullptr;
    nir_shader *arr[1] = {task_nir};
    aco_compile_shader(&aco_opts, &aco_info, 1, arr, &ac, &gm_gfx_aco_build_binary_cb, &raw_out);
    res = extract_aco_result(raw_out, "GFX12 Task");
+   if (res.ok && res.config.lds_size > kGfx12MaxTaskLdsBytes) {
+      res.ok = false;
+      res.code.clear();
+      res.exec_size = 0u;
+      res.error = "task shader final LDS size exceeds GFX12 65536 B hardware limit";
+      return res;
+   }
    res.num_user_sgprs = 10u;
    res.uses_stage_table = true;
    res.rt = std::move(task_rt);
@@ -1333,7 +1350,7 @@ gm_mesa_compile_tess_ctrl_passthrough_gfx12(const struct radeon_info *rad_info,
    aco_info.workgroup_size = hw_wg_size;
    aco_info.lds_size = std::max<unsigned>(hs_nir->info.shared_size, AC_TESS_LEVEL_VOTE_LDS_BYTES);
    aco_info.vs.tcs_in_out_eq = true;
-   aco_info.vs.any_tcs_inputs_via_lds = false;
+   aco_info.vs.any_tcs_inputs_via_lds = needs_instance;
 
    void *raw_hs = nullptr;
    nir_shader *hs_pair[2] = {ls_nir, hs_nir};

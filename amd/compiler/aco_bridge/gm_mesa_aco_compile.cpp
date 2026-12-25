@@ -84,15 +84,17 @@ instr_may_alias_shared_mem(const nir_instr *instr)
           intr->intrinsic == nir_intrinsic_load_shared2_amd;
 }
 
+} // namespace
+
 bool
-nir_shader_has_loops(const nir_shader *nir)
+gm_mesa_nir_shader_has_loops(const nir_shader *nir)
 {
    nir_foreach_function_impl (impl, nir) {
       foreach_list_typed (nir_cf_node, node, node, &impl->body) {
          if (node->type == nir_cf_node_loop)
             return true;
          if (node->type == nir_cf_node_if) {
-            /* Shallow check for nested loops inside top-level ifs. */
+            /* Check for nested loops inside top-level ifs. */
             std::vector<nir_cf_node *> stack;
             stack.push_back(node);
             while (!stack.empty()) {
@@ -111,8 +113,6 @@ nir_shader_has_loops(const nir_shader *nir)
    }
    return false;
 }
-
-} // namespace
 
 /* Mesa's ac_nir_lower_mem_access_bit_sizes() caps load/store_shared at 8 bytes (ds_read/write_b64).
  * On GFX12, 16-byte aligned non-volatile load_shared/store_shared pairs (2x32) and contiguous
@@ -760,7 +760,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    }
    if (!nir->info.internal && nir->info.ray_queries == 0u &&
        gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM") &&
-       nir_shader_has_loops(nir)) {
+       gm_mesa_nir_shader_has_loops(nir)) {
       NIR_PASS(_, nir, nir_opt_gcm, false);
    }
 
@@ -984,7 +984,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_lower_memory_model);
-   NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    /* Scalarize any remaining 1-bit boolean vectors (phis/undefs/load_consts/bcsels from

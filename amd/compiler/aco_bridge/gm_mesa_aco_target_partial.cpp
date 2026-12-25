@@ -27,12 +27,17 @@ gm_mesa_init_gfx12_target(enum radeon_family family,
 
    std::memset(out_nir_opts, 0, sizeof(*out_nir_opts));
    ac_nir_set_options(&out_rad_info->compiler_info, false, out_nir_opts);
-   /* Match RADV GFX12 loop unroll limits so fixed-trip LDS/GEMM loops unroll
-    * before load/store vectorization and ds_read_b128 coalescing. */
+   /* Match RADV GFX12 NIR options (radv_shader.c:74-79): loop unroll limits,
+    * FP64 transcendental lowering, separate frag_coord channels, and varying cost. */
    if (out_nir_opts->max_unroll_iterations < 32)
       out_nir_opts->max_unroll_iterations = 32;
    if (out_nir_opts->max_unroll_iterations_aggressive < 128)
       out_nir_opts->max_unroll_iterations_aggressive = 128;
+   out_nir_opts->lower_doubles_options = static_cast<nir_lower_doubles_options>(
+       nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq | nir_lower_ddiv);
+   out_nir_opts->frag_coord_form = static_cast<decltype(out_nir_opts->frag_coord_form)>(
+       nir_frag_coord_xy_z_w_separate | nir_frag_coord_use_w_rcp);
+   out_nir_opts->varying_expression_max_cost = ac_nir_varying_expression_max_cost;
    return true;
 }
 

@@ -574,6 +574,14 @@ void parse_mesh_data_lists(const AirModule &mod, const AirMetadata *vertex_list,
                 continue;
             if (out.size() <= index) out.resize(index + 1);
             out[index].stage_io_tag = name;
+            for (size_t oi = 3; oi + 1 < node->operands.size(); ++oi) {
+                std::string k, v;
+                if (md_is_string(mod, node->operands[oi], k) && k == "air.arg_type_name" &&
+                    md_is_string(mod, node->operands[oi + 1], v)) {
+                    out[index].type_name = v;
+                    break;
+                }
+            }
         }
     };
     parse_list(vertex_list, "air.mesh_vertex_data", ep.mesh_vertex_data);

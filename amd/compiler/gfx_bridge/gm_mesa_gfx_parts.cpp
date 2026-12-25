@@ -72,7 +72,7 @@ gm_mesa_compile_vs_prolog_gfx12(const struct radeon_info *rad_info,
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
    aco_opts.record_ir = opts.record_ir;
-   aco_opts.wgp_mode = true;
+   aco_opts.wgp_mode = false;
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
 
@@ -136,7 +136,7 @@ gm_mesa_compile_ps_epilog_gfx12(const struct radeon_info *rad_info,
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
    aco_opts.record_ir = opts.record_ir;
-   aco_opts.wgp_mode = true;
+   aco_opts.wgp_mode = false;
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
 
@@ -214,7 +214,7 @@ gm_mesa_compile_ps_prolog_gfx12(const struct radeon_info *rad_info,
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
    aco_opts.record_ir = opts.record_ir;
-   aco_opts.wgp_mode = true;
+   aco_opts.wgp_mode = false;
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
 

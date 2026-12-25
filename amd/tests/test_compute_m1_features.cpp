@@ -1725,6 +1725,42 @@ test_subgroup_bool_and_dyn_quad_broadcast(const struct radeon_info &rad_info,
    return 0;
 }
 
+int
+test_fp64_lower_doubles(const struct radeon_info &rad_info,
+                        const nir_shader_compiler_options &nir_opts,
+                        const char *family_name)
+{
+   /* Regression test for lower_doubles_options (nir_lower_drcp|dsqrt|drsq|ddiv):
+    * GFX12 ACO requires NIR lowering of FP64 fdiv/fsqrt/frcp/frsq. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "fp64_lower_doubles");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x30000), .align_mul = 8);
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 3)));
+   nir_def *a = nir_load_global(&b, 1, 64, addr, .align_mul = 8);
+   nir_def *bv = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, addr, 512), .align_mul = 8);
+   nir_def *r0 = nir_fdiv(&b, a, bv);
+   nir_def *r1 = nir_fsqrt(&b, nir_fabs(&b, a));
+   nir_def *r2 = nir_frcp(&b, bv);
+   nir_def *r3 = nir_frsq(&b, nir_fabs(&b, bv));
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, r0, r1), nir_fadd(&b, r2, r3));
+   nir_store_global(&b, sum, nir_iadd_imm(&b, addr, 1024), .write_mask = 1, .align_mul = 8);
+
+   gm_aco_compute_compile_options copts;
+   copts.family = rad_info.family;
+   GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+   ralloc_free(b.shader);
+   if (!res.ok || res.code.empty()) {
+      std::fprintf(stderr, "FAIL: %s fp64 lower_doubles: %s\n", family_name, res.error.c_str());
+      return 1;
+   }
+   std::printf("PASS [%s FP64 lower_doubles (fdiv/fsqrt/frcp/frsq)]\n", family_name);
+   return 0;
+}
+
 } // namespace
 
 int
@@ -1776,6 +1812,8 @@ main(int argc, char **argv)
       if (test_bool_vector_scalarization_pre_aco(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_subgroup_bool_and_dyn_quad_broadcast(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_fp64_lower_doubles(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 
