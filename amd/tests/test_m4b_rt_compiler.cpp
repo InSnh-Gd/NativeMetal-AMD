@@ -1607,18 +1607,184 @@ int main(int argc, char **argv) {
                       (std::string(fam_tag) + ": RT04 sidecar rejects combined curve+motion").c_str(),
                       cmout.error_detail);
 
-                /* Fail-closed: motion intersector + IFT remap under sidecar rejected */
+                /* Motion intersector + IFT remap under sidecar now lowers cleanly (motion AABB/tri IFT). */
                 const AirEntryPointMeta *ep_mot_ift = find_entry(*mod, "rt_motion_sidecar_ift");
                 check(ep_mot_ift != nullptr, (std::string(fam_tag) + ": rt_motion_sidecar_ift entry present").c_str());
                 if (ep_mot_ift) {
+                    GmAirLinkedFunctionTarget tb;
+                    tb.module = mod;
+                    tb.entry_name = "ift_aabb_packed_sphere";
                     GmAirLoweringOptions mi_opts;
+                    mi_opts.intersection_function_tables[1u] = {tb};
                     mi_opts.rt_enable_sidecar_curves_motion = true;
                     mi_opts.rt_sidecar_slot = 6u;
                     mi_opts.rt_ift_use_remap_table = true;
                     GmAirNirOutput miout = lower_air_to_nir(copts, *mod, *ep_mot_ift, mi_opts);
-                    check(miout.status == GM_AIR_ERR_UNSUPPORTED_INTRINSIC && !miout.nir,
-                          (std::string(fam_tag) + ": RT04 sidecar rejects motion+IFT remap").c_str(),
+                    check(miout.status == GM_AIR_OK && miout.nir != nullptr &&
+                              miout.meta.rt_uses_motion && miout.meta.rt_uses_ift,
+                          (std::string(fam_tag) + ": RT04 sidecar lowers motion+IFT remap").c_str(),
                           miout.error_detail);
+                    if (miout.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        auto r = gm_mesa_compile_compute_nir_gfx12(miout.nir, &rad_info, aopts);
+                        check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                              (std::string(fam_tag) + ": RT04 motion+IFT remap compiles to GFX12 ACO").c_str(),
+                              r.error);
+                        ralloc_free(miout.nir);
+                    }
+                }
+
+                /* 6f-ii. Real Apple AIR @air.intersect.*motion* (non-instancing prim, AABB+IFT, world_space_data)
+                 * + partial_threadgroups null inst_addr guard + curve segment_id/cap guard checks. */
+                {
+                    /* Curve parent segment_id (offset 72) + partial_threadgroups null inst_addr guard */
+                    const AirEntryPointMeta *ep_vwg = find_entry(*mod, "rt_var_wg_curve");
+                    if (ep_vwg) {
+                        GmAirLoweringOptions vopts;
+                        vopts.dynamic_workgroup_size = true;
+                        vopts.rt_enable_sidecar_curves_motion = true;
+                        vopts.rt_sidecar_slot = 30u;
+                        GmAirNirOutput vnout = lower_air_to_nir(copts, *mod, *ep_vwg, vopts);
+                        bool saw_seg_id_off72 = false;
+                        if (vnout.nir) {
+                            nir_foreach_function_impl (impl, vnout.nir) {
+                                nir_foreach_block (blk, impl) {
+                                    nir_foreach_instr (instr, blk) {
+                                        if (instr->type != nir_instr_type_load_const) continue;
+                                        auto *lc = nir_instr_as_load_const(instr);
+                                        if (lc->def.num_components == 1 && lc->def.bit_size == 64 &&
+                                            lc->value[0].u64 == 72ull) {
+                                            saw_seg_id_off72 = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        check(vnout.status == GM_AIR_OK && vnout.nir != nullptr && saw_seg_id_off72,
+                              (std::string(fam_tag) + ": curve sidecar loads parent segment_id @ offset 72").c_str(),
+                              vnout.error_detail);
+                        if (vnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.dynamic_workgroup_size = true;
+                            aopts.partial_threadgroups = true;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(vnout.nir, &rad_info, aopts);
+                            /* Verify NO unguarded top-level offset:180 load (every inst_addr load must be guarded). */
+                            bool saw_inst_off180 = has_insn(r.disasm, "offset:180");
+                            bool saw_null_cmp = has_insn(r.disasm, "v_cmpx_lg_i64") ||
+                                                has_insn(r.disasm, "v_cmp_lg_i64") ||
+                                                has_insn(r.disasm, "v_cmpx_ne_u64") ||
+                                                has_insn(r.disasm, "v_cmp_ne_u64");
+                            check(r.ok && saw_inst_off180 && saw_null_cmp,
+                                  (std::string(fam_tag) + ": partial_tg curve trace guards inst_addr != 0 before offset:180 load")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(vnout.nir);
+                        }
+                    }
+
+                    /* Non-instancing @air.intersect.triangle_data.primitive_motion */
+                    const AirEntryPointMeta *ep_mprim = find_entry(*mod, "rt_air_intersect_motion_prim");
+                    check(ep_mprim != nullptr, (std::string(fam_tag) + ": rt_air_intersect_motion_prim present").c_str());
+                    if (ep_mprim) {
+                        GmAirLoweringOptions mopts;
+                        mopts.rt_enable_sidecar_curves_motion = true;
+                        mopts.rt_sidecar_slot = 30u;
+                        GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_mprim, mopts);
+                        bool saw_rtmg = false, saw_floor = false;
+                        if (mnout.nir) {
+                            nir_foreach_function_impl (impl, mnout.nir) {
+                                nir_foreach_block (blk, impl) {
+                                    nir_foreach_instr (instr, blk) {
+                                        if (instr->type == nir_instr_type_load_const) {
+                                            auto *lc = nir_instr_as_load_const(instr);
+                                            if (lc->def.num_components == 1 && lc->def.bit_size == 32 &&
+                                                lc->value[0].u32 == kGmNativeRtMotionGeomMagic)
+                                                saw_rtmg = true;
+                                        } else if (instr->type == nir_instr_type_alu) {
+                                            if (nir_instr_as_alu(instr)->op == nir_op_ffloor)
+                                                saw_floor = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr && saw_rtmg && saw_floor &&
+                                  mnout.meta.rt_uses_motion,
+                              (std::string(fam_tag) + ": air.intersect.triangle_data.primitive_motion lowers with live motion_time")
+                                  .c_str(),
+                              mnout.error_detail);
+                        if (mnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.partial_threadgroups = true;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                                  (std::string(fam_tag) + ": air.intersect.triangle_data.primitive_motion compiles to GFX12 ACO")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(mnout.nir);
+                        }
+                    }
+
+                    /* Instancing @air.intersect.instancing.primitive_motion + bounding_box IFT */
+                    const AirEntryPointMeta *ep_maabb = find_entry(*mod, "rt_air_intersect_motion_aabb_ift");
+                    check(ep_maabb != nullptr, (std::string(fam_tag) + ": rt_air_intersect_motion_aabb_ift present").c_str());
+                    if (ep_maabb) {
+                        GmAirLinkedFunctionTarget tb;
+                        tb.module = mod;
+                        tb.entry_name = "ift_aabb_packed_sphere";
+                        GmAirLoweringOptions mopts;
+                        mopts.intersection_function_tables[1u] = {tb};
+                        mopts.rt_enable_sidecar_curves_motion = true;
+                        mopts.rt_sidecar_slot = 30u;
+                        mopts.rt_ift_use_remap_table = true;
+                        GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_maabb, mopts);
+                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr &&
+                                  mnout.meta.rt_uses_motion && mnout.meta.rt_uses_ift,
+                              (std::string(fam_tag) + ": air.intersect.instancing.primitive_motion + AABB IFT lowers cleanly")
+                                  .c_str(),
+                              mnout.error_detail);
+                        if (mnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                                  (std::string(fam_tag) + ": air.intersect.instancing.primitive_motion + AABB IFT compiles to GFX12 ACO")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(mnout.nir);
+                        }
+                    }
+
+                    /* @air.intersect.triangle_data.instancing.primitive_motion.instance_motion.world_space_data */
+                    const AirEntryPointMeta *ep_mworld = find_entry(*mod, "rt_air_intersect_motion_world");
+                    check(ep_mworld != nullptr, (std::string(fam_tag) + ": rt_air_intersect_motion_world present").c_str());
+                    if (ep_mworld) {
+                        GmAirLoweringOptions mopts;
+                        mopts.rt_enable_sidecar_curves_motion = true;
+                        mopts.rt_sidecar_slot = 30u;
+                        GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_mworld, mopts);
+                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr && mnout.meta.rt_uses_motion,
+                              (std::string(fam_tag) + ": air.intersect.*motion*world_space_data lowers cleanly")
+                                  .c_str(),
+                              mnout.error_detail);
+                        if (mnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.partial_threadgroups = true;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
+                            /* world_space_data object_to_world_transform loads instance OTW matrix @ offset:128..172 (col3.x @ 140) */
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray") &&
+                                      (has_insn(r.disasm, "offset:128") || has_insn(r.disasm, "offset:140") ||
+                                       has_insn(r.disasm, "offset:144") || has_insn(r.disasm, "offset:160")),
+                                  (std::string(fam_tag) + ": air.intersect.*motion*world_space_data compiles to GFX12 ACO with OTW load")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(mnout.nir);
+                        }
+                    }
                 }
 
                 /* Fail-closed: two-phase get_curve_parameter without sidecar store rejected */

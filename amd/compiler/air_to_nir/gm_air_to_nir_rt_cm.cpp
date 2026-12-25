@@ -251,13 +251,15 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                                                       nir_def *tmax_cur,
                                                       nir_def *&out_hit,
                                                       nir_def *&out_t,
-                                                      nir_def *&out_u) {
+                                                      nir_def *&out_u,
+                                                      nir_def *&out_seg_id) {
     sidecar_va = resolve_rt_sidecar_dir_va(&b_, sidecar_va, geom_idx);
     /* Exact 'RTCV' 48B header + 80B rdna4rt_curve_seg_gpu_t layout (garnet_rt_curves.h). */
     nir_variable *hit_var = create_temp_var(glsl_bool_type(), "rt04_cv_hit");
     nir_variable *best_s_var = create_temp_var(glsl_float_type(), "rt04_cv_best_s");
     nir_variable *best_u_var = create_temp_var(glsl_float_type(), "rt04_cv_best_u");
     nir_variable *inv_dlen_var = create_temp_var(glsl_float_type(), "rt04_cv_inv_dlen");
+    nir_variable *seg_id_out_var = create_temp_var(glsl_uint_type(), "rt04_cv_seg_id");
     nir_variable *seg_idx_var = create_temp_var(glsl_uint_type(), "rt04_cv_seed");
     nir_variable *u_var = create_temp_var(glsl_float_type(), "rt04_cv_u");
     nir_variable *it_var = create_temp_var(glsl_uint_type(), "rt04_cv_it");
@@ -266,6 +268,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
     nir_store_var(&b_, best_s_var, tmax_cur, 1);
     nir_store_var(&b_, best_u_var, nir_imm_float(&b_, 0.0f), 1);
     nir_store_var(&b_, inv_dlen_var, nir_imm_float(&b_, 1.0f), 1);
+    nir_store_var(&b_, seg_id_out_var, prim_id, 1);
 
     nir_def *dlen2 = dot3(&b_, rd, rd);
     nir_def *valid_entry = nir_iand(&b_, nir_ine_imm(&b_, sidecar_va, 0),
@@ -308,6 +311,8 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                 b_cp[3] = load_g_vec4(&b_, nir_iadd_imm(&b_, seg_va, 48));
                 nir_def *t0 = load_g_u32_imm(&b_, seg_va, 64u);
                 nir_def *t1 = load_g_u32_imm(&b_, seg_va, 68u);
+                nir_def *parent_seg_id = load_g_u32_imm(&b_, seg_va, 72u);
+                nir_store_var(&b_, seg_id_out_var, parent_seg_id, 1);
 
                 nir_def *dlen = nir_fsqrt(&b_, dlen2);
                 nir_def *inv_dlen = nir_fdiv(&b_, nir_imm_float(&b_, 1.0f), dlen);
@@ -496,27 +501,46 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
                 }
                 nir_pop_loop(&b_, nullptr);
 
-                /* Round end caps: 1 = Disk, 2 = Sphere. */
+                /* Round end caps: 1 = Disk, 2 = Sphere. For subdivided segments (sub_splits > 1),
+                 * only emit caps at true parent curve ends (t0 == 0 / t1 == 1), never interior splits. */
                 nir_if *if_round = nir_push_if(&b_, nir_inot(&b_, is_flat));
                 {
+                    nir_def *sub_range_ok = nir_flt(&b_, t0, t1);
+                    nir_def *has_start_cap = nir_ior(&b_, nir_inot(&b_, sub_range_ok),
+                                                     nir_fge(&b_, nir_imm_float(&b_, 1e-6f), t0));
+                    nir_def *has_end_cap = nir_ior(&b_, nir_inot(&b_, sub_range_ok),
+                                                   nir_fge(&b_, t1, nir_imm_float(&b_, 1.0f - 1e-6f)));
                     nir_if *if_sph = nir_push_if(&b_, nir_ieq_imm(&b_, end_caps, 2));
                     {
+                        nir_if *if_sc = nir_push_if(&b_, has_start_cap);
                         test_curve_cap_sphere(&b_, ro, wn, smin, smax, b_cp[0],
                                               nir_imm_float(&b_, 0.0f), hit_var, best_s_var, best_u_var);
+                        nir_pop_if(&b_, if_sc);
+                        nir_if *if_ec = nir_push_if(&b_, has_end_cap);
                         test_curve_cap_sphere(&b_, ro, wn, smin, smax, b_cp[3],
                                               nir_imm_float(&b_, 1.0f), hit_var, best_s_var, best_u_var);
+                        nir_pop_if(&b_, if_ec);
                     }
                     nir_push_else(&b_, if_sph);
                     {
                         nir_if *if_dsk = nir_push_if(&b_, nir_ieq_imm(&b_, end_caps, 1));
                         {
-                            nir_def *p0 = nullptr, *d0 = nullptr, *p1 = nullptr, *d1 = nullptr;
-                            eval_cubic_bezier(&b_, b_cp, nir_imm_float(&b_, 0.0f), p0, d0);
-                            eval_cubic_bezier(&b_, b_cp, nir_imm_float(&b_, 1.0f), p1, d1);
-                            test_curve_cap_disk(&b_, ro, wn, smin, smax, p0, nir_trim_vector(&b_, d0, 3),
-                                                true, nir_imm_float(&b_, 0.0f), hit_var, best_s_var, best_u_var);
-                            test_curve_cap_disk(&b_, ro, wn, smin, smax, p1, nir_trim_vector(&b_, d1, 3),
-                                                false, nir_imm_float(&b_, 1.0f), hit_var, best_s_var, best_u_var);
+                            nir_if *if_sc = nir_push_if(&b_, has_start_cap);
+                            {
+                                nir_def *p0 = nullptr, *d0 = nullptr;
+                                eval_cubic_bezier(&b_, b_cp, nir_imm_float(&b_, 0.0f), p0, d0);
+                                test_curve_cap_disk(&b_, ro, wn, smin, smax, p0, nir_trim_vector(&b_, d0, 3),
+                                                    true, nir_imm_float(&b_, 0.0f), hit_var, best_s_var, best_u_var);
+                            }
+                            nir_pop_if(&b_, if_sc);
+                            nir_if *if_ec = nir_push_if(&b_, has_end_cap);
+                            {
+                                nir_def *p1 = nullptr, *d1 = nullptr;
+                                eval_cubic_bezier(&b_, b_cp, nir_imm_float(&b_, 1.0f), p1, d1);
+                                test_curve_cap_disk(&b_, ro, wn, smin, smax, p1, nir_trim_vector(&b_, d1, 3),
+                                                    false, nir_imm_float(&b_, 1.0f), hit_var, best_s_var, best_u_var);
+                            }
+                            nir_pop_if(&b_, if_ec);
                         }
                         nir_pop_if(&b_, if_dsk);
                     }
@@ -540,6 +564,7 @@ void AirToNirLowerer::emit_rt_sidecar_curve_intersect(nir_def *sidecar_va,
     out_hit = nir_load_var(&b_, hit_var);
     out_t = nir_fmul(&b_, nir_load_var(&b_, best_s_var), nir_load_var(&b_, inv_dlen_var));
     out_u = nir_load_var(&b_, best_u_var);
+    out_seg_id = nir_load_var(&b_, seg_id_out_var);
 }
 
 void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
@@ -551,13 +576,22 @@ void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
                                                        nir_def *tmax_cur,
                                                        nir_def *motion_time,
                                                        nir_def *&out_hit,
-                                                       nir_def *&out_t) {
+                                                       nir_def *&out_t,
+                                                       nir_def *&out_bary,
+                                                       nir_def *&out_front_face,
+                                                       nir_def *&out_is_tri) {
     sidecar_va = resolve_rt_sidecar_dir_va(&b_, sidecar_va, geom_idx);
     /* Exact 'RTMG' 48B header + 36B tri / 24B AABB strides (garnet_rt_motion.h). */
     nir_variable *hit_var = create_temp_var(glsl_bool_type(), "rt04_mt_hit");
     nir_variable *best_t_var = create_temp_var(glsl_float_type(), "rt04_mt_best_t");
+    nir_variable *bary_var = create_temp_var(glsl_vec2_type(), "rt04_mt_bary");
+    nir_variable *ff_var = create_temp_var(glsl_bool_type(), "rt04_mt_ff");
+    nir_variable *is_tri_var = create_temp_var(glsl_bool_type(), "rt04_mt_is_tri");
     nir_store_var(&b_, hit_var, nir_imm_bool(&b_, false), 1);
     nir_store_var(&b_, best_t_var, tmax_cur, 1);
+    nir_store_var(&b_, bary_var, nir_imm_vec2(&b_, 0.0f, 0.0f), 3);
+    nir_store_var(&b_, ff_var, nir_imm_bool(&b_, false), 1);
+    nir_store_var(&b_, is_tri_var, nir_imm_bool(&b_, false), 1);
 
     nir_if *if_va = nir_push_if(&b_, nir_ine_imm(&b_, sidecar_va, 0));
     {
@@ -649,8 +683,13 @@ void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
                                             nir_fge(&b_, nir_imm_float(&b_, 1.0f), nir_fadd(&b_, bu, bv)));
                 nir_def *t_ok = nir_iand(&b_, nir_fge(&b_, thit, tmin), nir_fge(&b_, tmax_cur, thit));
                 nir_def *tri_hit = nir_iand(&b_, nir_iand(&b_, det_ok, bary_ok), t_ok);
+                /* Metal CW default front-facing: dot((v1-v0)x(v2-v0), rd) >= 0 <=> det <= 0. */
+                nir_def *cw_front = nir_fge(&b_, nir_imm_float(&b_, 0.0f), det);
                 nir_store_var(&b_, hit_var, tri_hit, 1);
                 nir_store_var(&b_, best_t_var, nir_bcsel(&b_, tri_hit, thit, tmax_cur), 1);
+                nir_store_var(&b_, bary_var, nir_vec2(&b_, bu, bv), 3);
+                nir_store_var(&b_, ff_var, cw_front, 1);
+                nir_store_var(&b_, is_tri_var, nir_imm_bool(&b_, true), 1);
             }
             nir_push_else(&b_, if_tri);
             {
@@ -703,6 +742,9 @@ void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
 
     out_hit = nir_load_var(&b_, hit_var);
     out_t = nir_load_var(&b_, best_t_var);
+    out_bary = nir_load_var(&b_, bary_var);
+    out_front_face = nir_load_var(&b_, ff_var);
+    out_is_tri = nir_load_var(&b_, is_tri_var);
 }
 
 } // namespace detail
