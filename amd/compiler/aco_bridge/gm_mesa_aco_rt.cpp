@@ -413,7 +413,9 @@ void emit_lower_rq_init(nir_builder *b, nir_intrinsic_instr *intr,
 
    is_st(b, closest, ISEC_T, tmax);
    is_st(b, closest, ISEC_TYPE, nir_imm_int(b, kIsecTypeNone));
-   is_st(b, closest, ISEC_INST_ADDR, as_va);
+   /* Never seed ISEC_INST_ADDR with as_va: an AS header is not an instance node, and
+    * partial-threadgroup OOB lanes carry as_va == 0. Keep 0 until an instance is entered. */
+   is_st(b, closest, ISEC_INST_ADDR, nir_imm_int64(b, 0));
    is_st(b, closest, ISEC_BARY, nir_imm_vec2(b, 0.0f, 0.0f));
    is_st(b, closest, ISEC_PRIM_ID, nir_imm_int(b, 0));
    is_st(b, closest, ISEC_GEOM_ID_FLAGS, nir_imm_int(b, 0));
@@ -421,7 +423,7 @@ void emit_lower_rq_init(nir_builder *b, nir_intrinsic_instr *intr,
    is_st(b, closest, ISEC_OPAQUE, nir_imm_true(b));
    is_st(b, closest, ISEC_SBT_FLAGS, nir_imm_int(b, 0));
    is_st(b, closest, ISEC_PRIM_ADDR, as_va);
-   is_st(b, cand, ISEC_INST_ADDR, as_va);
+   is_st(b, cand, ISEC_INST_ADDR, nir_imm_int64(b, 0));
    is_st(b, cand, ISEC_TYPE, nir_imm_int(b, kIsecTypeNone));
    is_st(b, cand, ISEC_T, tmax);
 
@@ -468,15 +470,15 @@ void emit_lower_rq_init(nir_builder *b, nir_intrinsic_instr *intr,
       is_st(b, closest, ISEC_INST_LEVEL, nir_imm_int(b, 0));
       is_st(b, cand, ISEC_INST_LEVEL, nir_imm_int(b, 0));
       for (unsigned i = 0; i < kGfx12MaxMlasLevels; ++i) {
-         is_st(b, closest, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + i), as_va);
-         is_st(b, cand, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + i), as_va);
+         is_st(b, closest, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + i), nir_imm_int64(b, 0));
+         is_st(b, cand, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + i), nir_imm_int64(b, 0));
          rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_TOP_STACK0 + i), nir_imm_int(b, -1));
          rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_BVH0 + i), bvh_base);
          rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_ORIG0 + i), origin);
          rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_DIR0 + i), dir);
          rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_INST_TOP0 + i),
                nir_imm_int(b, kGfx12BvhInvalidNode));
-         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_INST_ADDR0 + i), as_va);
+         rq_st(b, rq, static_cast<RqStateField>(RQ_LVL_INST_ADDR0 + i), nir_imm_int64(b, 0));
       }
    }
    rq_st(b, rq, RQ_INCOMPLETE, non_null);
@@ -996,23 +998,45 @@ nir_def *emit_lower_rq_load(nir_builder *b, nir_intrinsic_instr *intr,
       return nir_iand(b, is_ld(b, rq_fld(b, rq, RQ_CANDIDATE), ISEC_OPAQUE),
                       nir_ieq_imm(b, is_ld(b, rq_fld(b, rq, RQ_CANDIDATE), ISEC_TYPE),
                                   kIsecTypeAabb));
-   case nir_ray_query_value_intersection_instance_custom_index:
-      return nir_iand_imm(
+   case nir_ray_query_value_intersection_instance_custom_index: {
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *non_null = nir_ine_imm(b, inst_addr, 0);
+      nir_push_if(b, non_null);
+      nir_def *ld = nir_iand_imm(
           b, nir_load_global(b, 1, 32, nir_iadd_imm(b, inst_addr, kGfx12InstCustomIdOffset),
                              .access = ACCESS_NON_WRITEABLE, .align_mul = 4u),
           0xFFFFFFu);
-   case nir_ray_query_value_intersection_instance_id:
-      return nir_load_global(b, 1, 32, nir_iadd_imm(b, inst_addr, kGfx12InstIndexOffset),
-                             .access = ACCESS_NON_WRITEABLE, .align_mul = 4u);
+      nir_pop_if(b, nullptr);
+      return nir_if_phi(b, ld, zero);
+   }
+   case nir_ray_query_value_intersection_instance_id: {
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *non_null = nir_ine_imm(b, inst_addr, 0);
+      nir_push_if(b, non_null);
+      nir_def *ld = nir_load_global(b, 1, 32, nir_iadd_imm(b, inst_addr, kGfx12InstIndexOffset),
+                                    .access = ACCESS_NON_WRITEABLE, .align_mul = 4u);
+      nir_pop_if(b, nullptr);
+      return nir_if_phi(b, ld, zero);
+   }
    case nir_ray_query_value_intersection_object_ray_origin: {
+      nir_def *world_o = rq_ld(b, rq, RQ_ORIGIN);
+      nir_def *non_null = nir_ine_imm(b, inst_addr, 0);
+      nir_push_if(b, non_null);
       nir_def *wto[3];
       load_matrix_3x4(b, inst_addr, kGfx12InstWtoOffset, wto);
-      return vec3_mul_mat3x4(b, rq_ld(b, rq, RQ_ORIGIN), wto, true);
+      nir_def *obj_o = vec3_mul_mat3x4(b, world_o, wto, true);
+      nir_pop_if(b, nullptr);
+      return nir_if_phi(b, obj_o, world_o);
    }
    case nir_ray_query_value_intersection_object_ray_direction: {
+      nir_def *world_d = rq_ld(b, rq, RQ_DIR);
+      nir_def *non_null = nir_ine_imm(b, inst_addr, 0);
+      nir_push_if(b, non_null);
       nir_def *wto[3];
       load_matrix_3x4(b, inst_addr, kGfx12InstWtoOffset, wto);
-      return vec3_mul_mat3x4(b, rq_ld(b, rq, RQ_DIR), wto, false);
+      nir_def *obj_d = vec3_mul_mat3x4(b, world_d, wto, false);
+      nir_pop_if(b, nullptr);
+      return nir_if_phi(b, obj_d, world_d);
    }
    case nir_ray_query_value_intersection_object_to_world:
    case nir_ray_query_value_intersection_world_to_object: {
@@ -1020,11 +1044,18 @@ nir_def *emit_lower_rq_load(nir_builder *b, nir_intrinsic_instr *intr,
                              nir_ray_query_value_intersection_object_to_world)
                                 ? kGfx12InstOtwOffset
                                 : kGfx12InstWtoOffset;
+      const unsigned c = std::min(col, 3u);
+      nir_def *id_col = nir_imm_vec3(b, c == 0u ? 1.0f : 0.0f,
+                                     c == 1u ? 1.0f : 0.0f,
+                                     c == 2u ? 1.0f : 0.0f);
+      nir_def *non_null = nir_ine_imm(b, inst_addr, 0);
+      nir_push_if(b, non_null);
       nir_def *mat[3];
       load_matrix_3x4(b, inst_addr, moff, mat);
-      const unsigned c = std::min(col, 3u);
-      return nir_vec3(b, nir_channel(b, mat[0], c), nir_channel(b, mat[1], c),
-                      nir_channel(b, mat[2], c));
+      nir_def *ld_col = nir_vec3(b, nir_channel(b, mat[0], c), nir_channel(b, mat[1], c),
+                                 nir_channel(b, mat[2], c));
+      nir_pop_if(b, nullptr);
+      return nir_if_phi(b, ld_col, id_col);
    }
    default:
       return nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
@@ -1372,12 +1403,21 @@ gm_mesa_emit_rt_table_indirect_call(nir_builder *b,
    nir_def *entry_va = nir_iadd(b, table_base_va, nir_u2u64(b, nir_imul_imm(b, clamped, 64u)));
    const auto acc = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE);
 
-   nir_def *code_pair = nir_load_global(b, 2, 32, entry_va, .access = acc, .align_mul = 8u);
-   nir_def *code_va = nir_pack_64_2x32(b, code_pair);
-   nir_def *arg_va = nir_pack_64_2x32(
+   nir_def *zero_pair = nir_imm_ivec2(b, 0, 0);
+   nir_def *zero64 = nir_imm_int64(b, 0);
+   nir_def *zero32 = nir_imm_int(b, 0);
+   nir_def *tbl_ok = nir_ine_imm(b, table_base_va, 0);
+   nir_push_if(b, tbl_ok);
+   nir_def *ld_code_pair = nir_load_global(b, 2, 32, entry_va, .access = acc, .align_mul = 8u);
+   nir_def *ld_arg_va = nir_pack_64_2x32(
        b, nir_load_global(b, 2, 32, nir_iadd_imm(b, entry_va, 8u), .access = acc, .align_mul = 8u));
-   nir_def *sflags = nir_load_global(b, 1, 32, nir_iadd_imm(b, entry_va, 48u),
-                                     .access = acc, .align_mul = 4u);
+   nir_def *ld_sflags = nir_load_global(b, 1, 32, nir_iadd_imm(b, entry_va, 48u),
+                                        .access = acc, .align_mul = 4u);
+   nir_pop_if(b, nullptr);
+   nir_def *code_pair = nir_if_phi(b, ld_code_pair, zero_pair);
+   nir_def *arg_va = nir_if_phi(b, ld_arg_va, zero64);
+   nir_def *sflags = nir_if_phi(b, ld_sflags, zero32);
+   nir_def *code_va = nir_pack_64_2x32(b, code_pair);
 
    nir_def *lo = nir_channel(b, code_pair, 0);
    nir_def *hi = nir_channel(b, code_pair, 1);
