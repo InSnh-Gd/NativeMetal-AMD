@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Pre-ACO deref-to-Stage-Table lowering adapter for deserialized FSR 3.1.6 compute
- * NIR shaders (zero libvtn, zero SPIR-V).
+ * NIR shaders.
  */
 #include "gm_mesa_aco_internal.h"
 #include "gm_fsr3_slots.h"

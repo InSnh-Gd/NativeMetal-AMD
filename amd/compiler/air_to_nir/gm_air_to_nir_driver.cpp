@@ -1055,7 +1055,7 @@ void AirToNirLowerer::analyze_promotable_argbuf_tp_loads(const AirFunction &fn, 
                 // v322: Promote read-only opaque Texture/Sampler handles loaded at constant offset
                 // from Tier-2 Argument Buffers directly into static per-stage bindless slots
                 // (`base0`/`base1`), eliminating `s2en.uniform.base2`, `alias.tex` pairs, and
-                // unlocking preamble TP descriptor prefetch + hardware FS initial texture prefetch!
+                // enabling preamble TP descriptor prefetch and hardware FS initial texture prefetch.
                 if (!lt.is_opaque_ptr && lt.elem_type < cur_mod_->types.size() &&
                     cur_mod_->types[lt.elem_type].kind == TypeKind::Opaque) {
                     if (!disable_argbuf_tex_promote()) {

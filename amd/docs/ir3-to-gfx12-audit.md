@@ -82,7 +82,7 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
 
 ### Category 7: Adreno 750 TP L1 (`32 KiB/SP`) Promotion, `FMT6_{8,16}_UINT`, `isam`/`ldib`, & K$ Coherence Hazard (CRITICAL)
 - **Exact locations**:
-  - `air_to_nir.cpp:105-107, 567-600`: `module_has_device_writes_` callgraph scan to unlock `ACCESS_CAN_REORDER` on `device` (`addrspace(1)`) buffers.
+  - `air_to_nir.cpp:105-107, 567-600`: `module_has_device_writes_` callgraph scan to enable `ACCESS_CAN_REORDER` on `device` (`addrspace(1)`) buffers.
   - `air_to_nir.cpp:743, 914, 1097-1243, 1245-1600, 2129-2176`: `analyze_promotable_argbuf_tp_loads()` promoting Tier-2 argbuf 64-bit pointers to `ssbo_mode` 0 (UBO `ldc`), 1 (`FMT6_16_UINT` TP `isam.v`), 2 (`FMT6_8_UINT` 1D texbuf `isam.1d`), 3 (LSU `ldib` with `ACCESS_COHERENT` when FS texture ops saturate TP).
   - `air_to_nir.cpp:4998`: `GlobalAddr` load inside argbuf tagged `ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER`.
   - `air_to_nir.cpp:5095-5100, 5224-5226, 5260-5325`: Emits `nir_texop_txf(GLSL_SAMPLER_DIM_BUF)` for `FMT6_8_UINT` and `ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER` on `load_ssbo` and `load_global`.
@@ -98,7 +98,7 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
 - **Exact locations**: `air_to_nir.cpp:2642-2645, 2670-2673` (`if (static_shared > 32768ULL ...)`).
 - **GFX12 Disposition**: Replace literal `32768ULL` with `compiler_opts_.max_shared_memory_bytes` (**65536 bytes / 64 KiB LDS** on GFX1200/GFX1201).
 
-### Category 9: Subgroup / Wave Size Contract (Metal 32 vs GFX12 Wave64 Default — CRITICAL)
+### Category 9: Subgroup / Wave Size Contract (Metal 32 vs GFX12 Wave64 Default, CRITICAL)
 - **Exact locations**:
   - `air_to_nir.cpp:3577-3620`: `ThreadIndexInSimdgroup`, `SimdgroupIndexInThreadgroup`, `ThreadsPerSimdgroup` (`nir_load_subgroup_size`), `SimdgroupsPerThreadgroup`, `ThreadIndexInQuadgroup`, `QuadgroupIndexInThreadgroup`, `ThreadsPerQuadgroup`, `QuadgroupsPerThreadgroup`.
   - `air_to_nir.cpp:7314-7327`: `air.simdgroup.barrier` (`SCOPE_SUBGROUP`).
@@ -109,7 +109,7 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
   - Set `requires_simdgroup_32 = true` whenever a function uses ANY `simd_*`, `quad_*`, `threads_per_simdgroup`, `simdgroup_index_in_threadgroup`, `thread_index_in_simdgroup`, `simdgroups_per_threadgroup`, `simdgroup.barrier`, or `simdgroup_matrix*`.
   - When `requires_simdgroup_32 == true`, explicitly set `b_.shader->info.{min,max,api}_subgroup_size = 32` (both CS and FS). When `false`, leave `0` so Mesa hoisted GFX12 wave-size selection (`ac_nir_choose_subgroup_size`, Wave64 default + divergent-wave32 heuristic) applies.
 
-### Category 10: Compute `local_size` & `GridSize` (`nir_load_base_workgroup_id` Hijack — CRITICAL)
+### Category 10: Compute `local_size` & `GridSize` (`nir_load_base_workgroup_id` Hijack, CRITICAL)
 - **Exact locations**:
   - `air_to_nir.cpp:520-542`: Comment references `IR3_DP_CS(local_group_size_x..z)`; sets `workgroup_size_variable = true` when no override or `reqd_workgroup_size`.
   - `air_to_nir.cpp:3621-3629`: `AirArgKind::GridSize` emits `nir_load_base_workgroup_id(&b_, 32)` and selects `bg != 0 ? bg : num_workgroups * workgroup_size`.
@@ -120,7 +120,7 @@ Direct diff between Mesa `src/freedreno/ir3/ir3_compiler.c:118-178` vs `src/amd/
 ### Category 11: Adreno VFD / VPC / SP / `ir3_nir` / GMEM Stage I/O Workarounds
 - **Exact locations**: `air_to_nir.cpp:3446-3554, 3636-3729, 8548-8551, 8615-8674`.
 - **GFX12 Disposition**:
-  - Delete `binning_pass` (`NM_AIR_FLAG_BINNING_PASS`) — IMR GPUs have no TBDR VSC binning VS.
+  - Delete `binning_pass` (`NM_AIR_FLAG_BINNING_PASS`): IMR GPUs have no TBDR VSC binning VS.
   - For `RenderTargetInput` (`[[color(i)]]`), bind via Garnet's Stage Binding Table descriptor slot `kGmFbFetchSlotBase + rt_idx`, paired with GFX12 POPS / interlock semantics.
   - Keep 32-bit widening on VS inputs/outputs and FS flat varyings gated behind `compiler_opts_.widen_io_to_32` (default `true`, switchable to native 16-bit GFX12 I/O once VS→FS linkage is wired).
 

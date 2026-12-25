@@ -1163,8 +1163,8 @@ private:
     // buffer(19) spvDynamicOffsets with buffer_size == 0): if every derived pointer in `fn`
     // is a constant non-negative byte-offset GEP/BitCast/AddrSpaceCast feeding only Loads
     // within 64 KiB (never stored, escaped, or dynamically indexed), infer its tight 16B-aligned
-    // byte size so it lowers to UBO `ubo_load` (shared regs, zero GPRs -> unlocks EARLYPREAMBLE
-    // and ldg.k base rematerialization!) instead of `ro_ssbo` SSBO loads.
+    // byte size so it lowers to UBO `ubo_load` (shared regs instead of GPRs, enabling EARLYPREAMBLE
+    // and ldg.k base rematerialization) instead of `ro_ssbo` SSBO loads.
     bool infer_const_addrspace2_buffer_size(const AirFunction &fn,
                                             uint32_t arg_vid,
                                             uint32_t &out_size) const;

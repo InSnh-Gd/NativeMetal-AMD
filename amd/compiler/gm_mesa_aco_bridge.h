@@ -409,7 +409,7 @@ bool gm_mesa_opt_wmma_coalesce(nir_shader *nir,
 
 /*
  * Pre-ACO deref-to-Stage-Table lowering adapter for deserialized FSR 3.1.6 compute NIR
- * shaders (zero libvtn, zero SPIR-V at runtime):
+ * shaders:
  *   - Lowers UBO/SSBO/shared derefs via nir_lower_explicit_io
  *   - Unwraps 32x2 load_vulkan_descriptor(vulkan_resource_index) into Stage Table buffer slots
  *   - Remaps texture/sampler derefs and image_deref_* intrinsics into bindless Stage Table
