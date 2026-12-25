@@ -253,9 +253,23 @@ exit_bb:
   ret void
 }
 
+declare void @llvm.agx3.yield(i16)
+
+define void @agx3_yield_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  tail call void @llvm.agx3.yield(i16 0)
+  %backoff = trunc i32 %tid to i16
+  tail call void @llvm.agx3.yield(i16 %backoff)
+  %pi = getelementptr inbounds float, ptr addrspace(1) %in, i32 %tid
+  %v = load float, ptr addrspace(1) %pi, align 4
+  %po = getelementptr inbounds float, ptr addrspace(1) %out, i32 %tid
+  store float %v, ptr addrspace(1) %po, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -332,3 +346,6 @@ exit_bb:
 !92 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
 !93 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
 !94 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; agx3_yield_kernel metadata
+!100 = !{ptr @agx3_yield_kernel, !11, !91, !17}
