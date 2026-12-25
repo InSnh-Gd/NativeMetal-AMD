@@ -269,7 +269,9 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
    aco_opts.record_ir = opts.record_ir;
-   aco_opts.wgp_mode = true;
+   const bool cu_mode_lds =
+       gm_mesa_opt_env_enabled("GARNET_COMPUTE_CU_MODE_LDS", "GARNET_NO_COMPUTE_CU_MODE_LDS");
+   aco_opts.wgp_mode = !(cu_mode_lds && task_nir->info.shared_size > 0u);
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
 

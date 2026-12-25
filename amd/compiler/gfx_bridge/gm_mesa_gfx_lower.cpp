@@ -666,12 +666,22 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    nir_lower_idiv_options idiv_opts = {};
    idiv_opts.allow_fp16 = true;
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
-   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+   const bool allow_vectorize =
+       gm_mesa_opt_env_enabled("GARNET_OPT_VECTORIZE", "GARNET_NO_OPT_VECTORIZE");
+   enum amd_gfx_level gfx_level = rad_info->gfx_level;
+   auto lower_alu_for_gfx12 = [&](nir_shader *s) {
+      if (allow_vectorize)
+         NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &gfx_level);
+      else
+         NIR_PASS(_, s, nir_lower_alu_to_scalar, nullptr, nullptr);
+   };
+   lower_alu_for_gfx12(nir);
 
    /* Bounded loop unrolling on graphics/mesh/task/tile stages (conservative cap on FS/VS/TES/TCS
     * to protect VGPR occupancy; 32 on Mesh/Task/Compute-tile). */
    if (!nir->info.internal && nir->options && nir->options->max_unroll_iterations > 0 &&
-       gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL")) {
+       gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL") &&
+       gm_mesa_nir_shader_has_loops(nir)) {
       const bool is_mesh_task =
           (nir->info.stage == MESA_SHADER_MESH || nir->info.stage == MESA_SHADER_TASK ||
            nir->info.stage == MESA_SHADER_COMPUTE);
@@ -710,10 +720,21 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
             NIR_PASS(_, nir, nir_opt_constant_folding);
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
+            if (!gm_mesa_nir_shader_has_loops(nir))
+               break;
          }
       }
       nir->options = saved_opts;
       NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   } else if (!nir->info.internal) {
+      nir_opt_peephole_select_options peephole_opts = {};
+      peephole_opts.limit = 8;
+      peephole_opts.indirect_load_ok = true;
+      peephole_opts.expensive_alu_ok = true;
+      peephole_opts.discard_ok = true;
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
+      NIR_PASS(_, nir, nir_opt_phi_to_bool);
    }
    if (!nir->info.internal && nir->info.ray_queries == 0u &&
        gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM") &&
@@ -762,7 +783,6 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
 
    const bool allow_opt_offsets =
        gm_mesa_opt_env_enabled("GARNET_OPT_OFFSETS", "GARNET_NO_OPT_OFFSETS");
-   enum amd_gfx_level gfx_level = rad_info->gfx_level;
    auto run_algebraic = [&](nir_shader *s) {
       bool progress = true;
       for (int iter = 0; progress && iter < 16; ++iter) {
@@ -798,15 +818,27 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       }
    };
 
-   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+   if (gm_mesa_opt_env_enabled("GARNET_OPT_FLIP_IF_MEM", "GARNET_NO_OPT_FLIP_IF_MEM")) {
+      if (gm_mesa_nir_shader_has_loops(nir))
+         NIR_PASS(_, nir, nir_opt_licm, nullptr);
+      if (rad_info->gfx_level >= GFX11)
+         NIR_PASS(_, nir, ac_nir_opt_flip_if_for_mem_loads);
+      const nir_opt_uub_options uub_opts = {};
+      NIR_PASS(_, nir, nir_opt_uub, &uub_opts);
+   }
+
+   lower_alu_for_gfx12(nir);
    run_algebraic(nir);
 
    NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
    if (ac_nir_might_lower_bit_size(nir)) {
       nir_divergence_analysis(nir);
-      NIR_PASS(_, nir, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &gfx_level);
-      NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
-      run_algebraic(nir);
+      bool lowered_bs = false;
+      NIR_PASS(lowered_bs, nir, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &gfx_level);
+      if (lowered_bs) {
+         lower_alu_for_gfx12(nir);
+         run_algebraic(nir);
+      }
    }
 
    if (gm_mesa_opt_env_enabled("GARNET_LATE_SMEM_FLAG", "GARNET_NO_LATE_SMEM_FLAG")) {
@@ -820,6 +852,24 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
+   /* RADV GFX12 packed 16-bit texture/image (a16/d16/g16) + 2x16-bit ALU vectorization
+    * (v_pk_*_f16 / FP8 pairs), strictly before pre-ACO 1-bit bool vector scalarization. */
+   if (gm_mesa_opt_env_enabled("GARNET_OPT_16BIT_TEX", "GARNET_NO_OPT_16BIT_TEX")) {
+      bool opt16_tex = false;
+      NIR_PASS(opt16_tex, nir, ac_nir_opt_16bit_tex_image, rad_info->gfx_level);
+      if (opt16_tex) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+   if (allow_vectorize) {
+      NIR_PASS(_, nir, nir_opt_vectorize, ac_nir_opt_vectorize_cb, &gfx_level);
+      NIR_PASS(_, nir, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &gfx_level);
+      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Scalarize any remaining 1-bit boolean vectors before ACO isel; never run vec4
     * nir_move_vec_src_uses_to_dest. */
    gm_mesa_scalarize_bool_vectors_pre_aco(nir);
@@ -827,7 +877,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    if (gm_mesa_opt_env_enabled("GARNET_OPT_SINK", "GARNET_NO_OPT_SINK")) {
       nir_move_options sink_opts = static_cast<nir_move_options>(
           nir_move_const_undef | nir_move_copies | nir_move_comparisons | nir_move_load_ubo |
-          nir_move_alu);
+          nir_dont_move_byte_word_vecs | nir_move_alu);
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
    }
    nir_move_options move_opts = static_cast<nir_move_options>(

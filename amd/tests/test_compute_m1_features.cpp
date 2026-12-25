@@ -1761,6 +1761,207 @@ test_fp64_lower_doubles(const struct radeon_info &rad_info,
    return 0;
 }
 
+int
+test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
+                          const nir_shader_compiler_options &nir_opts,
+                          const char *family_name)
+{
+   auto compile_with_env = [&](const char *env_name, const char *env_val, nir_shader *s,
+                               bool record_asm) {
+      const char *prev = env_name ? std::getenv(env_name) : nullptr;
+      std::string saved = prev ? prev : "";
+      if (env_name && env_val)
+         setenv(env_name, env_val, 1);
+      else if (env_name)
+         unsetenv(env_name);
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.record_asm = record_asm;
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(s, &rad_info, copts);
+      if (env_name) {
+         if (prev)
+            setenv(env_name, saved.c_str(), 1);
+         else
+            unsetenv(env_name);
+      }
+      return res;
+   };
+
+   /* 1. Compute CU-mode for LDS shaders (wgp_mode = !uses_lds) + GARNET_COMPUTE_CU_MODE_LDS=0 */
+   {
+      auto make_cs = [&](bool with_lds) {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                        with_lds ? "lds_cu_cs" : "nolds_wgp_cs");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x40000), .align_mul = 8);
+         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2)));
+         nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         if (with_lds) {
+            b.shader->info.shared_size = 256u;
+            nir_def *laddr = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+            nir_store_shared(&b, v, laddr, .write_mask = 1, .align_mul = 4);
+            nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+            v = nir_load_shared(&b, 1, 32, nir_ixor(&b, laddr, nir_imm_int(&b, 4)), .align_mul = 4);
+         }
+         nir_store_global(&b, v, nir_iadd_imm(&b, addr, 1024), .write_mask = 1, .align_mul = 4);
+         return b.shader;
+      };
+      nir_shader *s_nolds = make_cs(false);
+      GmAcoComputeResult r_nolds = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_nolds, false);
+      ralloc_free(s_nolds);
+      if (!r_nolds.ok || !r_nolds.config.wgp_mode) {
+         std::fprintf(stderr, "FAIL: %s non-LDS compute must keep wgp_mode=true\n", family_name);
+         return 1;
+      }
+
+      nir_shader *s_lds = make_cs(true);
+      GmAcoComputeResult r_lds = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_lds, false);
+      ralloc_free(s_lds);
+      if (!r_lds.ok || r_lds.config.wgp_mode) {
+         std::fprintf(stderr, "FAIL: %s LDS compute must select CU mode (wgp_mode=false)\n", family_name);
+         return 1;
+      }
+
+      nir_shader *s_lds_off = make_cs(true);
+      GmAcoComputeResult r_lds_off = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", "0", s_lds_off, false);
+      ralloc_free(s_lds_off);
+      if (!r_lds_off.ok || !r_lds_off.config.wgp_mode) {
+         std::fprintf(stderr, "FAIL: %s GARNET_COMPUTE_CU_MODE_LDS=0 must restore wgp_mode=true\n", family_name);
+         return 1;
+      }
+   }
+
+   /* 2. Packed 16-bit ALU vectorization (v_pk_*_f16) + GARNET_OPT_VECTORIZE=0 kill-switch */
+   {
+      auto make_fp16_cs = [&]() {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "fp16_pk_alu");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x50000), .align_mul = 8);
+         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 3)));
+         nir_def *a = nir_load_global(&b, 2, 16, addr, .align_mul = 4);
+         nir_def *bv = nir_load_global(&b, 2, 16, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+         nir_def *c = nir_load_global(&b, 2, 16, nir_iadd_imm(&b, addr, 512), .align_mul = 4);
+         nir_def *res = nir_fadd(&b, nir_fmul(&b, a, bv), c);
+         nir_store_global(&b, res, nir_iadd_imm(&b, addr, 1024), .write_mask = 3, .align_mul = 4);
+         return b.shader;
+      };
+      nir_shader *s_on = make_fp16_cs();
+      GmAcoComputeResult r_on = compile_with_env("GARNET_OPT_VECTORIZE", nullptr, s_on, true);
+      ralloc_free(s_on);
+      if (!r_on.ok || r_on.disasm.find("v_pk_") == std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s packed 16-bit ALU expected v_pk_* instruction: %s\ndisasm:\n%s\n",
+                      family_name, r_on.error.c_str(), r_on.disasm.c_str());
+         return 1;
+      }
+
+      nir_shader *s_off = make_fp16_cs();
+      GmAcoComputeResult r_off = compile_with_env("GARNET_OPT_VECTORIZE", "0", s_off, true);
+      ralloc_free(s_off);
+      if (!r_off.ok || r_off.disasm.find("v_pk_") != std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s GARNET_OPT_VECTORIZE=0 should disable v_pk_* packing\n", family_name);
+         return 1;
+      }
+   }
+
+   /* 3. 16-bit texture sample (a16/d16) + GARNET_OPT_16BIT_TEX=0 kill-switch */
+   {
+      auto make_tex16_cs = [&]() {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "tex16_opt");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x60000), .align_mul = 8);
+         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 3)));
+         nir_def *uv16 = nir_load_global(&b, 2, 16, addr, .align_mul = 4);
+         nir_def *uv32 = nir_f2f32(&b, uv16);
+         nir_def *th = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0),
+                                                 .desc_set = 1, .binding = 0,
+                                                 .desc_type = static_cast<nir_descriptor_type>(1));
+         nir_def *sh = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0),
+                                                 .desc_set = 2, .binding = 0,
+                                                 .desc_type = static_cast<nir_descriptor_type>(0));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, th);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sh);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv32);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_def *out16 = nir_f2f16(&b, &tex->def);
+         nir_store_global(&b, out16, nir_iadd_imm(&b, addr, 1024), .write_mask = 0xF, .align_mul = 8);
+         return b.shader;
+      };
+      nir_shader *s_on = make_tex16_cs();
+      GmAcoComputeResult r_on = compile_with_env("GARNET_OPT_16BIT_TEX", nullptr, s_on, true);
+      ralloc_free(s_on);
+      if (!r_on.ok ||
+          (r_on.disasm.find("a16") == std::string::npos &&
+           r_on.disasm.find("d16") == std::string::npos)) {
+         std::fprintf(stderr, "FAIL: %s 16-bit tex opt expected a16/d16 on GFX12: %s\ndisasm:\n%s\n",
+                      family_name, r_on.error.c_str(), r_on.disasm.c_str());
+         return 1;
+      }
+
+      nir_shader *s_off = make_tex16_cs();
+      GmAcoComputeResult r_off = compile_with_env("GARNET_OPT_16BIT_TEX", "0", s_off, true);
+      ralloc_free(s_off);
+      if (!r_off.ok ||
+          r_off.disasm.find("a16") != std::string::npos ||
+          r_off.disasm.find("d16") != std::string::npos) {
+         std::fprintf(stderr, "FAIL: %s GARNET_OPT_16BIT_TEX=0 should disable a16/d16\n", family_name);
+         return 1;
+      }
+   }
+
+   /* 4. flip_if_for_mem_loads + licm + uub + GARNET_OPT_FLIP_IF_MEM=0 kill-switch */
+   {
+      auto make_flip_cs = [&]() {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "flip_if_mem");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x70000), .align_mul = 8);
+         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2)));
+         nir_def *cond = nir_ult_imm(&b, tid, 1024);
+         nir_if *nif = nir_push_if(&b, cond);
+         nir_def *v_then = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         nir_push_else(&b, nif);
+         nir_def *v_else = nir_imm_int(&b, 7);
+         nir_pop_if(&b, nif);
+         nir_def *res = nir_if_phi(&b, v_then, v_else);
+         nir_store_global(&b, res, nir_iadd_imm(&b, addr, 1024), .write_mask = 1, .align_mul = 4);
+         return b.shader;
+      };
+      nir_shader *s_on = make_flip_cs();
+      GmAcoComputeResult r_on = compile_with_env("GARNET_OPT_FLIP_IF_MEM", nullptr, s_on, false);
+      ralloc_free(s_on);
+      nir_shader *s_off = make_flip_cs();
+      GmAcoComputeResult r_off = compile_with_env("GARNET_OPT_FLIP_IF_MEM", "0", s_off, false);
+      ralloc_free(s_off);
+      if (!r_on.ok || !r_off.ok || r_on.code.empty() || r_off.code.empty()) {
+         std::fprintf(stderr, "FAIL: %s flip_if_for_mem_loads on/off failed\n", family_name);
+         return 1;
+      }
+   }
+
+   std::printf("PASS [%s RADV GFX12 perf pack (LDS CU-mode, v_pk_f16, a16/d16 tex, flip-if-mem + kill-switches)]\n",
+               family_name);
+   return 0;
+}
+
 } // namespace
 
 int
@@ -1814,6 +2015,8 @@ main(int argc, char **argv)
       if (test_subgroup_bool_and_dyn_quad_broadcast(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_fp64_lower_doubles(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_radv_gfx12_perf_pack(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 

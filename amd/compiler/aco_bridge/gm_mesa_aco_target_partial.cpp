@@ -581,17 +581,40 @@ scalarize_1bit_undefs(nir_shader *nir)
    return progress;
 }
 
+static bool
+is_1bit_vector_alu(const nir_instr *instr, const void *data)
+{
+   (void)data;
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.num_components <= 1u)
+      return false;
+   if (alu->def.bit_size == 1u)
+      return true;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (alu->src[i].src.ssa->bit_size == 1u)
+         return true;
+   }
+   return false;
+}
+
 void
 gm_mesa_scalarize_bool_vectors_pre_aco(nir_shader *nir)
 {
    if (!nir)
       return;
+   const bool preserve_packed_16bit =
+       gm_mesa_opt_env_enabled("GARNET_OPT_VECTORIZE", "GARNET_NO_OPT_VECTORIZE");
    for (int iter = 0; iter < 4; ++iter) {
       bool p = false;
       NIR_PASS(p, nir, nir_lower_phis_to_scalar, ac_nir_lower_phis_to_scalar_cb, nullptr);
       NIR_PASS(p, nir, scalarize_1bit_undefs);
       NIR_PASS(p, nir, nir_lower_load_const_to_scalar);
-      NIR_PASS(p, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+      if (preserve_packed_16bit)
+         NIR_PASS(p, nir, nir_lower_alu_to_scalar, is_1bit_vector_alu, nullptr);
+      else
+         NIR_PASS(p, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
