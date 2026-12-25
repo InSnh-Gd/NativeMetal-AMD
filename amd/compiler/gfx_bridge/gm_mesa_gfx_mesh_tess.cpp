@@ -182,6 +182,13 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
    gm_mesa_cleanup_air_nir(task_nir);
    nir_validate_shader(task_nir, "gm_mesa_compile_task_gfx12: entry");
 
+   gm_gfx12_rt_lower_result task_rt;
+   if (!lower_gfx_stage_ray_queries(task_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                    task_rt, "gm_mesa_compile_task_gfx12: post-rq-lower",
+                                    res.error)) {
+      return res;
+   }
+
    if (task_nir->info.workgroup_size[0] == 0) {
       task_nir->info.workgroup_size[0] = 32;
       task_nir->info.workgroup_size[1] = 1;
@@ -271,6 +278,7 @@ gm_mesa_compile_task_gfx12(nir_shader *task_nir,
    res = extract_aco_result(raw_out, "GFX12 Task");
    res.num_user_sgprs = 10u;
    res.uses_stage_table = true;
+   res.rt = std::move(task_rt);
    return res;
 }
 
@@ -338,6 +346,13 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    gm_mesa_cleanup_air_nir(mesh_nir);
    nir_validate_shader(mesh_nir, "gm_mesa_compile_mesh_gfx12: entry");
 
+   gm_gfx12_rt_lower_result mesh_rt;
+   if (!lower_gfx_stage_ray_queries(mesh_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                    mesh_rt, "gm_mesa_compile_mesh_gfx12: mesh post-rq-lower",
+                                    pipe.error)) {
+      return pipe;
+   }
+
    GmGfxCompileOptions gfx_opts;
    gfx_opts.family = opts.family;
    gfx_opts.color_formats = opts.color_formats;
@@ -347,6 +362,8 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    gfx_opts.alpha_to_coverage = opts.alpha_to_coverage;
    gfx_opts.alpha_to_one = opts.alpha_to_one;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
+   gfx_opts.enable_rt_lowering = opts.enable_rt_lowering;
+   gfx_opts.rt_opts = opts.rt_opts;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;
    gfx_opts.tier2_desc_heap_count = opts.tier2_desc_heap_count;
@@ -354,10 +371,16 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    gfx_opts.record_ir = opts.record_ir;
 
    bool fs_uses_barycentric = false;
+   gm_gfx12_rt_lower_result fs_rt;
    if (fs_nir) {
       gm_mesa_cleanup_air_nir(fs_nir);
       nir_validate_shader(fs_nir, "gm_mesa_compile_mesh_gfx12: fs entry");
       lower_fs_metal_pre_link_intrinsics(fs_nir, fs_uses_barycentric);
+      if (!lower_gfx_stage_ray_queries(fs_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                       fs_rt, "gm_mesa_compile_mesh_gfx12: fs post-rq-lower",
+                                       pipe.error)) {
+         return pipe;
+      }
       nir_shader_gather_info(mesh_nir, nir_shader_get_entrypoint(mesh_nir));
       mark_per_primitive_fs_inputs(fs_nir, mesh_nir->info.per_primitive_outputs);
       NIR_PASS(_, fs_nir, nir_lower_io_to_scalar,
@@ -515,10 +538,12 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    }
    pipe.mesh.num_user_sgprs = 9u;
    pipe.mesh.uses_stage_table = true;
+   pipe.mesh.rt = std::move(mesh_rt);
 
    if (fs_nir) {
       if (!compile_paired_fs_gfx12(fs_nir, rad_info, gfx_opts, pipe.io_link, pipe.fs, pipe.error))
          return pipe;
+      pipe.fs.rt = std::move(fs_rt);
    }
 
    pipe.ok = true;
@@ -599,6 +624,13 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    gm_mesa_cleanup_air_nir(tes_nir);
    nir_validate_shader(tes_nir, "gm_mesa_compile_tess_eval_gfx12: entry");
 
+   gm_gfx12_rt_lower_result tes_rt;
+   if (!lower_gfx_stage_ray_queries(tes_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                    tes_rt, "gm_mesa_compile_tess_eval_gfx12: tes post-rq-lower",
+                                    pipe.error)) {
+      return pipe;
+   }
+
    /* No SGPR or VGPR carries these here: compiled as they are they would read
     * whatever the first argument holds. */
    nir_foreach_function_impl (impl, tes_nir) {
@@ -627,6 +659,8 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    gfx_opts.alpha_to_coverage = opts.alpha_to_coverage;
    gfx_opts.alpha_to_one = opts.alpha_to_one;
    gfx_opts.enable_inline_buffer_sgprs = opts.enable_inline_buffer_sgprs;
+   gfx_opts.enable_rt_lowering = opts.enable_rt_lowering;
+   gfx_opts.rt_opts = opts.rt_opts;
    gfx_opts.fs_wave32 = opts.fs_wave32;
    gfx_opts.fs_requires_simdgroup_32 = opts.fs_requires_simdgroup_32;
    gfx_opts.tier2_desc_heap_count = opts.tier2_desc_heap_count;
@@ -634,10 +668,16 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    gfx_opts.record_ir = opts.record_ir;
 
    bool fs_uses_barycentric = false;
+   gm_gfx12_rt_lower_result fs_rt;
    if (fs_nir) {
       gm_mesa_cleanup_air_nir(fs_nir);
       nir_validate_shader(fs_nir, "gm_mesa_compile_tess_eval_gfx12: fs entry");
       lower_fs_metal_pre_link_intrinsics(fs_nir, fs_uses_barycentric);
+      if (!lower_gfx_stage_ray_queries(fs_nir, rad_info, opts.enable_rt_lowering, opts.rt_opts,
+                                       fs_rt, "gm_mesa_compile_tess_eval_gfx12: fs post-rq-lower",
+                                       pipe.error)) {
+         return pipe;
+      }
       NIR_PASS(_, fs_nir, nir_lower_io_to_scalar,
                static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out),
                nullptr, nullptr);
@@ -823,10 +863,12 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    }
    pipe.vs.num_user_sgprs = 6u;
    pipe.vs.uses_stage_table = true;
+   pipe.vs.rt = std::move(tes_rt);
 
    if (fs_nir) {
       if (!compile_paired_fs_gfx12(fs_nir, rad_info, gfx_opts, pipe.io_link, pipe.fs, pipe.error))
          return pipe;
+      pipe.fs.rt = std::move(fs_rt);
    }
 
    pipe.ok = true;

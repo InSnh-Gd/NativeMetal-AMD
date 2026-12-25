@@ -377,6 +377,8 @@ struct GmTaskCompileOptions {
    enum radeon_family family = CHIP_GFX1200;
    bool requires_simdgroup_32 = false;
    bool enable_inline_buffer_sgprs = true;
+   bool enable_rt_lowering = true;
+   gm_gfx12_rt_lower_options rt_opts = {};
    uint32_t tier2_desc_heap_count = 0;
    bool record_asm = true;
    bool record_ir = false;
@@ -398,6 +400,8 @@ struct GmMeshCompileOptions {
    bool alpha_to_one = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
+   bool enable_rt_lowering = true;
+   gm_gfx12_rt_lower_options rt_opts = {};
    bool ms_wave32 = false;
    bool fs_wave32 = false;
    bool ms_requires_simdgroup_32 = false;
@@ -436,6 +440,8 @@ struct GmTessCompileOptions {
    bool enable_inline_buffer_sgprs = true;
    bool enable_link_opt_varyings = true; /* Kill-switch: GARNET_LINK_OPT_VARYINGS=0 */
    bool enable_ngg_culling = false;      /* Opt-in: GARNET_NGGC=1 (default false on GFX12) */
+   bool enable_rt_lowering = true;
+   gm_gfx12_rt_lower_options rt_opts = {};
    bool tes_wave32 = false;
    bool fs_wave32 = false;
    bool tes_requires_simdgroup_32 = false;

@@ -140,4 +140,13 @@ lower_ngg_cull_abi_intrinsics(nir_shader *nir,
                               const struct ac_shader_args *ac,
                               struct ac_arg stage_table_va_arg);
 
+bool
+lower_gfx_stage_ray_queries(nir_shader *nir,
+                            const struct radeon_info *rad_info,
+                            bool enable_rt_lowering,
+                            const gm_gfx12_rt_lower_options &rt_opts,
+                            gm_gfx12_rt_lower_result &out_rt,
+                            const char *stage_tag,
+                            std::string &out_err);
+
 } // namespace gm::gfx_detail

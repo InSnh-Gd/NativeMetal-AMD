@@ -988,8 +988,6 @@ lower_msaa_arbitrary_sample_interp(nir_shader *fs_nir,
    return true;
 }
 
-} // namespace gm::gfx_detail
-
 bool
 lower_gfx_stage_ray_queries(nir_shader *nir,
                             const struct radeon_info *rad_info,
@@ -1020,6 +1018,8 @@ lower_gfx_stage_ray_queries(nir_shader *nir,
    }
    return true;
 }
+
+} // namespace gm::gfx_detail
 
 GmGfxCompiledPipeline
 gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,

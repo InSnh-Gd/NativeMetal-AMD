@@ -104,6 +104,127 @@ uint32_t count_global_loads(nir_shader *nir) {
     return n;
 }
 
+nir_def *emit_stage_table_rq_distance(nir_builder *b) {
+    nir_variable *rq_var = nir_variable_create(b->shader, nir_var_shader_temp,
+                                               glsl_uint_type(), "test_stage_rq");
+    b->shader->info.ray_queries = static_cast<uint8_t>(
+        std::min<uint32_t>(255u, static_cast<uint32_t>(b->shader->info.ray_queries) + 1u));
+    nir_deref_instr *rq = nir_build_deref_var(b, rq_var);
+    nir_def *tbl = nir_vulkan_resource_index(b, 1, 32, nir_imm_int(b, 0),
+                                             .desc_set = 0, .binding = gm::air::kGmStageTableSlot,
+                                             .desc_type = static_cast<nir_descriptor_type>(6));
+    struct _nir_load_ubo_indices idx = {};
+    idx.align_mul = 8u;
+    idx.range = gm::air::kGmStageTableTotalBytes;
+    nir_def *as_va = nir_pack_64_2x32(
+        b, _nir_build_load_ubo(b, 2, 32, tbl, nir_imm_int(b, 0), idx));
+    nir_rq_initialize(b, &rq->def, as_va, nir_imm_int(b, 0), nir_imm_int(b, 0xFF),
+                      nir_imm_vec3(b, 0.0f, 0.0f, -5.0f), nir_imm_float(b, 0.001f),
+                      nir_imm_vec3(b, 0.0f, 0.0f, 1.0f), nir_imm_float(b, 100.0f));
+    nir_push_loop(b);
+    {
+        nir_def *cont = nir_rq_proceed(b, 1, &rq->def);
+        nir_push_if(b, nir_inot(b, cont));
+        nir_jump(b, nir_jump_break);
+        nir_pop_if(b, nullptr);
+        nir_rq_confirm_intersection(b, &rq->def);
+    }
+    nir_pop_loop(b, nullptr);
+    return nir_rq_load(b, 1, 32, &rq->def, .committed = true,
+                       .ray_query_value = nir_ray_query_value_intersection_t);
+}
+
+void emit_stage_store_out(nir_builder *b, nir_def *val, unsigned base, unsigned loc) {
+    struct _nir_store_output_indices idx = {};
+    idx.base = static_cast<int>(base);
+    idx.range = 1;
+    idx.write_mask = (1u << val->num_components) - 1u;
+    idx.src_type = nir_type_float32;
+    idx.io_semantics.location = loc;
+    idx.io_semantics.num_slots = 1;
+    _nir_build_store_output(b, val, nir_imm_int(b, 0), idx);
+    b->shader->info.outputs_written |= BITFIELD64_BIT(loc);
+    b->shader->num_outputs = std::max<unsigned>(b->shader->num_outputs, base + 1u);
+}
+
+nir_shader *make_rt_vs_nir(const nir_shader_compiler_options *nir_opts) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, nir_opts, "rt_vs");
+    nir_def *d = emit_stage_table_rq_distance(&b);
+    emit_stage_store_out(&b, nir_vec4(&b, d, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f)),
+                         0u, VARYING_SLOT_POS);
+    return b.shader;
+}
+
+nir_shader *make_rt_fs_nir(const nir_shader_compiler_options *nir_opts, bool with_rt) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, nir_opts,
+                                                   with_rt ? "rt_fs" : "plain_fs");
+    nir_def *v = with_rt ? emit_stage_table_rq_distance(&b) : nir_imm_float(&b, 1.0f);
+    emit_stage_store_out(&b, nir_vec4(&b, v, v, v, nir_imm_float(&b, 1.0f)),
+                         0u, FRAG_RESULT_DATA0);
+    return b.shader;
+}
+
+nir_shader *make_rt_tes_nir(const nir_shader_compiler_options *nir_opts) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL, nir_opts, "rt_tes");
+    b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+    b.shader->info.tess.tcs_vertices_out = 3;
+    nir_def *tc = nir_load_tess_coord(&b);
+    nir_def *d = emit_stage_table_rq_distance(&b);
+    emit_stage_store_out(&b, nir_vec4(&b, nir_channel(&b, tc, 0), nir_channel(&b, tc, 1), d, nir_imm_float(&b, 1.0f)),
+                         0u, VARYING_SLOT_POS);
+    return b.shader;
+}
+
+nir_shader *make_rt_mesh_nir(const nir_shader_compiler_options *nir_opts) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, nir_opts, "rt_mesh");
+    b.shader->info.workgroup_size[0] = 32;
+    b.shader->info.workgroup_size[1] = 1;
+    b.shader->info.workgroup_size[2] = 1;
+    b.shader->info.mesh.max_vertices_out = 3;
+    b.shader->info.mesh.max_primitives_out = 1;
+    b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+    nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3), nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+    nir_def *d = emit_stage_table_rq_distance(&b);
+    nir_def *lid = nir_load_local_invocation_index(&b);
+    nir_push_if(&b, nir_ult_imm(&b, lid, 3));
+    {
+        struct _nir_store_per_vertex_output_indices vidx = {};
+        vidx.base = 0;
+        vidx.write_mask = 0xF;
+        vidx.src_type = nir_type_float32;
+        vidx.io_semantics.location = VARYING_SLOT_POS;
+        vidx.io_semantics.num_slots = 1;
+        _nir_build_store_per_vertex_output(
+            &b, nir_vec4(&b, d, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f)),
+            lid, nir_imm_int(&b, 0), vidx);
+    }
+    nir_pop_if(&b, nullptr);
+    nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+    {
+        struct _nir_store_per_primitive_output_indices pidx = {};
+        pidx.base = 0;
+        pidx.write_mask = 0x7;
+        pidx.src_type = nir_type_uint32;
+        pidx.io_semantics.location = VARYING_SLOT_PRIMITIVE_INDICES;
+        pidx.io_semantics.num_slots = 1;
+        _nir_build_store_per_primitive_output(&b, nir_imm_ivec3(&b, 0, 1, 2),
+                                              nir_imm_int(&b, 0), nir_imm_int(&b, 0), pidx);
+    }
+    nir_pop_if(&b, nullptr);
+    return b.shader;
+}
+
+nir_shader *make_rt_task_nir(const nir_shader_compiler_options *nir_opts) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK, nir_opts, "rt_task");
+    b.shader->info.workgroup_size[0] = 32;
+    b.shader->info.workgroup_size[1] = 1;
+    b.shader->info.workgroup_size[2] = 1;
+    nir_def *d = emit_stage_table_rq_distance(&b);
+    nir_def *cnt = nir_bcsel(&b, nir_fgt_imm(&b, d, 0.0f), nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+    nir_launch_mesh_workgroups(&b, nir_vec3(&b, cnt, nir_imm_int(&b, 1), nir_imm_int(&b, 1)));
+    return b.shader;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -467,6 +588,113 @@ int main(int argc, char **argv) {
                     ralloc_free(vs_bad.nir);
                     ralloc_free(fs_bad.nir);
                 }
+            }
+
+            /* 6d-ii. Vertex-stage RT (gm_mesa_compile_graphics_gfx12) */
+            {
+                nir_shader *vs = make_rt_vs_nir(&nir_opts);
+                nir_shader *fs = make_rt_fs_nir(&nir_opts, false);
+                GmGfxCompileOptions gopts;
+                gopts.family = fam;
+                gopts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+                GmGfxCompiledPipeline gpipe = gm_mesa_compile_graphics_gfx12(vs, fs, &rad_info, gopts);
+                check(gpipe.ok && gpipe.vs.rt.lowered_ray_queries &&
+                          gpipe.vs.rt.used_scratch_stack && !gpipe.vs.rt.used_hw_lds_stack &&
+                          has_insn(gpipe.vs.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(gpipe.vs.disasm, "ds_bvh_stack"),
+                      (std::string(fam_tag) + ": VS RT lowers via scratch stack to GFX12 ACO").c_str(),
+                      gpipe.error);
+                ralloc_free(vs);
+                ralloc_free(fs);
+
+                nir_shader *vs_bad = make_rt_vs_nir(&nir_opts);
+                GmGfxCompileOptions bopts;
+                bopts.family = fam;
+                bopts.rt_opts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+                check(!gm_mesa_compile_graphics_gfx12(vs_bad, nullptr, &rad_info, bopts).ok,
+                      (std::string(fam_tag) + ": fail-closed reject HW_LDS RT stack on VS stage").c_str());
+                ralloc_free(vs_bad);
+            }
+
+            /* 6d-iii. TessEval + paired FS RT (gm_mesa_compile_tess_eval_gfx12) */
+            {
+                nir_shader *tes = make_rt_tes_nir(&nir_opts);
+                nir_shader *fs = make_rt_fs_nir(&nir_opts, true);
+                GmTessCompileOptions topts;
+                topts.family = fam;
+                topts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+                GmGfxCompiledPipeline tpipe = gm_mesa_compile_tess_eval_gfx12(tes, fs, &rad_info, topts);
+                check(tpipe.ok && tpipe.vs.rt.lowered_ray_queries && tpipe.fs.rt.lowered_ray_queries &&
+                          tpipe.vs.rt.used_scratch_stack && !tpipe.vs.rt.used_hw_lds_stack &&
+                          tpipe.fs.rt.used_scratch_stack && !tpipe.fs.rt.used_hw_lds_stack &&
+                          has_insn(tpipe.vs.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(tpipe.vs.disasm, "ds_bvh_stack") &&
+                          has_insn(tpipe.fs.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(tpipe.fs.disasm, "ds_bvh_stack"),
+                      (std::string(fam_tag) + ": TES + paired FS RT lowers via scratch stack to GFX12 ACO").c_str(),
+                      tpipe.error);
+                ralloc_free(tes);
+                ralloc_free(fs);
+
+                nir_shader *tes_off = make_rt_tes_nir(&nir_opts);
+                GmTessCompileOptions off_opts;
+                off_opts.family = fam;
+                off_opts.enable_rt_lowering = false;
+                check(!gm_mesa_compile_tess_eval_gfx12(tes_off, nullptr, &rad_info, off_opts).ok,
+                      (std::string(fam_tag) + ": fail-closed reject TES RT when enable_rt_lowering=false").c_str());
+                ralloc_free(tes_off);
+            }
+
+            /* 6d-iv. Mesh + paired FS RT (gm_mesa_compile_mesh_gfx12) */
+            {
+                nir_shader *ms = make_rt_mesh_nir(&nir_opts);
+                nir_shader *fs = make_rt_fs_nir(&nir_opts, true);
+                GmMeshCompileOptions mopts;
+                mopts.family = fam;
+                mopts.color_formats[0] = GM_COLOR_FMT_RGBA8_UNORM;
+                GmMeshCompiledPipeline mpipe = gm_mesa_compile_mesh_gfx12(ms, fs, &rad_info, mopts);
+                check(mpipe.ok && mpipe.mesh.rt.lowered_ray_queries && mpipe.fs.rt.lowered_ray_queries &&
+                          mpipe.mesh.rt.used_scratch_stack && !mpipe.mesh.rt.used_hw_lds_stack &&
+                          mpipe.fs.rt.used_scratch_stack && !mpipe.fs.rt.used_hw_lds_stack &&
+                          has_insn(mpipe.mesh.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(mpipe.mesh.disasm, "ds_bvh_stack") &&
+                          has_insn(mpipe.fs.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(mpipe.fs.disasm, "ds_bvh_stack"),
+                      (std::string(fam_tag) + ": Mesh + paired FS RT lowers via scratch stack to GFX12 ACO").c_str(),
+                      mpipe.error);
+                ralloc_free(ms);
+                ralloc_free(fs);
+
+                nir_shader *ms_off = make_rt_mesh_nir(&nir_opts);
+                GmMeshCompileOptions off_opts;
+                off_opts.family = fam;
+                off_opts.enable_rt_lowering = false;
+                check(!gm_mesa_compile_mesh_gfx12(ms_off, nullptr, &rad_info, off_opts).ok,
+                      (std::string(fam_tag) + ": fail-closed reject Mesh RT when enable_rt_lowering=false").c_str());
+                ralloc_free(ms_off);
+            }
+
+            /* 6d-v. Object/Task RT (gm_mesa_compile_task_gfx12) */
+            {
+                nir_shader *ts = make_rt_task_nir(&nir_opts);
+                GmTaskCompileOptions topts;
+                topts.family = fam;
+                gm_aco_compiled_shader tres = gm_mesa_compile_task_gfx12(ts, &rad_info, topts);
+                check(tres.ok && tres.rt.lowered_ray_queries &&
+                          tres.rt.used_scratch_stack && !tres.rt.used_hw_lds_stack &&
+                          has_insn(tres.disasm, "image_bvh8_intersect_ray") &&
+                          !has_insn(tres.disasm, "ds_bvh_stack"),
+                      (std::string(fam_tag) + ": Task/Object RT lowers via scratch stack to GFX12 ACO").c_str(),
+                      tres.error);
+                ralloc_free(ts);
+
+                nir_shader *ts_off = make_rt_task_nir(&nir_opts);
+                GmTaskCompileOptions off_opts;
+                off_opts.family = fam;
+                off_opts.enable_rt_lowering = false;
+                check(!gm_mesa_compile_task_gfx12(ts_off, &rad_info, off_opts).ok,
+                      (std::string(fam_tag) + ": fail-closed reject Task RT when enable_rt_lowering=false").c_str());
+                ralloc_free(ts_off);
             }
         }
 
