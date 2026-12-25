@@ -168,11 +168,25 @@ bool AirToNirLowerer::resolve_stitch_callee(const GmAirStitchGraphDef &graph, co
         if (git_local == graph.functions.end() && !mangled_base.empty()) {
             git_local = find_in_graph(mangled_base);
         }
+        auto find_defined_fn = [](const AirModule &m, const std::string &sym) -> const AirFunction * {
+            if (const AirFunction *exact = m.find_function_by_name(sym);
+                exact && !exact->is_declaration) {
+                return exact;
+            }
+            const std::string s = strip_vis_suffix(sym);
+            const std::string base = extract_itanium_base_name(s);
+            const std::string &want = base.empty() ? s : base;
+            for (const auto &cf : m.functions) {
+                if (cf.is_declaration) continue;
+                if (cf.name == want || extract_itanium_base_name(cf.name) == want) return &cf;
+            }
+            return nullptr;
+        };
         if (git_local != graph.functions.end() && git_local->second.module) {
             out_mod = git_local->second.module.get();
-            out_fn = out_mod->find_function_by_name(git_local->second.entry_name);
+            out_fn = find_defined_fn(*out_mod, git_local->second.entry_name);
             out_fcs = &git_local->second.func_constants;
-            return out_fn && !out_fn->is_declaration;
+            return out_fn != nullptr;
         }
         auto lit = opts_.linked_functions.find(raw_name);
         if (lit == opts_.linked_functions.end() && stripped != raw_name) {
@@ -184,9 +198,9 @@ bool AirToNirLowerer::resolve_stitch_callee(const GmAirStitchGraphDef &graph, co
         if (lit != opts_.linked_functions.end()) {
             if (lit->second.module) {
                 out_mod = lit->second.module.get();
-                out_fn = out_mod->find_function_by_name(lit->second.entry_name);
+                out_fn = find_defined_fn(*out_mod, lit->second.entry_name);
                 out_fcs = &lit->second.func_constants;
-                return out_fn && !out_fn->is_declaration;
+                return out_fn != nullptr;
             }
             if (!lit->second.stitched_symbol.empty()) {
                 auto git = opts_.stitched_functions.find(lit->second.stitched_symbol);
@@ -196,12 +210,23 @@ bool AirToNirLowerer::resolve_stitch_callee(const GmAirStitchGraphDef &graph, co
                 }
             }
         }
+        auto gpit = opts_.linked_function_groups.find(raw_name);
+        if (gpit == opts_.linked_function_groups.end() && stripped != raw_name) {
+            gpit = opts_.linked_function_groups.find(stripped);
+        }
+        if (gpit == opts_.linked_function_groups.end() && !mangled_base.empty()) {
+            gpit = opts_.linked_function_groups.find(mangled_base);
+        }
+        if (gpit != opts_.linked_function_groups.end() && gpit->second.size() == 1u &&
+            gpit->second[0] != raw_name && gpit->second[0] != stripped) {
+            return resolve_stitch_callee(graph, gpit->second[0], out_mod, out_fn, out_fcs, out_sub_graph);
+        }
         if (auto git = opts_.stitched_functions.find(stripped); git != opts_.stitched_functions.end()) {
             out_sub_graph = &git->second;
             return true;
         }
         if (cur_mod_) {
-            if (const AirFunction *same = cur_mod_->find_function_by_name(stripped); same && !same->is_declaration) {
+            if (const AirFunction *same = find_defined_fn(*cur_mod_, stripped)) {
                 out_mod = cur_mod_;
                 out_fn = same;
                 out_fcs = cur_func_constants_;

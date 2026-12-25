@@ -1131,71 +1131,125 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         return true;
                     }
                     // Direct external / MTLLinkedFunctions / MTLFunctionStitchingGraph call
+                    auto find_defined_fn = [](const AirModule &m, const std::string &sym) -> const AirFunction * {
+                        if (const AirFunction *exact = m.find_function_by_name(sym);
+                            exact && !exact->is_declaration) {
+                            return exact;
+                        }
+                        const std::string s = strip_vis_suffix(sym);
+                        if (s != sym) {
+                            if (const AirFunction *exact = m.find_function_by_name(s);
+                                exact && !exact->is_declaration) {
+                                return exact;
+                            }
+                        }
+                        const std::string base = extract_itanium_base_name(s);
+                        const std::string &want = base.empty() ? s : base;
+                        for (const auto &cf : m.functions) {
+                            if (cf.is_declaration) continue;
+                            if (cf.name == want || extract_itanium_base_name(cf.name) == want) {
+                                return &cf;
+                            }
+                        }
+                        return nullptr;
+                    };
+                    auto try_resolve_and_inline = [&](const std::string &raw_key, bool allow_same_mod,
+                                                      bool &resolved) -> bool {
+                        resolved = false;
+                        const std::string stripped_k = strip_vis_suffix(raw_key);
+                        const std::string base_k = extract_itanium_base_name(stripped_k);
+                        auto lit = opts_.linked_functions.find(raw_key);
+                        if (lit == opts_.linked_functions.end() && stripped_k != raw_key) {
+                            lit = opts_.linked_functions.find(stripped_k);
+                        }
+                        if (lit == opts_.linked_functions.end() && !base_k.empty()) {
+                            lit = opts_.linked_functions.find(base_k);
+                        }
+                        if (lit != opts_.linked_functions.end()) {
+                            if (lit->second.module) {
+                                const AirModule *lmod = lit->second.module.get();
+                                const AirFunction *lfn = find_defined_fn(*lmod, lit->second.entry_name);
+                                if (lfn) {
+                                    resolved = true;
+                                    AirVal sub_ret;
+                                    if (!inline_call_target(*lmod, *lfn, cargs, inst.type_id, sub_ret,
+                                                            &lit->second.func_constants)) {
+                                        return false;
+                                    }
+                                    if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
+                                    return true;
+                                }
+                            } else if (!lit->second.stitched_symbol.empty()) {
+                                auto sgit = opts_.stitched_functions.find(lit->second.stitched_symbol);
+                                if (sgit != opts_.stitched_functions.end()) {
+                                    resolved = true;
+                                    AirVal sub_ret;
+                                    if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id,
+                                                             sub_ret, nullptr, nullptr)) {
+                                        return false;
+                                    }
+                                    if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
+                                    return true;
+                                }
+                            }
+                        }
+                        auto sgit = opts_.stitched_functions.find(stripped_k);
+                        if (sgit == opts_.stitched_functions.end() && !base_k.empty()) {
+                            sgit = opts_.stitched_functions.find(base_k);
+                        }
+                        if (sgit != opts_.stitched_functions.end()) {
+                            resolved = true;
+                            AirVal sub_ret;
+                            if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id,
+                                                     sub_ret, nullptr, nullptr)) {
+                                return false;
+                            }
+                            if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
+                            return true;
+                        }
+                        if (allow_same_mod && callee_mod) {
+                            if (const AirFunction *same = find_defined_fn(*callee_mod, stripped_k)) {
+                                resolved = true;
+                                AirVal sub_ret;
+                                if (!inline_call_target(*callee_mod, *same, cargs, inst.type_id,
+                                                        sub_ret, nullptr)) {
+                                    return false;
+                                }
+                                if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
+                                return true;
+                            }
+                        }
+                        return true;
+                    };
+
                     const std::string lookup_name = callee->name;
                     const std::string stripped = strip_vis_suffix(lookup_name);
                     const std::string mangled_base = extract_itanium_base_name(stripped);
-                    auto lit = opts_.linked_functions.find(lookup_name);
-                    if (lit == opts_.linked_functions.end() && stripped != lookup_name) {
-                        lit = opts_.linked_functions.find(stripped);
+                    bool resolved = false;
+                    if (!try_resolve_and_inline(lookup_name, stripped != lookup_name, resolved)) {
+                        return false;
                     }
-                    if (lit == opts_.linked_functions.end() && !mangled_base.empty()) {
-                        lit = opts_.linked_functions.find(mangled_base);
+                    if (resolved) return true;
+
+                    // Single-member MTLLinkedFunctions.groups resolution (fail-closed when ambiguous)
+                    auto git = opts_.linked_function_groups.find(lookup_name);
+                    if (git == opts_.linked_function_groups.end() && stripped != lookup_name) {
+                        git = opts_.linked_function_groups.find(stripped);
                     }
-                    if (lit != opts_.linked_functions.end()) {
-                        if (lit->second.module) {
-                            const AirModule *lmod = lit->second.module.get();
-                            const AirFunction *lfn = lmod->find_function_by_name(lit->second.entry_name);
-                            if (lfn && !lfn->is_declaration) {
-                                AirVal sub_ret;
-                                if (!inline_call_target(*lmod, *lfn, cargs, inst.type_id, sub_ret,
-                                                        &lit->second.func_constants)) {
-                                    return false;
-                                }
-                                if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
-                                return true;
+                    if (git == opts_.linked_function_groups.end() && !mangled_base.empty()) {
+                        git = opts_.linked_function_groups.find(mangled_base);
+                    }
+                    if (git != opts_.linked_function_groups.end()) {
+                        if (git->second.size() == 1u) {
+                            if (!try_resolve_and_inline(git->second[0], true, resolved)) {
+                                return false;
                             }
-                        } else if (!lit->second.stitched_symbol.empty()) {
-                            auto sgit = opts_.stitched_functions.find(lit->second.stitched_symbol);
-                            if (sgit != opts_.stitched_functions.end()) {
-                                AirVal sub_ret;
-                                if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id, sub_ret, nullptr, nullptr)) {
-                                    return false;
-                                }
-                                if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
-                                return true;
-                            }
-                        }
-                    }
-                    auto sgit = opts_.stitched_functions.find(stripped);
-                    if (sgit == opts_.stitched_functions.end() && !mangled_base.empty()) {
-                        sgit = opts_.stitched_functions.find(mangled_base);
-                    }
-                    if (sgit != opts_.stitched_functions.end()) {
-                        AirVal sub_ret;
-                        if (!inline_stitch_graph(sgit->second, cargs, cur_mod_, inst.type_id, sub_ret, nullptr, nullptr)) {
-                            return false;
-                        }
-                        if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
-                        return true;
-                    }
-                    if (stripped != lookup_name) {
-                        // Also allow same-module [[visible]] definition matching stripped or Itanium base name
-                        const AirFunction *same = callee_mod->find_function_by_name(stripped);
-                        if (!same || same->is_declaration) {
-                            const std::string &want = mangled_base.empty() ? stripped : mangled_base;
-                            for (const auto &cf : callee_mod->functions) {
-                                if (cf.is_declaration) continue;
-                                if (extract_itanium_base_name(cf.name) == want) {
-                                    same = &cf;
-                                    break;
-                                }
-                            }
-                        }
-                        if (same && !same->is_declaration) {
-                            AirVal sub_ret;
-                            if (!inline_call_target(*callee_mod, *same, cargs, inst.type_id, sub_ret, nullptr)) return false;
-                            if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
-                            return true;
+                            if (resolved) return true;
+                        } else if (git->second.size() > 1u) {
+                            return fail(GM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                                        "ambiguous linked_function_groups['" + git->first +
+                                            "'] for direct external call " + callee->name +
+                                            " (members=" + std::to_string(git->second.size()) + ")");
                         }
                     }
                     // External non-intrinsic function declaration -> strict fail-closed policy missing linked function!
@@ -1217,6 +1271,7 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                                 "unresolved external/linked function: " + callee->name +
                                     " (linked_n=" + std::to_string(linked_names.size()) +
                                     ", linked=[" + linked_list + "]" +
+                                    ", groups_n=" + std::to_string(opts_.linked_function_groups.size()) +
                                     ", stitched_n=" + std::to_string(opts_.stitched_functions.size()) +
                                     ", mtlb_n=" + std::to_string(opts_.mtlb_function_count) +
                                     ", fc_n=" + std::to_string(cur_func_constants_ ? cur_func_constants_->size() : 0u) +

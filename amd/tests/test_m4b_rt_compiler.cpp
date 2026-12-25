@@ -2448,6 +2448,161 @@ int main(int argc, char **argv) {
                       sout.error_detail);
                 if (sout.nir) ralloc_free(sout.nir);
             }
+
+            /* 4. Direct external .MTL_VISIBLE_FN_REF call via specializedName alias,
+             *    Itanium-mangled entry match, and single-member linked_function_groups */
+            {
+                auto caller_mod = std::make_shared<AirModule>();
+                AirType t_void; t_void.kind = TypeKind::Void;
+                AirType t_f32; t_f32.kind = TypeKind::Float;
+                AirType t_ptr_fn; t_ptr_fn.kind = TypeKind::Pointer; t_ptr_fn.addr_space = 0; t_ptr_fn.elem_type = 1;
+                AirType t_ptr_dev; t_ptr_dev.kind = TypeKind::Pointer; t_ptr_dev.addr_space = 1; t_ptr_dev.elem_type = 1;
+                AirType t_fn_ext; t_fn_ext.kind = TypeKind::Function; t_fn_ext.elem_type = 1;
+                AirType t_fn_hlp; t_fn_hlp.kind = TypeKind::Function; t_fn_hlp.elem_type = 1; t_fn_hlp.fields = {2};
+                AirType t_fn_ent; t_fn_ent.kind = TypeKind::Function; t_fn_ent.elem_type = 0; t_fn_ent.fields = {3};
+                caller_mod->types = {t_void, t_f32, t_ptr_fn, t_ptr_dev, t_fn_ext, t_fn_hlp, t_fn_ent};
+                caller_mod->values.emplace_back(); // 0 = null
+
+                // fn 0: declare float @custom_fn.MTL_VISIBLE_FN_REF()
+                AirFunction f_ext;
+                f_ext.name = "custom_fn.MTL_VISIBLE_FN_REF";
+                f_ext.value_id = 1u;
+                f_ext.func_type_id = 4u;
+                f_ext.is_declaration = true;
+                caller_mod->functions.push_back(f_ext);
+                caller_mod->values.push_back({ValueKind::Function, 4u, 0u}); // vid 1
+
+                // fn 1: helper(ptr %fp) { %r = call %fp(); ret %r; }
+                AirFunction f_hlp;
+                f_hlp.name = "invoke_custom_fp";
+                f_hlp.value_id = 2u;
+                f_hlp.func_type_id = 5u;
+                f_hlp.is_declaration = false;
+                f_hlp.arg_value_ids = {10u};
+                f_hlp.arg_type_ids = {2u};
+                AirBasicBlock hbb;
+                AirInst hcall; hcall.kind = InstKind::Call; hcall.value_id = 11u; hcall.type_id = 1u; hcall.callee_val_id = 10u;
+                AirInst hret; hret.kind = InstKind::Ret; hret.type_id = 1u; hret.operands = {11u};
+                hbb.insts = {hcall, hret};
+                f_hlp.blocks.push_back(hbb);
+                caller_mod->functions.push_back(f_hlp);
+                caller_mod->values.push_back({ValueKind::Function, 5u, 1u}); // vid 2
+
+                // fn 2: entry(ptr addrspace(1) %out) { %v = call invoke_custom_fp(@custom_fn.MTL_VISIBLE_FN_REF); store %v, %out; ret; }
+                AirFunction f_ent;
+                f_ent.name = "custom_fn_entry";
+                f_ent.value_id = 3u;
+                f_ent.func_type_id = 6u;
+                f_ent.is_declaration = false;
+                f_ent.arg_value_ids = {20u};
+                f_ent.arg_type_ids = {3u};
+                AirBasicBlock ebb;
+                AirInst ecall; ecall.kind = InstKind::Call; ecall.value_id = 21u; ecall.type_id = 1u;
+                ecall.callee_val_id = 2u; ecall.operands = {1u};
+                AirInst est; est.kind = InstKind::Store; est.type_id = 0u; est.operands = {20u, 21u}; est.alignment = 4u;
+                AirInst eret; eret.kind = InstKind::Ret; eret.type_id = 0u;
+                ebb.insts = {ecall, est, eret};
+                f_ent.blocks.push_back(ebb);
+                caller_mod->functions.push_back(f_ent);
+                caller_mod->values.push_back({ValueKind::Function, 6u, 2u}); // vid 3
+
+                AirEntryPointMeta cep;
+                cep.stage = AirStage::Compute;
+                cep.func_name = "custom_fn_entry";
+                cep.func_val_id = 3u;
+                AirArgMeta oarg;
+                oarg.arg_index = 0u;
+                oarg.kind = AirArgKind::Buffer;
+                oarg.location_index = 0u;
+                oarg.has_location_index = true;
+                oarg.address_space = 1u;
+                oarg.access = 3u;
+                cep.inputs.push_back(oarg);
+                caller_mod->entries.push_back(cep);
+                caller_mod->precompute_type_layouts();
+
+                auto ext_mod = std::make_shared<AirModule>();
+                AirType ef32; ef32.kind = TypeKind::Float;
+                AirType efn_t; efn_t.kind = TypeKind::Function; efn_t.elem_type = 0u;
+                ext_mod->types = {ef32, efn_t};
+                ext_mod->values.emplace_back();
+                AirConstant c_half; c_half.kind = ValueKind::ConstFloat; c_half.type_id = 0u; c_half.int_val = 0x3F000000u;
+                ext_mod->constants.push_back(c_half);
+                ext_mod->values.push_back({ValueKind::ConstFloat, 0u, 0u}); // vid 1 = 0.5f
+                AirFunction ef;
+                ef.name = "_Z15clampToEdges_v1v";
+                ef.value_id = 2u;
+                ef.func_type_id = 1u;
+                ef.is_declaration = false;
+                AirBasicBlock exbb;
+                AirInst exret; exret.kind = InstKind::Ret; exret.type_id = 0u; exret.operands = {1u};
+                exbb.insts.push_back(exret);
+                ef.blocks.push_back(exbb);
+                ext_mod->functions.push_back(ef);
+                ext_mod->values.push_back({ValueKind::Function, 1u, 0u});
+                ext_mod->precompute_type_layouts();
+
+                GmAirLinkedFunctionTarget tgt;
+                tgt.module = ext_mod;
+                tgt.entry_name = "clampToEdges_v1"; // unmangled entry_name vs _Z15clampToEdges_v1v
+
+                // 4a. specializedName alias in linked_functions["custom_fn"]
+                {
+                    GmAirLoweringOptions lopts;
+                    lopts.local_size_override[0] = 64u;
+                    lopts.local_size_override[1] = 1u;
+                    lopts.local_size_override[2] = 1u;
+                    lopts.linked_functions["custom_fn"] = tgt;
+                    GmAirNirOutput out = lower_air_to_nir(copts, *caller_mod, caller_mod->entries[0], lopts);
+                    check(out.status == GM_AIR_OK && out.nir != nullptr,
+                          (std::string(fam_tag) + ": .MTL_VISIBLE_FN_REF via specializedName alias + mangled target PASS").c_str(),
+                          out.error_detail);
+                    if (out.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        gm_aco_compiled_shader r = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad_info, aopts);
+                        check(r.ok && !r.code.empty(),
+                              (std::string(fam_tag) + ": specializedName alias target compiles to GFX12 ACO").c_str(),
+                              r.error);
+                        ralloc_free(out.nir);
+                    }
+                }
+
+                // 4b. Single-member linked_function_groups["custom_fn"] = {"clampToEdges_v1"}
+                {
+                    GmAirLoweringOptions lopts;
+                    lopts.local_size_override[0] = 64u;
+                    lopts.local_size_override[1] = 1u;
+                    lopts.local_size_override[2] = 1u;
+                    lopts.linked_functions["clampToEdges_v1"] = tgt;
+                    lopts.linked_function_groups["custom_fn"] = {"clampToEdges_v1"};
+                    GmAirNirOutput out = lower_air_to_nir(copts, *caller_mod, caller_mod->entries[0], lopts);
+                    check(out.status == GM_AIR_OK && out.nir != nullptr,
+                          (std::string(fam_tag) + ": .MTL_VISIBLE_FN_REF via single-member linked_function_groups PASS").c_str(),
+                          out.error_detail);
+                    if (out.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        gm_aco_compiled_shader r = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad_info, aopts);
+                        check(r.ok && !r.code.empty(),
+                              (std::string(fam_tag) + ": single-member linked_function_groups target compiles to GFX12 ACO").c_str(),
+                              r.error);
+                        ralloc_free(out.nir);
+                    }
+                }
+
+                // 4c. Ambiguous multi-member linked_function_groups must fail closed
+                {
+                    GmAirLoweringOptions lopts;
+                    lopts.linked_functions["clampToEdges_v1"] = tgt;
+                    lopts.linked_function_groups["custom_fn"] = {"clampToEdges_v1", "clampToEdges_v1"};
+                    GmAirNirOutput out = lower_air_to_nir(copts, *caller_mod, caller_mod->entries[0], lopts);
+                    check(out.status == GM_AIR_ERR_MISSING_LINKED_FUNCTION &&
+                              out.error_detail.find("ambiguous") != std::string::npos,
+                          (std::string(fam_tag) + ": ambiguous multi-member linked_function_groups fails closed").c_str(),
+                          out.error_detail);
+                }
+            }
         }
     }
 
