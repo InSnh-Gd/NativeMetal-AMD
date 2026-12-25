@@ -588,6 +588,7 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
     const bool is_rt_op =
         starts_with(op, "air.ray_") || starts_with(op, "air.intersector_") ||
         starts_with(op, "air.intersect_") || starts_with(op, "air.intersect.") ||
+        (starts_with(op, "air.") && op.find("_intersection_query") != std::string::npos) ||
         starts_with(op, "air.acceleration_structure_") ||
         starts_with(op, "air.intersection_function_table_") ||
         starts_with(op, "air.visible_function_table_") ||
@@ -636,11 +637,17 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             nir_variable_create(b_.shader, nir_var_shader_temp, glsl_float_type(), cp_name.c_str());
         nir_store_var(&b_, cp_var, nir_imm_float(&b_, 0.0f), 1);
 
+        std::string wd_name = vname + "_winding_ccw";
+        nir_variable *wd_var =
+            nir_variable_create(b_.shader, nir_var_shader_temp, glsl_bool_type(), wd_name.c_str());
+        nir_store_var(&b_, wd_var, nir_imm_false(&b_), 1);
+
         PointerRef ref;
         ref.kind = PtrKind::RayQuery;
         ref.rq_var = rq_var;
         ref.rq_motion_time_var = mt_var;
         ref.rq_curve_param_var = cp_var;
+        ref.rq_winding_ccw_var = wd_var;
         ref.byte_offset = nir_imm_int(&b_, 0);
         return ref;
     };
@@ -1027,6 +1034,320 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         }
         out.ssa = hit_t;
         return true;
+    }
+
+    // 5b. Apple real AIR intersection_query<tags...>: @air.<op>_intersection_query[.<tags>]
+    {
+        constexpr const char kIqSuffix[] = "_intersection_query";
+        const size_t iq_pos = starts_with(op, "air.") ? op.find(kIqSuffix) : std::string::npos;
+        const size_t iq_after = (iq_pos != std::string::npos) ? (iq_pos + sizeof(kIqSuffix) - 1u) : 0u;
+        if (iq_pos != std::string::npos && (iq_after == op.size() || op[iq_after] == '.')) {
+            const std::string iq_op = op.substr(4u, iq_pos - 4u);
+            const std::string iq_tags = (iq_after < op.size()) ? op.substr(iq_after + 1u) : std::string{};
+            auto has_iq_tag = [&](const char *tag) -> bool {
+                const size_t tlen = std::strlen(tag);
+                size_t p = 0u;
+                while (p < iq_tags.size()) {
+                    const size_t dot = iq_tags.find('.', p);
+                    const size_t end = (dot == std::string::npos) ? iq_tags.size() : dot;
+                    if (end - p == tlen && iq_tags.compare(p, tlen, tag) == 0) return true;
+                    if (dot == std::string::npos) break;
+                    p = dot + 1u;
+                }
+                return false;
+            };
+            const bool has_multi_level = has_iq_tag("multi_level_instancing");
+            const bool has_instancing = has_multi_level || has_iq_tag("instancing");
+            if (has_iq_tag("triangle_data")) meta_.rt_uses_triangle = true;
+            if (has_iq_tag("curve_data")) meta_.rt_uses_curve = true;
+            if (has_iq_tag("motion_data")) meta_.rt_uses_motion = true;
+            if (has_multi_level) {
+                meta_.rt_uses_multi_level = true;
+                if (meta_.rt_mlas_levels < 2u) meta_.rt_mlas_levels = 2u;
+            }
+
+            auto validate_mlas_level_arg = [&](size_t idx) -> bool {
+                if (!has_multi_level || idx >= args.size() || !args[idx].ssa) return true;
+                uint64_t lv = 0;
+                if (eval_const_u64(args[idx].ssa, lv) && lv >= 1u) {
+                    if (lv > kGmNativeRtMaxMlasDepth) {
+                        return fail(GM_AIR_ERR_BUDGET_EXCEEDED,
+                                    name + ": max_levels " + std::to_string(lv) +
+                                        " exceeds GFX12 MLAS limit (" +
+                                        std::to_string(kGmNativeRtMaxMlasDepth) + ")");
+                    }
+                    meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels,
+                                                    std::max(2u, static_cast<uint32_t>(lv)));
+                }
+                return true;
+            };
+
+            if (iq_op == "allocate") {
+                if (!validate_mlas_level_arg(0u)) return false;
+                out.is_ptr = true;
+                out.ptr = make_new_rq("iq");
+                return true;
+            }
+
+            if (args.empty()) {
+                return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing intersection_query handle");
+            }
+            nir_deref_instr *rq = resolve_rq_deref(args[0]);
+            if (!rq) {
+                return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid intersection_query handle");
+            }
+
+            if (iq_op == "deallocate") {
+                return true;
+            }
+            if (iq_op == "reset") {
+                if (args.size() < 6u) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " expects >= 6 arguments");
+                }
+                nir_def *origin = args[1].ssa;
+                nir_def *dir = args[2].ssa;
+                nir_def *tmin = args[3].ssa;
+                nir_def *tmax = args[4].ssa;
+                nir_def *as_va = resolve_accel_va(args[5]);
+                if (!origin || !dir || !tmin || !tmax || !as_va) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " invalid ray/AS operands");
+                }
+                if (origin->num_components < 3u || dir->num_components < 3u) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " origin/direction must be vec3");
+                }
+                if (origin->num_components > 3u) origin = nir_trim_vector(&b_, origin, 3);
+                if (dir->num_components > 3u) dir = nir_trim_vector(&b_, dir, 3);
+
+                nir_def *cull_mask = nir_imm_int(&b_, 0xFF);
+                if (has_instancing && args.size() >= 7u && args[6].ssa) {
+                    cull_mask = nir_iand_imm(&b_, as_u32(args[6].ssa), 0xFF);
+                }
+                const size_t p_base = has_instancing ? 7u : 6u;
+                nir_def *is_ccw = nir_imm_false(&b_);
+                nir_def *ray_flags = encode_air_intersection_params(p_base, has_instancing, &is_ccw);
+                if (args[0].ptr.rq_winding_ccw_var) {
+                    nir_store_var(&b_, args[0].ptr.rq_winding_ccw_var, is_ccw, 1);
+                }
+                nir_rq_initialize(&b_, &rq->def, as_va, ray_flags, cull_mask,
+                                  origin, tmin, dir, tmax);
+                return true;
+            }
+            if (iq_op == "next") {
+                if (!validate_mlas_level_arg(1u)) return false;
+                nir_def *cont = nir_rq_proceed(&b_, 1, &rq->def);
+                out.ssa = cast_sysval_to_type(cont, inst.type_id);
+                return true;
+            }
+            if (iq_op == "abort") {
+                nir_rq_terminate(&b_, &rq->def);
+                return true;
+            }
+            if (iq_op == "commit_triangle_intersection") {
+                meta_.rt_uses_triangle = true;
+                nir_rq_confirm_intersection(&b_, &rq->def);
+                return true;
+            }
+            if (iq_op == "commit_bounding_box_intersection" ||
+                iq_op == "commit_curve_intersection") {
+                if (args.size() < 2u || !args[1].ssa) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing hit distance");
+                }
+                if (iq_op == "commit_curve_intersection") meta_.rt_uses_curve = true;
+                else meta_.rt_uses_bounding_box = true;
+                nir_rq_generate_intersection(&b_, &rq->def, args[1].ssa);
+                return true;
+            }
+
+            const bool committed =
+                starts_with(iq_op, "get_committed_") || starts_with(iq_op, "is_committed_");
+            auto emit_iq_load = [&](nir_ray_query_value qv, unsigned nc, unsigned bs) -> bool {
+                nir_def *v = nir_rq_load(&b_, nc, bs, &rq->def, .committed = committed,
+                                         .ray_query_value = qv);
+                if (nc == 1u && inst.type_id < cur_mod_->types.size() &&
+                    cur_mod_->types[inst.type_id].kind == TypeKind::Integer) {
+                    out.ssa = cast_sysval_to_type(v, inst.type_id);
+                } else {
+                    out.ssa = v;
+                }
+                return true;
+            };
+            auto emit_iq_load_level = [&](nir_ray_query_value qv, nir_def *lvl_def) -> bool {
+                meta_.rt_uses_multi_level = true;
+                meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
+                nir_def *v = nir_rq_load_at_level_amdx(
+                    &b_, 1, 32, &rq->def, as_u32(lvl_def), .committed = committed,
+                    .ray_query_value = qv);
+                out.ssa = cast_sysval_to_type(v, inst.type_id);
+                return true;
+            };
+
+            if (iq_op == "get_candidate_intersection_type" ||
+                iq_op == "get_committed_intersection_type") {
+                return emit_iq_load(nir_ray_query_value_intersection_type, 1, 32);
+            }
+            if (iq_op == "get_candidate_triangle_distance" ||
+                iq_op == "get_candidate_curve_distance" ||
+                iq_op == "get_committed_distance") {
+                return emit_iq_load(nir_ray_query_value_intersection_t, 1, 32);
+            }
+            if (iq_op == "get_candidate_triangle_barycentric_coord" ||
+                iq_op == "get_committed_triangle_barycentric_coord") {
+                meta_.rt_uses_triangle = true;
+                return emit_iq_load(nir_ray_query_value_intersection_barycentrics, 2, 32);
+            }
+            if (iq_op == "is_candidate_triangle_front_facing" ||
+                iq_op == "is_committed_triangle_front_facing") {
+                meta_.rt_uses_triangle = true;
+                nir_def *ff = nir_rq_load(&b_, 1, 1, &rq->def, .committed = committed,
+                                          .ray_query_value = nir_ray_query_value_intersection_front_face);
+                if (args[0].ptr.rq_winding_ccw_var) {
+                    ff = nir_ixor(&b_, ff, nir_load_var(&b_, args[0].ptr.rq_winding_ccw_var));
+                }
+                out.ssa = cast_sysval_to_type(ff, inst.type_id);
+                return true;
+            }
+            if (iq_op == "is_candidate_non_opaque_bounding_box") {
+                meta_.rt_uses_bounding_box = true;
+                nir_def *opq = nir_rq_load(
+                    &b_, 1, 1, &rq->def, .committed = false,
+                    .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque);
+                out.ssa = cast_sysval_to_type(nir_inot(&b_, opq), inst.type_id);
+                return true;
+            }
+            if (iq_op == "get_candidate_primitive_id" || iq_op == "get_committed_primitive_id") {
+                return emit_iq_load(nir_ray_query_value_intersection_primitive_index, 1, 32);
+            }
+            if (iq_op == "get_candidate_geometry_id" || iq_op == "get_committed_geometry_id") {
+                return emit_iq_load(nir_ray_query_value_intersection_geometry_index, 1, 32);
+            }
+            if (iq_op == "get_candidate_instance_id" || iq_op == "get_committed_instance_id") {
+                if (args.size() >= 2u && args[1].ssa) {
+                    return emit_iq_load_level(nir_ray_query_value_intersection_instance_id, args[1].ssa);
+                }
+                if (!has_instancing) {
+                    out.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), inst.type_id);
+                    return true;
+                }
+                return emit_iq_load(nir_ray_query_value_intersection_instance_id, 1, 32);
+            }
+            if (iq_op == "get_candidate_user_instance_id" ||
+                iq_op == "get_committed_user_instance_id") {
+                if (args.size() >= 2u && args[1].ssa) {
+                    return emit_iq_load_level(nir_ray_query_value_intersection_instance_custom_index,
+                                              args[1].ssa);
+                }
+                if (!has_instancing) {
+                    out.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), inst.type_id);
+                    return true;
+                }
+                return emit_iq_load(nir_ray_query_value_intersection_instance_custom_index, 1, 32);
+            }
+            if (iq_op == "get_candidate_instance_id_at_level" ||
+                iq_op == "get_committed_instance_id_at_level") {
+                if (args.size() < 2u || !args[1].ssa) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing MLAS level operand");
+                }
+                return emit_iq_load_level(nir_ray_query_value_intersection_instance_id, args[1].ssa);
+            }
+            if (iq_op == "get_candidate_user_instance_id_at_level" ||
+                iq_op == "get_committed_user_instance_id_at_level") {
+                if (args.size() < 2u || !args[1].ssa) {
+                    return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing MLAS level operand");
+                }
+                return emit_iq_load_level(nir_ray_query_value_intersection_instance_custom_index,
+                                          args[1].ssa);
+            }
+            if (iq_op == "get_candidate_instance_count" ||
+                iq_op == "get_committed_instance_count") {
+                if (!has_instancing) {
+                    out.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), inst.type_id);
+                    return true;
+                }
+                return emit_iq_load(nir_ray_query_value_intersection_instance_level, 1, 32);
+            }
+            if (iq_op == "get_candidate_ray_origin") {
+                return emit_iq_load(has_instancing
+                                        ? nir_ray_query_value_intersection_object_ray_origin
+                                        : nir_ray_query_value_world_ray_origin,
+                                    3, 32);
+            }
+            if (iq_op == "get_candidate_ray_direction") {
+                return emit_iq_load(has_instancing
+                                        ? nir_ray_query_value_intersection_object_ray_direction
+                                        : nir_ray_query_value_world_ray_direction,
+                                    3, 32);
+            }
+            if (iq_op == "get_world_space_ray_origin") {
+                return emit_iq_load(nir_ray_query_value_world_ray_origin, 3, 32);
+            }
+            if (iq_op == "get_world_space_ray_direction") {
+                return emit_iq_load(nir_ray_query_value_world_ray_direction, 3, 32);
+            }
+            if (iq_op == "get_ray_min_distance") {
+                return emit_iq_load(nir_ray_query_value_tmin, 1, 32);
+            }
+            if (iq_op == "get_candidate_curve_parameter" ||
+                iq_op == "get_committed_curve_parameter") {
+                meta_.rt_uses_curve = true;
+                if (opts_.rt_enable_sidecar_curves_motion) {
+                    if (!args[0].ptr.rq_has_sidecar_curve_param || !args[0].ptr.rq_curve_param_var) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    "UNSUPPORTED(RT04 sidecar: get_curve_parameter requires sidecar curve intersector write)");
+                    }
+                    out.ssa = nir_load_var(&b_, args[0].ptr.rq_curve_param_var);
+                    return true;
+                }
+                nir_def *bary = nir_rq_load(&b_, 2, 32, &rq->def, .committed = committed,
+                                            .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+                out.ssa = nir_fsat(&b_, nir_channel(&b_, bary, 0));
+                return true;
+            }
+            if (iq_op == "get_candidate_object_to_world_transform" ||
+                iq_op == "get_committed_object_to_world_transform" ||
+                iq_op == "get_candidate_world_to_object_transform" ||
+                iq_op == "get_committed_world_to_object_transform") {
+                const bool is_otw = contains(iq_op, "object_to_world");
+                const nir_ray_query_value qv = is_otw
+                                                   ? nir_ray_query_value_intersection_object_to_world
+                                                   : nir_ray_query_value_intersection_world_to_object;
+                const bool use_level = (args.size() >= 2u && args[1].ssa != nullptr);
+                if (use_level) {
+                    meta_.rt_uses_multi_level = true;
+                    meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
+                }
+                auto load_col = [&](unsigned col) -> nir_def * {
+                    if (!has_instancing) {
+                        return nir_imm_vec3(&b_, col == 0u ? 1.0f : 0.0f,
+                                            col == 1u ? 1.0f : 0.0f,
+                                            col == 2u ? 1.0f : 0.0f);
+                    }
+                    if (use_level) {
+                        return nir_rq_load_at_level_amdx(
+                            &b_, 3, 32, &rq->def, as_u32(args[1].ssa),
+                            .column = col, .committed = committed, .ray_query_value = qv);
+                    }
+                    return nir_rq_load(&b_, 3, 32, &rq->def, .column = col,
+                                       .committed = committed, .ray_query_value = qv);
+                };
+                if (inst.type_id < cur_mod_->types.size() &&
+                    cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
+                    const AirType &st = cur_mod_->types[inst.type_id];
+                    out.is_agg = true;
+                    out.type_id = inst.type_id;
+                    out.agg.resize(st.fields.size());
+                    for (size_t c = 0; c < st.fields.size(); ++c) {
+                        out.agg[c].type_id = st.fields[c];
+                        out.agg[c].ssa = (c < 4u) ? load_col(static_cast<unsigned>(c))
+                                                  : nir_imm_vec3(&b_, 0.0f, 0.0f, 0.0f);
+                    }
+                    return true;
+                }
+                out.ssa = load_col(0u);
+                return true;
+            }
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "UNSUPPORTED(intersection_query: " + name + ")");
+        }
     }
 
     // 5. One-shot intersector::intersect helpers (triangle / bounding_box / curve / motion)

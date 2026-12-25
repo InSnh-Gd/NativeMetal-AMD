@@ -259,6 +259,10 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_motion_sc = find_entry(*mod, "rt_motion_sidecar_query");
     const AirEntryPointMeta *ep_mlas3 = find_entry(*mod, "rt_air_intersect_mlas3");
     const AirEntryPointMeta *ep_mlas4_bad = find_entry(*mod, "rt_air_intersect_mlas4_bad");
+    const AirEntryPointMeta *ep_iq_tri = find_entry(*mod, "rt_iq_instancing_tri");
+    const AirEntryPointMeta *ep_iq_notags = find_entry(*mod, "rt_iq_notags_default");
+    const AirEntryPointMeta *ep_iq_mlas3 = find_entry(*mod, "rt_iq_mlas3");
+    const AirEntryPointMeta *ep_iq_mlas4_bad = find_entry(*mod, "rt_iq_mlas4_bad");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -271,6 +275,13 @@ int main(int argc, char **argv) {
     check(ep_mlas3 && ep_mlas3->uses_rt && ep_mlas3->rt_uses_multi_level &&
               ep_mlas3->rt_max_instancing_levels == 3u,
           "metadata: rt_air_intersect_mlas3 detects multi_level_instancing max_levels=3");
+    check(ep_iq_tri && ep_iq_tri->uses_rt && ep_iq_tri->rt_uses_triangle && ep_iq_tri->rt_uses_bounding_box,
+          "metadata: rt_iq_instancing_tri detects intersection_query triangle+bbox");
+    check(ep_iq_notags && ep_iq_notags->uses_rt,
+          "metadata: rt_iq_notags_default detects untagged intersection_query");
+    check(ep_iq_mlas3 && ep_iq_mlas3->uses_rt && ep_iq_mlas3->rt_uses_multi_level &&
+              ep_iq_mlas3->rt_max_instancing_levels == 3u,
+          "metadata: rt_iq_mlas3 detects intersection_query multi_level_instancing max_levels=3");
     check(ep_ift && ep_ift->uses_rt && ep_ift->rt_uses_ift, "metadata: rt_ift_dispatch uses_ift");
     check(ep_vft && ep_vft->rt_uses_vft, "metadata: rt_vft_dispatch uses_vft");
 
@@ -440,6 +451,72 @@ int main(int argc, char **argv) {
             check(bad_out.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bad_out.nir,
                   (std::string(fam_tag) + ": fail-closed reject air.intersect.multi_level_instancing max_levels=4").c_str(),
                   bad_out.error_detail);
+        }
+
+        /* 4c. Real macOS 26 AIR intersection_query (instancing.triangle_data, untagged, multi_level_instancing) */
+        if (ep_iq_tri && ep_iq_notags && ep_iq_mlas3 && ep_iq_mlas4_bad) {
+            GmAirLoweringOptions lopts;
+            {
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_iq_tri, lopts);
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.uses_rt && nout.meta.ray_query_count == 1u &&
+                          nout.meta.rt_uses_triangle && nout.meta.rt_uses_bounding_box,
+                      (std::string(fam_tag) + ": lower intersection_query<instancing, triangle_data>").c_str(),
+                      nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.lowered_ray_queries &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                          (std::string(fam_tag) + ": intersection_query<instancing, triangle_data> compiles to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+            {
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_iq_notags, lopts);
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.uses_rt && nout.meta.ray_query_count == 1u,
+                      (std::string(fam_tag) + ": lower untagged intersection_query<> (16-arg reset)").c_str(),
+                      nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.lowered_ray_queries &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray"),
+                          (std::string(fam_tag) + ": untagged intersection_query<> compiles to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+            {
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_iq_mlas3, lopts);
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.rt_uses_multi_level && nout.meta.rt_mlas_levels == 3u,
+                      (std::string(fam_tag) + ": lower intersection_query<multi_level_instancing, max_levels<3>>").c_str(),
+                      nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    aopts.rt_opts.allow_multi_level = nout.meta.rt_uses_multi_level;
+                    aopts.rt_opts.max_mlas_levels = nout.meta.rt_mlas_levels;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.used_sw_mlas_stack && !res.rt.used_hw_lds_stack &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                              !has_insn(res.disasm, "ds_bvh_stack"),
+                          (std::string(fam_tag) + ": intersection_query MLAS<3> compiles cleanly to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+            {
+                GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_iq_mlas4_bad, lopts);
+                check(bad_out.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bad_out.nir,
+                      (std::string(fam_tag) + ": fail-closed reject intersection_query max_levels=4").c_str(),
+                      bad_out.error_detail);
+            }
         }
 
         /* 5a. Dual-Strategy IFT: Small table (2 <= GM_NATIVE_RT_IFT_INLINE_MAX) -> inline switch, zero s_swappc_b64 */

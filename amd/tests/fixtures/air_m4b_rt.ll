@@ -52,6 +52,43 @@ declare ptr @air.intersection_function_table_get_function_pointer(ptr addrspace(
 declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32) local_unnamed_addr
 declare ptr addrspace(1) @air.get_null_intersection_function_table() local_unnamed_addr
 declare { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, ptr addrspace(1) readonly, ptr, i64, i8, ptr, ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare ptr @air.allocate_intersection_query() local_unnamed_addr
+declare void @air.reset_intersection_query(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1) local_unnamed_addr
+declare i1 @air.next_intersection_query(ptr) local_unnamed_addr
+declare float @air.get_committed_distance_intersection_query(ptr readonly) local_unnamed_addr
+declare void @air.deallocate_intersection_query(ptr) local_unnamed_addr
+declare ptr @air.allocate_intersection_query.instancing.triangle_data() local_unnamed_addr
+declare void @air.reset_intersection_query.instancing.triangle_data(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare i1 @air.next_intersection_query.instancing.triangle_data(ptr) local_unnamed_addr
+declare void @air.abort_intersection_query.instancing.triangle_data(ptr) local_unnamed_addr
+declare void @air.commit_triangle_intersection_intersection_query.instancing.triangle_data(ptr) local_unnamed_addr
+declare void @air.commit_bounding_box_intersection_intersection_query.instancing.triangle_data(ptr, float) local_unnamed_addr
+declare void @air.deallocate_intersection_query.instancing.triangle_data(ptr) local_unnamed_addr
+declare i32 @air.get_candidate_intersection_type_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare float @air.get_candidate_triangle_distance_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare <2 x float> @air.get_candidate_triangle_barycentric_coord_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i1 @air.is_candidate_triangle_front_facing_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare <3 x float> @air.get_candidate_ray_origin_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare <3 x float> @air.get_candidate_ray_direction_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_candidate_object_to_world_transform_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_candidate_world_to_object_transform_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_intersection_type_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare float @air.get_committed_distance_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_instance_id_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_user_instance_id_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_primitive_id_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_geometry_id_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare <2 x float> @air.get_committed_triangle_barycentric_coord_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i1 @air.is_committed_triangle_front_facing_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_committed_object_to_world_transform_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_committed_world_to_object_transform_intersection_query.instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare ptr @air.allocate_intersection_query.multi_level_instancing.triangle_data(i8) local_unnamed_addr
+declare void @air.reset_intersection_query.multi_level_instancing.triangle_data(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare i1 @air.next_intersection_query.multi_level_instancing.triangle_data(ptr, i8) local_unnamed_addr
+declare i32 @air.get_committed_instance_count_intersection_query.multi_level_instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare i32 @air.get_committed_instance_id_at_level_intersection_query.multi_level_instancing.triangle_data(ptr readonly, i32) local_unnamed_addr
+declare float @air.get_committed_distance_intersection_query.multi_level_instancing.triangle_data(ptr readonly) local_unnamed_addr
+declare void @air.deallocate_intersection_query.multi_level_instancing.triangle_data(ptr) local_unnamed_addr
 
 ; Helper callable functions for small-table inline IFT / VFT dispatch
 define float @ift_hit_a(float %t_in) local_unnamed_addr {
@@ -472,9 +509,128 @@ entry:
   ret void
 }
 
+; 14. Real macOS 26 AIR intersection_query<instancing, triangle_data>, untagged, and MLAS<3/4>
+define void @rt_iq_instancing_tri(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %q = call ptr @air.allocate_intersection_query.instancing.triangle_data()
+  call void @air.reset_intersection_query.instancing.triangle_data(ptr %q, <3 x float> <float 0.0, float 0.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, i32 1, i32 2, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  br label %loop.hdr
+
+loop.hdr:
+  %cont = call i1 @air.next_intersection_query.instancing.triangle_data(ptr %q)
+  br i1 %cont, label %loop.body, label %loop.exit
+
+loop.body:
+  %ctype = call i32 @air.get_candidate_intersection_type_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %is_tri = icmp eq i32 %ctype, 1
+  br i1 %is_tri, label %do.tri, label %do.bbox
+
+do.tri:
+  %ct = call float @air.get_candidate_triangle_distance_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %cb = call <2 x float> @air.get_candidate_triangle_barycentric_coord_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %cff = call i1 @air.is_candidate_triangle_front_facing_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %ok_t = fcmp ogt float %ct, 0.0
+  %ok_tri = select i1 %cff, i1 %ok_t, i1 false
+  br i1 %ok_tri, label %commit.tri, label %loop.hdr
+
+commit.tri:
+  call void @air.commit_triangle_intersection_intersection_query.instancing.triangle_data(ptr %q)
+  br label %loop.hdr
+
+do.bbox:
+  %ro = call <3 x float> @air.get_candidate_ray_origin_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %rd = call <3 x float> @air.get_candidate_ray_direction_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %cotw = call { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_candidate_object_to_world_transform_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %cwto = call { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_candidate_world_to_object_transform_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %c0 = extractvalue { <3 x float>, <3 x float>, <3 x float>, <3 x float> } %cotw, 0
+  %w0 = extractvalue { <3 x float>, <3 x float>, <3 x float>, <3 x float> } %cwto, 0
+  %rox = extractelement <3 x float> %ro, i32 0
+  %rdz = extractelement <3 x float> %rd, i32 2
+  %c0x = extractelement <3 x float> %c0, i32 0
+  %w0x = extractelement <3 x float> %w0, i32 0
+  %bt0 = fadd float %rox, %rdz
+  %bt1 = fadd float %c0x, %w0x
+  %bt = fadd float %bt0, %bt1
+  call void @air.commit_bounding_box_intersection_intersection_query.instancing.triangle_data(ptr %q, float %bt)
+  call void @air.abort_intersection_query.instancing.triangle_data(ptr %q)
+  br label %loop.hdr
+
+loop.exit:
+  %htype = call i32 @air.get_committed_intersection_type_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %dist = call float @air.get_committed_distance_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %iid = call i32 @air.get_committed_instance_id_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %uid = call i32 @air.get_committed_user_instance_id_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %pid = call i32 @air.get_committed_primitive_id_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %gid = call i32 @air.get_committed_geometry_id_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %bary = call <2 x float> @air.get_committed_triangle_barycentric_coord_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %ff = call i1 @air.is_committed_triangle_front_facing_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %otw = call { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_committed_object_to_world_transform_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %wto = call { <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.get_committed_world_to_object_transform_intersection_query.instancing.triangle_data(ptr readonly %q)
+  %otw3 = extractvalue { <3 x float>, <3 x float>, <3 x float>, <3 x float> } %otw, 3
+  %wto3 = extractvalue { <3 x float>, <3 x float>, <3 x float>, <3 x float> } %wto, 3
+  %tx = extractelement <3 x float> %otw3, i32 0
+  %wx = extractelement <3 x float> %wto3, i32 0
+  %bu = extractelement <2 x float> %bary, i32 0
+  %sum_i = add i32 %htype, %iid
+  %sum_i2 = add i32 %uid, %pid
+  %sum_i3 = add i32 %sum_i, %sum_i2
+  %sum_i4 = add i32 %sum_i3, %gid
+  %fi = uitofp i32 %sum_i4 to float
+  %fff = select i1 %ff, float 1.0, float 0.0
+  %r0 = fadd float %dist, %fi
+  %r1 = fadd float %tx, %wx
+  %r2 = fadd float %bu, %fff
+  %r3 = fadd float %r0, %r1
+  %tot = fadd float %r3, %r2
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %tot, ptr addrspace(1) %out_ptr, align 4
+  call void @air.deallocate_intersection_query.instancing.triangle_data(ptr %q)
+  ret void
+}
+
+define void @rt_iq_notags_default(ptr addrspace(1) %blas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %q = call ptr @air.allocate_intersection_query()
+  call void @air.reset_intersection_query(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 10.0, ptr addrspace(1) readonly %blas, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false)
+  %cont = call i1 @air.next_intersection_query(ptr %q)
+  %d = call float @air.get_committed_distance_intersection_query(ptr readonly %q)
+  %res = select i1 %cont, float %d, float 0.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %res, ptr addrspace(1) %out_ptr, align 4
+  call void @air.deallocate_intersection_query(ptr %q)
+  ret void
+}
+
+define void @rt_iq_mlas3(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %q = call ptr @air.allocate_intersection_query.multi_level_instancing.triangle_data(i8 3)
+  call void @air.reset_intersection_query.multi_level_instancing.triangle_data(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %cont = call i1 @air.next_intersection_query.multi_level_instancing.triangle_data(ptr %q, i8 3)
+  %cnt = call i32 @air.get_committed_instance_count_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q)
+  %id1 = call i32 @air.get_committed_instance_id_at_level_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q, i32 1)
+  %d = call float @air.get_committed_distance_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q)
+  %sum = add i32 %cnt, %id1
+  %sf = uitofp i32 %sum to float
+  %tot = fadd float %d, %sf
+  %res = select i1 %cont, float %tot, float %d
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %res, ptr addrspace(1) %out_ptr, align 4
+  call void @air.deallocate_intersection_query.multi_level_instancing.triangle_data(ptr %q)
+  ret void
+}
+
+define void @rt_iq_mlas4_bad(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %q = call ptr @air.allocate_intersection_query.multi_level_instancing.triangle_data(i8 4)
+  call void @air.deallocate_intersection_query.multi_level_instancing.triangle_data(ptr %q)
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float 0.0, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !220}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !220, !230, !240, !250, !260}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
 !air.intersection = !{!140, !150, !180}
@@ -580,3 +736,7 @@ entry:
 !200 = !{ptr @rt_curve_twophase_param, !11, !12, !16}
 !210 = !{ptr @rt_air_intersect_mlas3, !11, !12, !16}
 !220 = !{ptr @rt_air_intersect_mlas4_bad, !11, !12, !16}
+!230 = !{ptr @rt_iq_instancing_tri, !11, !12, !16}
+!240 = !{ptr @rt_iq_notags_default, !11, !12, !16}
+!250 = !{ptr @rt_iq_mlas3, !11, !12, !16}
+!260 = !{ptr @rt_iq_mlas4_bad, !11, !12, !16}

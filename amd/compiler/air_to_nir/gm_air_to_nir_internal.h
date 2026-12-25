@@ -174,6 +174,7 @@ struct PointerRef {
     nir_variable *rq_var = nullptr;            // Opaque ray query nir_var_shader_temp (data.ray_query = true)
     nir_variable *rq_motion_time_var = nullptr;// Optional f32 motion time sidecar variable
     nir_variable *rq_curve_param_var = nullptr;// Optional f32 curve parameter sidecar variable
+    nir_variable *rq_winding_ccw_var = nullptr;// Optional i1 front-facing winding override (true = CCW)
     bool rq_has_sidecar_curve_param = false;   // True iff a sidecar curve intersection actually stored into rq_curve_param_var
     uint32_t rt_table_slot_count = 0;          // Runtime slot count for IFT/VFT indirect call bounds clamp
     bool rt_is_ift = false;                    // True for IFT dispatch, false for VFT dispatch

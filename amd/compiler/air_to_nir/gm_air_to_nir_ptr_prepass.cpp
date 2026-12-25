@@ -1279,8 +1279,10 @@ bool AirToNirLowerer::run_ptr_prepass(const AirFunction &fn, PrePtrAnalysis &an,
                             }
                         } else if (callee && (callee->name == "air.ray_query_create" ||
                                               callee->name == "air.intersector_create" ||
+                                              callee->name == "air.allocate_intersection_query" ||
                                               starts_with(callee->name, "air.intersector_create.") ||
-                                              starts_with(callee->name, "air.ray_query_create."))) {
+                                              starts_with(callee->name, "air.ray_query_create.") ||
+                                              starts_with(callee->name, "air.allocate_intersection_query."))) {
                             cand.kind = PtrKind::RayQuery;
                             have_cand = true;
                             collect_ptr_active_bases(cand, cand_bases);
