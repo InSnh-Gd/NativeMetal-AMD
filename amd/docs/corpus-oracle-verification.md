@@ -3,8 +3,7 @@
 > **Scope**: Empirical verification of the zero-`libLLVM`, zero-SPIR-V (`libvtn`) `AIR -> NIR -> ACO -> GFX12 ISA` compiler against real macOS 26.7.2 system framework `.metallib` archives, real Apple-compiled Metal 2/3 shaders, and a live RX 9060 XT (GFX1200) RADV differential oracle.
 > **Release-Blocking / Unverified Status**:
 > - **Navi 48 (GFX1201) live hardware execution**: `UNTESTED / RELEASE-BLOCKING` (offline ACO ISA & validation verified on both GFX1200 and GFX1201; live oracle tested on RX 9060 XT / GFX1200 only).
-> - **FP8 WMMA (`f8e4m3` / `f8e5m2`)**: `UNTESTED / RELEASE-BLOCKING` (fail-closed `UNSUPPORTED`).
-> - **Live numeric 8×8 `simdgroup_matrix` execution**: `UNTESTED / RELEASE-BLOCKING` until bounds-safe 8×8 quadrant masking or 2×2 16×16 tile coalescing lands (current prototype maps 8×8 ops onto GFX12 16×16×16 WMMA for end-to-end codegen proof).
+> - **Apple-silicon-private AIR intrinsics (`28 / 3,762` compute entries under `--synth-bindings`)**: fail closed with structured `UNSUPPORTED_INTRINSIC` (`18` `air.simdgroup_matrix_16x16x16_*multiply_accumulate`, `6` `llvm.agx2.f32matmad4x4`, `2` `llvm.agx2.f32matmad8x8`, `1` `llvm.agx3.edgecheck`, `1` `llvm.agx3.load.with.emask`).
 
 ---
 
@@ -13,9 +12,13 @@
 All 25 `.metallib` binaries from macOS 26.7.2 (`SkyLight`, `QuartzCore`, `RenderBox`, `CoreImage`, `MPSCore`, `MPSFunctions`, `MPSImage`, `MPSMatrix`, `MPSNDArray`, `MPSNeuralNetwork`, `MPSRayIntersector`) were verified in-process with Debug `nir_validate_shader` and `ACO_DEBUG=validateir,validatera` (GFX1200):
 
 - **AIR MTLB archives parsed**: **21 / 21 (100.00%)**, 0 parse errors (4 FAT32 precompiled GPU-only binary archives without an AIR slice cleanly skipped).
-- **Total functions parsed**: **11,305** (0 crashes, 0 ASan/UBSan leaks).
-- **Compute kernels -> GFX12 ACO ISA**: **3,156 / 3,762 (83.89% overall; 3,156 / 3,156 = 100.00% excluding structured `UNSUPPORTED(reason)`)**, 0 fails, 0 crashes.
-- **Vertex & fragment shaders -> Debug `nir_validate_shader`**: **243 / 247 (98.38% overall; 243 / 243 = 100.00% excluding 4 `MISSING_LINKED` visible-function refs)**, 0 fails, 0 crashes.
+- **Total functions parsed**: **11,363** (`4,009` entrypoints, `7,354` non-entry/linkable helpers; 0 crashes, 0 ASan/UBSan leaks).
+- **Compute kernels -> GFX12 ACO ISA**:
+  - Plain (no synthetic linked bindings): **3,226 / 3,762 (85.75% overall; 100.00% excluding `508` `MISSING_LINKED` + `28` structured `UNSUPPORTED_INTRINSIC`)**, 0 fails, 0 crashes.
+  - With `--synth-bindings`: **3,734 / 3,762 (99.26% overall; 100.00% excluding `28` structured `UNSUPPORTED_INTRINSIC`)**, 0 fails, 0 crashes.
+- **Vertex & fragment shaders -> Debug `nir_validate_shader`**:
+  - Plain: **243 / 247 (98.38% overall; 100.00% excluding 4 `MISSING_LINKED` visible-function refs in `RenderBox`)**, 0 fails, 0 crashes.
+  - With `--synth-bindings`: **247 / 247 (100.00%)** (`QuartzCore` 156/156 + 24/24 K, `RenderBox` 60/60, `SkyLight` 31/31), 0 fails, 0 crashes.
 
 ### Key Architectural Decisions Recorded From Corpus Evidence
 
