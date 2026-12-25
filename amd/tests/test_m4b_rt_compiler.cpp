@@ -258,11 +258,13 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_curve_sc = find_entry(*mod, "rt_curve_sidecar_ift");
     const AirEntryPointMeta *ep_motion_sc = find_entry(*mod, "rt_motion_sidecar_query");
     const AirEntryPointMeta *ep_mlas3 = find_entry(*mod, "rt_air_intersect_mlas3");
-    const AirEntryPointMeta *ep_mlas4_bad = find_entry(*mod, "rt_air_intersect_mlas4_bad");
+    const AirEntryPointMeta *ep_mlas4 = find_entry(*mod, "rt_air_intersect_mlas4");
+    const AirEntryPointMeta *ep_mlas5_bad = find_entry(*mod, "rt_air_intersect_mlas5_bad");
     const AirEntryPointMeta *ep_iq_tri = find_entry(*mod, "rt_iq_instancing_tri");
     const AirEntryPointMeta *ep_iq_notags = find_entry(*mod, "rt_iq_notags_default");
     const AirEntryPointMeta *ep_iq_mlas3 = find_entry(*mod, "rt_iq_mlas3");
-    const AirEntryPointMeta *ep_iq_mlas4_bad = find_entry(*mod, "rt_iq_mlas4_bad");
+    const AirEntryPointMeta *ep_iq_mlas4 = find_entry(*mod, "rt_iq_mlas4");
+    const AirEntryPointMeta *ep_iq_mlas5_bad = find_entry(*mod, "rt_iq_mlas5_bad");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -275,6 +277,9 @@ int main(int argc, char **argv) {
     check(ep_mlas3 && ep_mlas3->uses_rt && ep_mlas3->rt_uses_multi_level &&
               ep_mlas3->rt_max_instancing_levels == 3u,
           "metadata: rt_air_intersect_mlas3 detects multi_level_instancing max_levels=3");
+    check(ep_mlas4 && ep_mlas4->uses_rt && ep_mlas4->rt_uses_multi_level &&
+              ep_mlas4->rt_max_instancing_levels == 4u,
+          "metadata: rt_air_intersect_mlas4 detects multi_level_instancing max_levels=4");
     check(ep_iq_tri && ep_iq_tri->uses_rt && ep_iq_tri->rt_uses_triangle && ep_iq_tri->rt_uses_bounding_box,
           "metadata: rt_iq_instancing_tri detects intersection_query triangle+bbox");
     check(ep_iq_notags && ep_iq_notags->uses_rt,
@@ -282,6 +287,9 @@ int main(int argc, char **argv) {
     check(ep_iq_mlas3 && ep_iq_mlas3->uses_rt && ep_iq_mlas3->rt_uses_multi_level &&
               ep_iq_mlas3->rt_max_instancing_levels == 3u,
           "metadata: rt_iq_mlas3 detects intersection_query multi_level_instancing max_levels=3");
+    check(ep_iq_mlas4 && ep_iq_mlas4->uses_rt && ep_iq_mlas4->rt_uses_multi_level &&
+              ep_iq_mlas4->rt_max_instancing_levels == 4u,
+          "metadata: rt_iq_mlas4 detects intersection_query multi_level_instancing max_levels=4");
     check(ep_ift && ep_ift->uses_rt && ep_ift->rt_uses_ift, "metadata: rt_ift_dispatch uses_ift");
     check(ep_vft && ep_vft->rt_uses_vft, "metadata: rt_vft_dispatch uses_vft");
 
@@ -396,8 +404,8 @@ int main(int argc, char **argv) {
             ralloc_free(nout.nir);
         }
 
-        /* 4b. Real Apple AIR @air.intersect.multi_level_instancing (max_levels<3>) + depth guard + >3 fail-closed */
-        if (ep_mlas3 && ep_mlas4_bad) {
+        /* 4b. Real Apple AIR @air.intersect.multi_level_instancing (max_levels<3/4>) + depth guard + >4 fail-closed */
+        if (ep_mlas3 && ep_mlas4 && ep_mlas5_bad) {
             GmAirLoweringOptions lopts;
             GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_mlas3, lopts);
             check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
@@ -429,7 +437,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 check(saw_depth_guard,
-                      (std::string(fam_tag) + ": MLAS traversal emits clvl >= 3 depth-overflow guard").c_str());
+                      (std::string(fam_tag) + ": MLAS traversal emits clvl >= 4 depth-overflow guard").c_str());
                 ralloc_free(nout.nir);
 
                 /* Full compile via gm_mesa_compile_compute_nir_gfx12 */
@@ -447,14 +455,37 @@ int main(int argc, char **argv) {
                 ralloc_free(nout2.nir);
             }
 
-            GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_mlas4_bad, lopts);
+            /* max_levels<4> must lower + compile cleanly via SW MLAS stack */
+            {
+                GmAirNirOutput nout4 = lower_air_to_nir(copts, *mod, *ep_mlas4, lopts);
+                check(nout4.status == GM_AIR_OK && nout4.nir != nullptr &&
+                          nout4.meta.rt_uses_multi_level && nout4.meta.rt_mlas_levels == 4u,
+                      (std::string(fam_tag) + ": air.intersect.multi_level_instancing max_levels<4> lowers cleanly").c_str(),
+                      nout4.error_detail);
+                if (nout4.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    aopts.rt_opts.allow_multi_level = nout4.meta.rt_uses_multi_level;
+                    aopts.rt_opts.max_mlas_levels = nout4.meta.rt_mlas_levels;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout4.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.used_sw_mlas_stack && !res.rt.used_hw_lds_stack &&
+                              res.rt.mlas_levels == 4u &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                              !has_insn(res.disasm, "ds_bvh_stack"),
+                          (std::string(fam_tag) + ": air.intersect.multi_level_instancing<4> compiles cleanly to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout4.nir);
+                }
+            }
+
+            GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_mlas5_bad, lopts);
             check(bad_out.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bad_out.nir,
-                  (std::string(fam_tag) + ": fail-closed reject air.intersect.multi_level_instancing max_levels=4").c_str(),
+                  (std::string(fam_tag) + ": fail-closed reject air.intersect.multi_level_instancing max_levels=5").c_str(),
                   bad_out.error_detail);
         }
 
-        /* 4c. Real macOS 26 AIR intersection_query (instancing.triangle_data, untagged, multi_level_instancing) */
-        if (ep_iq_tri && ep_iq_notags && ep_iq_mlas3 && ep_iq_mlas4_bad) {
+        /* 4c. Real macOS 26 AIR intersection_query (instancing.triangle_data, untagged, multi_level_instancing<3/4>) */
+        if (ep_iq_tri && ep_iq_notags && ep_iq_mlas3 && ep_iq_mlas4 && ep_iq_mlas5_bad) {
             GmAirLoweringOptions lopts;
             {
                 GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_iq_tri, lopts);
@@ -512,9 +543,30 @@ int main(int argc, char **argv) {
                 }
             }
             {
-                GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_iq_mlas4_bad, lopts);
+                GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_iq_mlas4, lopts);
+                check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                          nout.meta.rt_uses_multi_level && nout.meta.rt_mlas_levels == 4u,
+                      (std::string(fam_tag) + ": lower intersection_query<multi_level_instancing, max_levels<4>>").c_str(),
+                      nout.error_detail);
+                if (nout.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    aopts.rt_opts.allow_multi_level = nout.meta.rt_uses_multi_level;
+                    aopts.rt_opts.max_mlas_levels = nout.meta.rt_mlas_levels;
+                    gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.used_sw_mlas_stack && !res.rt.used_hw_lds_stack &&
+                              res.rt.mlas_levels == 4u &&
+                              has_insn(res.disasm, "image_bvh8_intersect_ray") &&
+                              !has_insn(res.disasm, "ds_bvh_stack"),
+                          (std::string(fam_tag) + ": intersection_query MLAS<4> compiles cleanly to GFX12 ACO").c_str(),
+                          res.error);
+                    ralloc_free(nout.nir);
+                }
+            }
+            {
+                GmAirNirOutput bad_out = lower_air_to_nir(copts, *mod, *ep_iq_mlas5_bad, lopts);
                 check(bad_out.status == GM_AIR_ERR_BUDGET_EXCEEDED && !bad_out.nir,
-                      (std::string(fam_tag) + ": fail-closed reject intersection_query max_levels=4").c_str(),
+                      (std::string(fam_tag) + ": fail-closed reject intersection_query max_levels=5").c_str(),
                       bad_out.error_detail);
             }
         }
@@ -1216,13 +1268,13 @@ int main(int argc, char **argv) {
         GmAirCompilerOptions copts;
         copts.nir_options = &nir_opts;
 
-        /* 7a. Invalid MLAS depth (> 3 or 0) */
+        /* 7a. Invalid MLAS depth (> 4 or 0) */
         {
             GmAirLoweringOptions bad;
-            bad.rt_max_instancing_levels = 4u;
+            bad.rt_max_instancing_levels = 5u;
             GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, bad);
             check(nout.status == GM_AIR_ERR_INVALID_ARGUMENT && !nout.nir,
-                  "fail-closed: reject rt_max_instancing_levels=4");
+                  "fail-closed: reject rt_max_instancing_levels=5");
         }
 
         /* 7b. Invalid IFT inline threshold (0 or > 8) */

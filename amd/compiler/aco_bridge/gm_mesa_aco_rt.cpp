@@ -5,7 +5,7 @@
  * GFX12 Hardware Ray Tracing Lowering (BVH8 Dual-Stack + ACO Native Indirect Call):
  *   1. Single-level HW LDS stack: image_bvh8_intersect_ray + ds_bvh_stack_push8_pop1_rtn_b32
  *      (strict 14-bit GFX12 base limit < 16384 dwords, 32-thread stride).
- *   2. Multi-level MLAS software stack (up to 3 levels): image_bvh8_intersect_ray +
+ *   2. Multi-level MLAS software stack (up to 4 levels): image_bvh8_intersect_ray +
  *      explicit software stack in scratch (Garnet 256B odd-interleaved stride) or LDS.
  *      NEVER mixes HW LDS bvh_stack_rtn_amd into multi-level MLAS.
  *   3. ACO Native Indirect-Call IFT/VFT validator & builder (64B NativeRtFnTableGpuEntry,
@@ -46,7 +46,7 @@ constexpr uint32_t kGfx12HwStackMaxBaseDwords = 16384u;  /* GFX12 14-bit base (<
 constexpr uint32_t kGfx12HwStackStrideThreads = 32u;
 constexpr uint32_t kGfx12HwStackEntriesSingle = 16u;
 constexpr uint32_t kGfx12HwStackEntriesMulti = 8u;
-constexpr uint32_t kGfx12MaxMlasLevels = 3u;
+constexpr uint32_t kGfx12MaxMlasLevels = 4u;
 constexpr uint32_t kGfx12MaxLdsBytes = 65536u;
 constexpr uint32_t kGfx12ScratchChunkBytes = 256u;
 constexpr uint32_t kGfx12MlasLevelStateBytes = 52u;
@@ -95,6 +95,7 @@ enum RqIsecField : unsigned {
    ISEC_LVL_INST_ADDR0,
    ISEC_LVL_INST_ADDR1,
    ISEC_LVL_INST_ADDR2,
+   ISEC_LVL_INST_ADDR3,
    ISEC_FULL_COUNT,
 };
 
@@ -127,21 +128,27 @@ enum RqStateField : unsigned {
    RQ_LVL_TOP_STACK0,
    RQ_LVL_TOP_STACK1,
    RQ_LVL_TOP_STACK2,
+   RQ_LVL_TOP_STACK3,
    RQ_LVL_BVH0,
    RQ_LVL_BVH1,
    RQ_LVL_BVH2,
+   RQ_LVL_BVH3,
    RQ_LVL_ORIG0,
    RQ_LVL_ORIG1,
    RQ_LVL_ORIG2,
+   RQ_LVL_ORIG3,
    RQ_LVL_DIR0,
    RQ_LVL_DIR1,
    RQ_LVL_DIR2,
+   RQ_LVL_DIR3,
    RQ_LVL_INST_TOP0,
    RQ_LVL_INST_TOP1,
    RQ_LVL_INST_TOP2,
+   RQ_LVL_INST_TOP3,
    RQ_LVL_INST_ADDR0,
    RQ_LVL_INST_ADDR1,
    RQ_LVL_INST_ADDR2,
+   RQ_LVL_INST_ADDR3,
    RQ_FULL_COUNT,
 };
 
@@ -166,6 +173,7 @@ const glsl_type *make_isec_struct_type(bool allow_mlas) {
       set(ISEC_LVL_INST_ADDR0, glsl_uint64_t_type(), "lvl_inst0");
       set(ISEC_LVL_INST_ADDR1, glsl_uint64_t_type(), "lvl_inst1");
       set(ISEC_LVL_INST_ADDR2, glsl_uint64_t_type(), "lvl_inst2");
+      set(ISEC_LVL_INST_ADDR3, glsl_uint64_t_type(), "lvl_inst3");
    }
    return glsl_struct_type(f, allow_mlas ? ISEC_FULL_COUNT : ISEC_BASE_COUNT,
                            allow_mlas ? "gm_rt_isec_mlas" : "gm_rt_isec", false);
@@ -206,21 +214,27 @@ const glsl_type *make_rq_struct_type(bool allow_mlas, uint32_t sw_stack_entries)
       set(RQ_LVL_TOP_STACK0, glsl_uint_type(), "lvl_top0");
       set(RQ_LVL_TOP_STACK1, glsl_uint_type(), "lvl_top1");
       set(RQ_LVL_TOP_STACK2, glsl_uint_type(), "lvl_top2");
+      set(RQ_LVL_TOP_STACK3, glsl_uint_type(), "lvl_top3");
       set(RQ_LVL_BVH0, glsl_uint64_t_type(), "lvl_bvh0");
       set(RQ_LVL_BVH1, glsl_uint64_t_type(), "lvl_bvh1");
       set(RQ_LVL_BVH2, glsl_uint64_t_type(), "lvl_bvh2");
+      set(RQ_LVL_BVH3, glsl_uint64_t_type(), "lvl_bvh3");
       set(RQ_LVL_ORIG0, glsl_vec_type(3), "lvl_orig0");
       set(RQ_LVL_ORIG1, glsl_vec_type(3), "lvl_orig1");
       set(RQ_LVL_ORIG2, glsl_vec_type(3), "lvl_orig2");
+      set(RQ_LVL_ORIG3, glsl_vec_type(3), "lvl_orig3");
       set(RQ_LVL_DIR0, glsl_vec_type(3), "lvl_dir0");
       set(RQ_LVL_DIR1, glsl_vec_type(3), "lvl_dir1");
       set(RQ_LVL_DIR2, glsl_vec_type(3), "lvl_dir2");
+      set(RQ_LVL_DIR3, glsl_vec_type(3), "lvl_dir3");
       set(RQ_LVL_INST_TOP0, glsl_uint_type(), "lvl_itop0");
       set(RQ_LVL_INST_TOP1, glsl_uint_type(), "lvl_itop1");
       set(RQ_LVL_INST_TOP2, glsl_uint_type(), "lvl_itop2");
+      set(RQ_LVL_INST_TOP3, glsl_uint_type(), "lvl_itop3");
       set(RQ_LVL_INST_ADDR0, glsl_uint64_t_type(), "lvl_iaddr0");
       set(RQ_LVL_INST_ADDR1, glsl_uint64_t_type(), "lvl_iaddr1");
       set(RQ_LVL_INST_ADDR2, glsl_uint64_t_type(), "lvl_iaddr2");
+      set(RQ_LVL_INST_ADDR3, glsl_uint64_t_type(), "lvl_iaddr3");
    }
    return glsl_struct_type(f, allow_mlas ? RQ_FULL_COUNT : RQ_BASE_COUNT,
                            allow_mlas ? "gm_rt_rq_mlas" : "gm_rt_rq", false);
@@ -342,11 +356,13 @@ nir_def *vec3_mul_mat3x4(nir_builder *b, nir_def *v, nir_def *rows[3], bool tran
 }
 
 nir_def *select_mlas_inst_addr(nir_builder *b, nir_deref_instr *isec, nir_def *lvl) {
-   nir_def *a0 = is_ld(b, isec, ISEC_LVL_INST_ADDR0);
-   nir_def *a1 = is_ld(b, isec, ISEC_LVL_INST_ADDR1);
-   nir_def *a2 = is_ld(b, isec, ISEC_LVL_INST_ADDR2);
-   return nir_bcsel(b, nir_ieq_imm(b, lvl, 0), a0,
-                    nir_bcsel(b, nir_ieq_imm(b, lvl, 1), a1, a2));
+   nir_def *addr =
+       is_ld(b, isec, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + (kGfx12MaxMlasLevels - 1u)));
+   for (unsigned lv = kGfx12MaxMlasLevels - 1u; lv-- > 0u;) {
+      addr = nir_bcsel(b, nir_ieq_imm(b, lvl, lv),
+                       is_ld(b, isec, static_cast<RqIsecField>(ISEC_LVL_INST_ADDR0 + lv)), addr);
+   }
+   return addr;
 }
 
 void emit_sw_stack_store(nir_builder *b, const LoweredRqInfo &info,
@@ -550,10 +566,16 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                      nir_def *lvl = rq_ld(b, rq, RQ_TRAV_INST_LEVEL);
                      nir_def *at_root = nir_ieq_imm(b, lvl, 0);
                      nir_def *pm1 = nir_iadd_imm(b, lvl, -1);
-                     nir_def *top_s = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_TOP_STACK0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_TOP_STACK1),
-                                   rq_ld(b, rq, RQ_LVL_TOP_STACK2)));
+                     auto select_lvl_field = [&](RqStateField base) -> nir_def * {
+                        nir_def *v = rq_ld(
+                            b, rq, static_cast<RqStateField>(base + (kGfx12MaxMlasLevels - 1u)));
+                        for (unsigned lv = kGfx12MaxMlasLevels - 1u; lv-- > 0u;) {
+                           v = nir_bcsel(b, nir_ieq_imm(b, pm1, lv),
+                                         rq_ld(b, rq, static_cast<RqStateField>(base + lv)), v);
+                        }
+                        return v;
+                     };
+                     nir_def *top_s = select_lvl_field(RQ_LVL_TOP_STACK0);
                      nir_def *root_exit =
                          nir_ieq_imm(b, rq_ld(b, rq, RQ_TRAV_PREV_NODE), kGfx12BvhRootNode);
                      nir_def *should_pop = nir_iand(
@@ -563,26 +585,19 @@ nir_def *emit_lower_rq_proceed_gfx12(nir_builder *b, const LoweredRqInfo &info,
                      nir_jump(b, nir_jump_break);
                      nir_pop_if(b, nullptr);
 
-                     nir_def *p_bvh = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_BVH0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_BVH1),
-                                   rq_ld(b, rq, RQ_LVL_BVH2)));
-                     nir_def *p_orig = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_ORIG0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_ORIG1),
-                                   rq_ld(b, rq, RQ_LVL_ORIG2)));
-                     nir_def *p_dir = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_DIR0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_DIR1),
-                                   rq_ld(b, rq, RQ_LVL_DIR2)));
-                     nir_def *p_top = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 0), rq_ld(b, rq, RQ_LVL_INST_TOP0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_INST_TOP1),
-                                   rq_ld(b, rq, RQ_LVL_INST_TOP2)));
-                     nir_def *p_inst_addr = nir_bcsel(
-                         b, nir_ieq_imm(b, pm1, 1), rq_ld(b, rq, RQ_LVL_INST_ADDR0),
-                         nir_bcsel(b, nir_ieq_imm(b, pm1, 2), rq_ld(b, rq, RQ_LVL_INST_ADDR1),
-                                   rq_ld(b, rq, RQ_LVL_INST_ADDR2)));
+                     nir_def *p_bvh = select_lvl_field(RQ_LVL_BVH0);
+                     nir_def *p_orig = select_lvl_field(RQ_LVL_ORIG0);
+                     nir_def *p_dir = select_lvl_field(RQ_LVL_DIR0);
+                     nir_def *p_top = select_lvl_field(RQ_LVL_INST_TOP0);
+                     /* pm1 is the restored nesting depth (1..kGfx12MaxMlasLevels-1); the active
+                      * parent instance node for depth pm1 lives in slot (pm1 - 1). */
+                     nir_def *p_inst_addr = rq_ld(b, rq, RQ_LVL_INST_ADDR0);
+                     for (unsigned lv = 2u; lv < kGfx12MaxMlasLevels; ++lv) {
+                        p_inst_addr = nir_bcsel(
+                            b, nir_ieq_imm(b, pm1, lv),
+                            rq_ld(b, rq, static_cast<RqStateField>(RQ_LVL_INST_ADDR0 + (lv - 1u))),
+                            p_inst_addr);
+                     }
                      rq_st(b, rq, RQ_TRAV_PREV_NODE, p_top);
                      rq_st(b, rq, RQ_TRAV_BVH, p_bvh);
                      rq_st(b, rq, RQ_TRAV_ORIGIN, p_orig);
@@ -1019,7 +1034,7 @@ gm_mesa_lower_ray_queries_gfx12(nir_shader *nir,
    if (rad_info->gfx_level < GFX12)
       return fail("GFX12 BVH8 RT lowering requires GFX12+ target");
    if (opts.max_mlas_levels == 0u || opts.max_mlas_levels > kGfx12MaxMlasLevels)
-      return fail("invalid max_mlas_levels (must be in [1, 3])");
+      return fail("invalid max_mlas_levels (must be in [1, 4])");
    if (opts.ift_inline_max == 0u || opts.ift_inline_max > 8u)
       return fail("invalid ift_inline_max (must be in [1, 8])");
    if (opts.stack_mode == GM_GFX12_RT_STACK_HW_LDS &&

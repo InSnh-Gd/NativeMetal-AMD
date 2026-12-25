@@ -472,7 +472,7 @@ entry:
   ret void
 }
 
-; 13. Real macOS 26 AIR multi_level_instancing (max_levels<3>) & >3 fail-closed
+; 13. Real macOS 26 AIR multi_level_instancing (max_levels<3/4>) & >4 fail-closed
 define void @rt_air_intersect_mlas3(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %inst_ids = alloca [2 x i32], align 4
@@ -497,12 +497,33 @@ entry:
   ret void
 }
 
-define void @rt_air_intersect_mlas4_bad(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+define void @rt_air_intersect_mlas4(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %inst_ids = alloca [3 x i32], align 4
   %user_ids = alloca [3 x i32], align 4
   %ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
-  %res = call { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float> <float 0.0, float 0.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, ptr addrspace(1) readonly %ift, ptr null, i64 0, i8 4, ptr nonnull %inst_ids, ptr nonnull %user_ids, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %p_inst = getelementptr inbounds [3 x i32], ptr %inst_ids, i64 0, i64 0
+  %p_user = getelementptr inbounds [3 x i32], ptr %user_ids, i64 0, i64 0
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float> <float 0.0, float 0.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, ptr addrspace(1) readonly %ift, ptr null, i64 0, i8 4, ptr nonnull %p_inst, ptr nonnull %p_user, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } %res, 1
+  %lvl8 = extractvalue { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } %res, 5
+  %lvlf = uitofp i8 %lvl8 to float
+  %uid2_ptr = getelementptr inbounds [3 x i32], ptr %user_ids, i64 0, i64 2
+  %uid2 = load i32, ptr %uid2_ptr, align 4
+  %uid2f = uitofp i32 %uid2 to float
+  %s0 = fadd float %dist, %lvlf
+  %tot = fadd float %s0, %uid2f
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %tot, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_air_intersect_mlas5_bad(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %inst_ids = alloca [4 x i32], align 4
+  %user_ids = alloca [4 x i32], align 4
+  %ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float> <float 0.0, float 0.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, ptr addrspace(1) readonly %ift, ptr null, i64 0, i8 5, ptr nonnull %inst_ids, ptr nonnull %user_ids, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
   %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } %res, 1
   %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
   store float %dist, ptr addrspace(1) %out_ptr, align 4
@@ -619,9 +640,27 @@ entry:
   ret void
 }
 
-define void @rt_iq_mlas4_bad(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+define void @rt_iq_mlas4(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %q = call ptr @air.allocate_intersection_query.multi_level_instancing.triangle_data(i8 4)
+  call void @air.reset_intersection_query.multi_level_instancing.triangle_data(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %tlas, i32 255, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %cont = call i1 @air.next_intersection_query.multi_level_instancing.triangle_data(ptr %q, i8 4)
+  %cnt = call i32 @air.get_committed_instance_count_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q)
+  %id2 = call i32 @air.get_committed_instance_id_at_level_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q, i32 2)
+  %d = call float @air.get_committed_distance_intersection_query.multi_level_instancing.triangle_data(ptr readonly %q)
+  %sum = add i32 %cnt, %id2
+  %sf = uitofp i32 %sum to float
+  %tot = fadd float %d, %sf
+  %res = select i1 %cont, float %tot, float %d
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %res, ptr addrspace(1) %out_ptr, align 4
+  call void @air.deallocate_intersection_query.multi_level_instancing.triangle_data(ptr %q)
+  ret void
+}
+
+define void @rt_iq_mlas5_bad(ptr addrspace(1) %tlas, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %q = call ptr @air.allocate_intersection_query.multi_level_instancing.triangle_data(i8 5)
   call void @air.deallocate_intersection_query.multi_level_instancing.triangle_data(ptr %q)
   %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
   store float 0.0, ptr addrspace(1) %out_ptr, align 4
@@ -630,7 +669,7 @@ entry:
 
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !220, !230, !240, !250, !260}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
 !air.intersection = !{!140, !150, !180}
@@ -735,8 +774,10 @@ entry:
 !190 = !{ptr @rt_motion_sidecar_ift, !11, !51, !16}
 !200 = !{ptr @rt_curve_twophase_param, !11, !12, !16}
 !210 = !{ptr @rt_air_intersect_mlas3, !11, !12, !16}
-!220 = !{ptr @rt_air_intersect_mlas4_bad, !11, !12, !16}
+!215 = !{ptr @rt_air_intersect_mlas4, !11, !12, !16}
+!220 = !{ptr @rt_air_intersect_mlas5_bad, !11, !12, !16}
 !230 = !{ptr @rt_iq_instancing_tri, !11, !12, !16}
 !240 = !{ptr @rt_iq_notags_default, !11, !12, !16}
 !250 = !{ptr @rt_iq_mlas3, !11, !12, !16}
-!260 = !{ptr @rt_iq_mlas4_bad, !11, !12, !16}
+!255 = !{ptr @rt_iq_mlas4, !11, !12, !16}
+!260 = !{ptr @rt_iq_mlas5_bad, !11, !12, !16}

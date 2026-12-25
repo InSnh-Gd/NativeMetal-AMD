@@ -131,7 +131,7 @@ bool AirToNirLowerer::validate_rt_options() {
     if (opts_.rt_max_instancing_levels == 0u ||
         opts_.rt_max_instancing_levels > kGmNativeRtMaxMlasDepth) {
         return fail(GM_AIR_ERR_INVALID_ARGUMENT,
-                    "rt_max_instancing_levels must be in [1, 3]");
+                    "rt_max_instancing_levels must be in [1, 4]");
     }
     if (opts_.rt_ift_inline_max == 0u ||
         opts_.rt_ift_inline_max > kGmNativeRtIftMaxInlineThreshold) {

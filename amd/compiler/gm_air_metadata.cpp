@@ -883,7 +883,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     ep.uses_rt = true;
                     ep.rt_uses_multi_level = true;
                     uint64_t lv = 2;
-                    if (extra->operands.size() >= 2 && md_is_uint(mod, extra->operands[1], lv) && lv >= 1 && lv <= 3) {
+                    if (extra->operands.size() >= 2 && md_is_uint(mod, extra->operands[1], lv) && lv >= 1 && lv <= 4) {
                         ep.rt_max_instancing_levels = static_cast<uint32_t>(lv);
                     } else if (ep.rt_max_instancing_levels < 2u) {
                         ep.rt_max_instancing_levels = 2u;
