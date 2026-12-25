@@ -747,6 +747,348 @@ void AirToNirLowerer::emit_rt_sidecar_motion_intersect(nir_def *sidecar_va,
     out_is_tri = nir_load_var(&b_, is_tri_var);
 }
 
+void AirToNirLowerer::emit_rt_sidecar_motion_tlas_eval(nir_def *rtmt_va,
+                                                       nir_def *inst_id,
+                                                       nir_def *world_ro,
+                                                       nir_def *world_rd,
+                                                       nir_def *cull_mask,
+                                                       nir_def *motion_time,
+                                                       RtMotionTlasEvalResult &out) {
+    /* Exact 'RTMT' motion-instance TLAS sidecar evaluation matching garnet_rt_motion.h:
+     *   - Header (32B, 64B-padded): magic('RTMT'), instance_count, xform_type (0=4x3, 1=SRT),
+     *     xform_count, inst_meta_off, xform_data_off, optional child_sidecar_table_off @ +32
+     *     (present iff inst_meta_off >= 40).
+     *   - Per-instance record (64B @ inst_meta_off + inst_id*64): blas_bda, xform_start,
+     *     xform_count, start_border, end_border, start_time, end_time, options, ift_offset,
+     *     user_id, mask.
+     *   - Transform keyframes (@ xform_data_off): 48B PackedFloat4x3 or 64B Component SRT. */
+    auto dot4 = [](nir_builder *b, nir_def *a, nir_def *c) -> nir_def * {
+        return nir_fadd(
+            b,
+            nir_fadd(b, nir_fmul(b, nir_channel(b, a, 0), nir_channel(b, c, 0)),
+                     nir_fmul(b, nir_channel(b, a, 1), nir_channel(b, c, 1))),
+            nir_fadd(b, nir_fmul(b, nir_channel(b, a, 2), nir_channel(b, c, 2)),
+                     nir_fmul(b, nir_channel(b, a, 3), nir_channel(b, c, 3))));
+    };
+    auto atan_f32 = [](nir_builder *b, nir_def *x) -> nir_def * {
+        nir_def *ax = nir_fabs(b, x);
+        nir_def *gt1 = nir_flt(b, nir_imm_float(b, 1.0f), ax);
+        nir_def *t = nir_bcsel(b, gt1, nir_frcp(b, ax), ax);
+        nir_def *t2 = nir_fmul(b, t, t);
+        nir_def *p = nir_ffma(b, t2, nir_imm_float(b, -0.013480470f), nir_imm_float(b, 0.057477314f));
+        p = nir_ffma(b, p, t2, nir_imm_float(b, -0.121239071f));
+        p = nir_ffma(b, p, t2, nir_imm_float(b, 0.195635925f));
+        p = nir_ffma(b, p, t2, nir_imm_float(b, -0.332994597f));
+        p = nir_ffma(b, p, t2, nir_imm_float(b, 0.999995630f));
+        nir_def *r = nir_fmul(b, t, p);
+        r = nir_bcsel(b, gt1, nir_fsub(b, nir_imm_float(b, 1.5707963268f), r), r);
+        return nir_bcsel(b, nir_flt(b, x, nir_imm_float(b, 0.0f)), nir_fneg(b, r), r);
+    };
+    auto acos_unit_f32 = [&](nir_builder *b, nir_def *x) -> nir_def * {
+        nir_def *xc = nir_fclamp(b, x, nir_imm_float(b, 0.0f), nir_imm_float(b, 1.0f));
+        nir_def *denom = nir_fsqrt(
+            b, nir_fmax(b, nir_fsub(b, nir_imm_float(b, 1.0f), nir_fmul(b, xc, xc)),
+                        nir_imm_float(b, 1e-20f)));
+        return nir_fsub(b, nir_imm_float(b, 1.5707963268f), atan_f32(b, nir_fdiv(b, xc, denom)));
+    };
+    auto load_g_u64 = [](nir_builder *b, nir_def *va) -> nir_def * {
+        return nir_pack_64_2x32(b, nir_load_global(b, 2, 32, va, .access = kRoAcc, .align_mul = 4u));
+    };
+
+    nir_variable *valid_var = create_temp_var(glsl_bool_type(), "rtmt_valid");
+    nir_variable *blas_var = create_temp_var(glsl_uint64_t_type(), "rtmt_blas");
+    nir_variable *csc_var = create_temp_var(glsl_uint64_t_type(), "rtmt_csc");
+    nir_variable *opts_var = create_temp_var(glsl_uint_type(), "rtmt_opts");
+    nir_variable *lro_var = create_temp_var(glsl_vec_type(3), "rtmt_lro");
+    nir_variable *lrd_var = create_temp_var(glsl_vec_type(3), "rtmt_lrd");
+    nir_variable *otw_vars[4];
+    nir_variable *wto_vars[4];
+    for (unsigned c = 0u; c < 4u; ++c) {
+        std::string on = "rtmt_otw_" + std::to_string(c);
+        std::string wn = "rtmt_wto_" + std::to_string(c);
+        otw_vars[c] = create_temp_var(glsl_vec_type(3), on.c_str());
+        wto_vars[c] = create_temp_var(glsl_vec_type(3), wn.c_str());
+        nir_def *id = nir_imm_vec3(&b_, c == 0u ? 1.0f : 0.0f,
+                                   c == 1u ? 1.0f : 0.0f,
+                                   c == 2u ? 1.0f : 0.0f);
+        nir_store_var(&b_, otw_vars[c], id, 7);
+        nir_store_var(&b_, wto_vars[c], id, 7);
+    }
+    nir_store_var(&b_, valid_var, nir_imm_bool(&b_, false), 1);
+    nir_store_var(&b_, blas_var, nir_imm_int64(&b_, 0), 1);
+    nir_store_var(&b_, csc_var, nir_imm_int64(&b_, 0), 1);
+    nir_store_var(&b_, opts_var, nir_imm_int(&b_, 0), 1);
+    nir_store_var(&b_, lro_var, world_ro, 7);
+    nir_store_var(&b_, lrd_var, world_rd, 7);
+
+    nir_if *if_va = nir_push_if(&b_, nir_ine_imm(&b_, rtmt_va, 0));
+    {
+        nir_def *magic = load_g_u32_imm(&b_, rtmt_va, 0u);
+        nir_def *inst_count = load_g_u32_imm(&b_, rtmt_va, 4u);
+        nir_def *xform_type = load_g_u32_imm(&b_, rtmt_va, 8u);
+        nir_def *total_xforms = load_g_u32_imm(&b_, rtmt_va, 12u);
+        nir_def *inst_meta_off = load_g_u64_imm(&b_, rtmt_va, 16u);
+        nir_def *xform_data_off = load_g_u64_imm(&b_, rtmt_va, 24u);
+
+        nir_def *hdr_ok = nir_iand(
+            &b_,
+            nir_iand(&b_, nir_ieq_imm(&b_, magic, static_cast<int>(kGmNativeRtMotionTlasMagic)),
+                     nir_ult(&b_, inst_id, inst_count)),
+            nir_iand(&b_, nir_iand(&b_, nir_ine_imm(&b_, inst_meta_off, 0),
+                                   nir_ine_imm(&b_, xform_data_off, 0)),
+                     nir_ule_imm(&b_, xform_type, 1)));
+        nir_if *if_hdr = nir_push_if(&b_, hdr_ok);
+        {
+            nir_def *inst_va = nir_iadd(&b_, nir_iadd(&b_, rtmt_va, inst_meta_off),
+                                        nir_imul_imm(&b_, nir_u2u64(&b_, inst_id), 64));
+            nir_def *blas_bda = load_g_u64_imm(&b_, inst_va, 0u);
+            nir_def *xf_start = load_g_u32_imm(&b_, inst_va, 8u);
+            nir_def *xf_cnt = load_g_u32_imm(&b_, inst_va, 12u);
+            nir_def *start_border = load_g_u32_imm(&b_, inst_va, 16u);
+            nir_def *end_border = load_g_u32_imm(&b_, inst_va, 20u);
+            nir_def *start_time = load_g_u32_imm(&b_, inst_va, 24u);
+            nir_def *end_time = load_g_u32_imm(&b_, inst_va, 28u);
+            nir_def *inst_opts = load_g_u32_imm(&b_, inst_va, 32u);
+            nir_def *inst_mask = load_g_u32_imm(&b_, inst_va, 44u);
+
+            nir_def *mask_ok = nir_ine_imm(&b_, nir_iand(&b_, inst_mask, cull_mask), 0);
+            nir_def *xf_range_ok = nir_iand(
+                &b_, nir_iand(&b_, nir_ine_imm(&b_, blas_bda, 0), nir_ugt_imm(&b_, xf_cnt, 0)),
+                nir_iand(&b_, nir_uge(&b_, total_xforms, xf_start),
+                         nir_uge(&b_, nir_isub(&b_, total_xforms, xf_start), xf_cnt)));
+            nir_def *border_ok = nir_iand(&b_, nir_ule_imm(&b_, start_border, 1),
+                                          nir_ule_imm(&b_, end_border, 1));
+            nir_def *time_ok = nir_iand(
+                &b_,
+                nir_iand(&b_, is_finite_f32(&b_, motion_time), is_finite_f32(&b_, start_time)),
+                nir_iand(&b_, is_finite_f32(&b_, end_time), nir_fge(&b_, end_time, start_time)));
+            nir_def *vanish_lo = nir_iand(&b_, nir_flt(&b_, motion_time, start_time),
+                                          nir_ieq_imm(&b_, start_border, 1));
+            nir_def *vanish_hi = nir_iand(&b_, nir_flt(&b_, end_time, motion_time),
+                                          nir_ieq_imm(&b_, end_border, 1));
+            nir_def *active = nir_iand(
+                &b_, nir_iand(&b_, mask_ok, xf_range_ok),
+                nir_iand(&b_, nir_iand(&b_, border_ok, time_ok),
+                         nir_inot(&b_, nir_ior(&b_, vanish_lo, vanish_hi))));
+
+            nir_if *if_act = nir_push_if(&b_, active);
+            {
+                nir_def *clamped = nir_fclamp(&b_, motion_time, start_time, end_time);
+                nir_def *span = nir_fsub(&b_, end_time, start_time);
+                nir_def *multi_kf = nir_iand(&b_, nir_ugt_imm(&b_, xf_cnt, 1),
+                                             nir_fgt_imm(&b_, span, 0.0f));
+                nir_def *u = nir_bcsel(
+                    &b_, multi_kf,
+                    nir_fsat(&b_, nir_fdiv(&b_, nir_fsub(&b_, clamped, start_time),
+                                           nir_bcsel(&b_, multi_kf, span, nir_imm_float(&b_, 1.0f)))),
+                    nir_imm_float(&b_, 0.0f));
+                nir_def *last = nir_iadd_imm(&b_, xf_cnt, -1);
+                nir_def *scaled = nir_fmul(&b_, u, nir_u2f32(&b_, last));
+                nir_def *k0_raw = nir_f2u32(&b_, nir_ffloor(&b_, scaled));
+                nir_def *at_end = nir_uge(&b_, k0_raw, last);
+                nir_def *k0 = nir_bcsel(&b_, at_end, last, k0_raw);
+                nir_def *k1 = nir_umin(&b_, nir_iadd_imm(&b_, k0, 1), last);
+                nir_def *alpha = nir_bcsel(&b_, nir_ior(&b_, nir_inot(&b_, multi_kf), at_end),
+                                           nir_imm_float(&b_, 0.0f),
+                                           nir_fsat(&b_, nir_fsub(&b_, scaled, nir_u2f32(&b_, k0))));
+
+                nir_def *xf_base = nir_iadd(&b_, rtmt_va, xform_data_off);
+                nir_def *idx0 = nir_iadd(&b_, xf_start, k0);
+                nir_def *idx1 = nir_iadd(&b_, xf_start, k1);
+
+                nir_variable *mat_ok_var = create_temp_var(glsl_bool_type(), "rtmt_mat_ok");
+                nir_store_var(&b_, mat_ok_var, nir_imm_bool(&b_, false), 1);
+
+                nir_if *if_4x3 = nir_push_if(&b_, nir_ieq_imm(&b_, xform_type, 0));
+                {
+                    /* xform_type == 0: MTLPackedFloat4x3 (48B: 4 column vec3s). */
+                    nir_def *va0 = nir_iadd(&b_, xf_base, nir_imul_imm(&b_, nir_u2u64(&b_, idx0), 48));
+                    nir_def *va1 = nir_iadd(&b_, xf_base, nir_imul_imm(&b_, nir_u2u64(&b_, idx1), 48));
+                    for (unsigned c = 0u; c < 4u; ++c) {
+                        nir_def *a_c = load_g_vec3(&b_, nir_iadd_imm(&b_, va0, static_cast<int64_t>(c * 12u)));
+                        nir_def *b_c = load_g_vec3(&b_, nir_iadd_imm(&b_, va1, static_cast<int64_t>(c * 12u)));
+                        nir_store_var(&b_, otw_vars[c], lerp3(&b_, a_c, b_c, alpha), 7);
+                    }
+                    nir_store_var(&b_, mat_ok_var, nir_imm_bool(&b_, true), 1);
+                }
+                nir_push_else(&b_, if_4x3);
+                {
+                    /* xform_type == 1: MTLComponentTransform (64B: scale, shear, pivot, rot4, trans). */
+                    nir_def *va0 = nir_iadd(&b_, xf_base, nir_imul_imm(&b_, nir_u2u64(&b_, idx0), 64));
+                    nir_def *va1 = nir_iadd(&b_, xf_base, nir_imul_imm(&b_, nir_u2u64(&b_, idx1), 64));
+                    nir_def *sc = lerp3(&b_, load_g_vec3(&b_, va0), load_g_vec3(&b_, va1), alpha);
+                    nir_def *sh = lerp3(&b_, load_g_vec3(&b_, nir_iadd_imm(&b_, va0, 12)),
+                                        load_g_vec3(&b_, nir_iadd_imm(&b_, va1, 12)), alpha);
+                    nir_def *pv = lerp3(&b_, load_g_vec3(&b_, nir_iadd_imm(&b_, va0, 24)),
+                                        load_g_vec3(&b_, nir_iadd_imm(&b_, va1, 24)), alpha);
+                    nir_def *q0_raw = load_g_vec4(&b_, nir_iadd_imm(&b_, va0, 36));
+                    nir_def *q1_raw = load_g_vec4(&b_, nir_iadd_imm(&b_, va1, 36));
+                    nir_def *tr = lerp3(&b_, load_g_vec3(&b_, nir_iadd_imm(&b_, va0, 52)),
+                                        load_g_vec3(&b_, nir_iadd_imm(&b_, va1, 52)), alpha);
+
+                    nir_def *n0 = nir_fsqrt(&b_, dot4(&b_, q0_raw, q0_raw));
+                    nir_def *n1 = nir_fsqrt(&b_, dot4(&b_, q1_raw, q1_raw));
+                    nir_def *q_ok = nir_iand(&b_, nir_fgt_imm(&b_, n0, 1e-12f),
+                                             nir_fgt_imm(&b_, n1, 1e-12f));
+                    nir_if *if_qok = nir_push_if(&b_, q_ok);
+                    {
+                        nir_def *qa = nir_fdiv(&b_, q0_raw, n0);
+                        nir_def *qb0 = nir_fdiv(&b_, q1_raw, n1);
+                        nir_def *d0 = dot4(&b_, qa, qb0);
+                        nir_def *neg_d = nir_flt_imm(&b_, d0, 0.0f);
+                        nir_def *qb = nir_bcsel(&b_, neg_d, nir_fneg(&b_, qb0), qb0);
+                        nir_def *d = nir_fmin(&b_, nir_fabs(&b_, d0), nir_imm_float(&b_, 1.0f));
+
+                        /* Shortest-arc SLERP (nlerp when dot > 0.9995, else sin/cos slerp). */
+                        nir_def *nlerp = nir_ffma(&b_, nir_fsub(&b_, qb, qa), alpha, qa);
+                        nir_def *theta0 = acos_unit_f32(&b_, d);
+                        nir_def *sin0 = nir_fsin(&b_, theta0);
+                        nir_def *safe_sin0 = nir_bcsel(&b_, nir_fgt_imm(&b_, nir_fabs(&b_, sin0), 1e-12f),
+                                                       sin0, nir_imm_float(&b_, 1.0f));
+                        nir_def *theta = nir_fmul(&b_, theta0, alpha);
+                        nir_def *s1 = nir_fdiv(&b_, nir_fsin(&b_, theta), safe_sin0);
+                        nir_def *s0 = nir_fsub(&b_, nir_fcos(&b_, theta), nir_fmul(&b_, d, s1));
+                        nir_def *slerp = nir_fadd(&b_, nir_fmul(&b_, qa, s0), nir_fmul(&b_, qb, s1));
+                        nir_def *q_mix = nir_bcsel(&b_, nir_fgt_imm(&b_, d, 0.9995f), nlerp, slerp);
+                        nir_def *qn = nir_fsqrt(&b_, nir_fmax(&b_, dot4(&b_, q_mix, q_mix),
+                                                              nir_imm_float(&b_, 1e-24f)));
+                        nir_def *q = nir_fdiv(&b_, q_mix, qn);
+
+                        nir_def *qx = nir_channel(&b_, q, 0), *qy = nir_channel(&b_, q, 1);
+                        nir_def *qz = nir_channel(&b_, q, 2), *qw = nir_channel(&b_, q, 3);
+                        nir_def *x2 = nir_fadd(&b_, qx, qx), *y2 = nir_fadd(&b_, qy, qy), *z2 = nir_fadd(&b_, qz, qz);
+                        nir_def *xx = nir_fmul(&b_, qx, x2), *xy = nir_fmul(&b_, qx, y2), *xz = nir_fmul(&b_, qx, z2);
+                        nir_def *yy = nir_fmul(&b_, qy, y2), *yz = nir_fmul(&b_, qy, z2), *zz = nir_fmul(&b_, qz, z2);
+                        nir_def *wx = nir_fmul(&b_, qw, x2), *wy = nir_fmul(&b_, qw, y2), *wz = nir_fmul(&b_, qw, z2);
+                        nir_def *one = nir_imm_float(&b_, 1.0f);
+
+                        /* Rotation matrix columns r0, r1, r2 (garnet_rt_motion.h:181-185). */
+                        nir_def *r0 = nir_vec3(&b_, nir_fsub(&b_, one, nir_fadd(&b_, yy, zz)),
+                                               nir_fadd(&b_, xy, wz), nir_fsub(&b_, xz, wy));
+                        nir_def *r1 = nir_vec3(&b_, nir_fsub(&b_, xy, wz),
+                                               nir_fsub(&b_, one, nir_fadd(&b_, xx, zz)),
+                                               nir_fadd(&b_, yz, wx));
+                        nir_def *r2 = nir_vec3(&b_, nir_fadd(&b_, xz, wy),
+                                               nir_fsub(&b_, yz, wx),
+                                               nir_fsub(&b_, one, nir_fadd(&b_, xx, yy)));
+
+                        /* M = R * SS, T_col = R * pivot + translation (garnet_rt_motion.h:186-201). */
+                        nir_def *sx = nir_channel(&b_, sc, 0), *sy = nir_channel(&b_, sc, 1), *sz = nir_channel(&b_, sc, 2);
+                        nir_def *sh0 = nir_channel(&b_, sh, 0), *sh1 = nir_channel(&b_, sh, 1), *sh2 = nir_channel(&b_, sh, 2);
+                        nir_def *px = nir_channel(&b_, pv, 0), *py = nir_channel(&b_, pv, 1), *pz = nir_channel(&b_, pv, 2);
+
+                        nir_def *c0 = nir_fmul(&b_, r0, sx);
+                        nir_def *c1 = nir_ffma(&b_, r0, sh0, nir_fmul(&b_, r1, sy));
+                        nir_def *c2 = nir_ffma(&b_, r0, sh1, nir_ffma(&b_, r1, sh2, nir_fmul(&b_, r2, sz)));
+                        nir_def *c3 = nir_ffma(&b_, r0, px, nir_ffma(&b_, r1, py, nir_ffma(&b_, r2, pz, tr)));
+
+                        nir_store_var(&b_, otw_vars[0], c0, 7);
+                        nir_store_var(&b_, otw_vars[1], c1, 7);
+                        nir_store_var(&b_, otw_vars[2], c2, 7);
+                        nir_store_var(&b_, otw_vars[3], c3, 7);
+                        nir_store_var(&b_, mat_ok_var, nir_imm_bool(&b_, true), 1);
+                    }
+                    nir_pop_if(&b_, if_qok);
+                }
+                nir_pop_if(&b_, if_4x3);
+
+                nir_if *if_mok = nir_push_if(&b_, nir_load_var(&b_, mat_ok_var));
+                {
+                    /* Exact 3x4 affine inversion (garnet_rt_motion.h:242-278). */
+                    nir_def *mc0 = nir_load_var(&b_, otw_vars[0]);
+                    nir_def *mc1 = nir_load_var(&b_, otw_vars[1]);
+                    nir_def *mc2 = nir_load_var(&b_, otw_vars[2]);
+                    nir_def *mc3 = nir_load_var(&b_, otw_vars[3]);
+
+                    nir_def *a00 = nir_channel(&b_, mc0, 0), *a10 = nir_channel(&b_, mc0, 1), *a20 = nir_channel(&b_, mc0, 2);
+                    nir_def *a01 = nir_channel(&b_, mc1, 0), *a11 = nir_channel(&b_, mc1, 1), *a21 = nir_channel(&b_, mc1, 2);
+                    nir_def *a02 = nir_channel(&b_, mc2, 0), *a12 = nir_channel(&b_, mc2, 1), *a22 = nir_channel(&b_, mc2, 2);
+
+                    nir_def *cof00 = nir_fsub(&b_, nir_fmul(&b_, a11, a22), nir_fmul(&b_, a12, a21));
+                    nir_def *cof01 = nir_fsub(&b_, nir_fmul(&b_, a12, a20), nir_fmul(&b_, a10, a22));
+                    nir_def *cof02 = nir_fsub(&b_, nir_fmul(&b_, a10, a21), nir_fmul(&b_, a11, a20));
+                    nir_def *det = nir_ffma(&b_, a00, cof00, nir_ffma(&b_, a01, cof01, nir_fmul(&b_, a02, cof02)));
+                    nir_def *det_ok = nir_iand(&b_, is_finite_f32(&b_, det),
+                                               nir_fgt_imm(&b_, nir_fabs(&b_, det), 1e-12f));
+                    nir_if *if_det = nir_push_if(&b_, det_ok);
+                    {
+                        nir_def *idet = nir_fdiv(&b_, nir_imm_float(&b_, 1.0f), det);
+                        nir_def *i00 = nir_fmul(&b_, cof00, idet);
+                        nir_def *i01 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a02, a21), nir_fmul(&b_, a01, a22)), idet);
+                        nir_def *i02 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a01, a12), nir_fmul(&b_, a02, a11)), idet);
+                        nir_def *i10 = nir_fmul(&b_, cof01, idet);
+                        nir_def *i11 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a00, a22), nir_fmul(&b_, a02, a20)), idet);
+                        nir_def *i12 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a02, a10), nir_fmul(&b_, a00, a12)), idet);
+                        nir_def *i20 = nir_fmul(&b_, cof02, idet);
+                        nir_def *i21 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a01, a20), nir_fmul(&b_, a00, a21)), idet);
+                        nir_def *i22 = nir_fmul(&b_, nir_fsub(&b_, nir_fmul(&b_, a00, a11), nir_fmul(&b_, a01, a10)), idet);
+
+                        nir_def *ic0 = nir_vec3(&b_, i00, i10, i20);
+                        nir_def *ic1 = nir_vec3(&b_, i01, i11, i21);
+                        nir_def *ic2 = nir_vec3(&b_, i02, i12, i22);
+                        nir_def *tx = nir_channel(&b_, mc3, 0), *ty = nir_channel(&b_, mc3, 1), *tz = nir_channel(&b_, mc3, 2);
+                        nir_def *ic3 = nir_fneg(
+                            &b_, nir_ffma(&b_, ic0, tx, nir_ffma(&b_, ic1, ty, nir_fmul(&b_, ic2, tz))));
+
+                        nir_store_var(&b_, wto_vars[0], ic0, 7);
+                        nir_store_var(&b_, wto_vars[1], ic1, 7);
+                        nir_store_var(&b_, wto_vars[2], ic2, 7);
+                        nir_store_var(&b_, wto_vars[3], ic3, 7);
+
+                        nir_def *lro = nir_ffma(
+                            &b_, ic0, nir_channel(&b_, world_ro, 0),
+                            nir_ffma(&b_, ic1, nir_channel(&b_, world_ro, 1),
+                                     nir_ffma(&b_, ic2, nir_channel(&b_, world_ro, 2), ic3)));
+                        nir_def *lrd = nir_ffma(
+                            &b_, ic0, nir_channel(&b_, world_rd, 0),
+                            nir_ffma(&b_, ic1, nir_channel(&b_, world_rd, 1),
+                                     nir_fmul(&b_, ic2, nir_channel(&b_, world_rd, 2))));
+
+                        nir_store_var(&b_, lro_var, lro, 7);
+                        nir_store_var(&b_, lrd_var, lrd, 7);
+                        nir_store_var(&b_, blas_var, blas_bda, 1);
+                        nir_store_var(&b_, opts_var, inst_opts, 1);
+
+                        /* Optional per-instance child sidecar table offset @ rtmt_va + 32
+                         * (present when inst_meta_off >= 40, e.g. 64B-aligned header). */
+                        nir_if *if_ext = nir_push_if(&b_, nir_uge_imm(&b_, inst_meta_off, 40));
+                        {
+                            nir_def *ctbl_off = load_g_u64_imm(&b_, rtmt_va, 32u);
+                            nir_if *if_ctbl = nir_push_if(&b_, nir_ine_imm(&b_, ctbl_off, 0));
+                            {
+                                nir_def *entry_va = nir_iadd(
+                                    &b_, nir_iadd(&b_, rtmt_va, ctbl_off),
+                                    nir_imul_imm(&b_, nir_u2u64(&b_, inst_id), 8));
+                                nir_store_var(&b_, csc_var, load_g_u64(&b_, entry_va), 1);
+                            }
+                            nir_pop_if(&b_, if_ctbl);
+                        }
+                        nir_pop_if(&b_, if_ext);
+
+                        nir_store_var(&b_, valid_var, nir_imm_bool(&b_, true), 1);
+                    }
+                    nir_pop_if(&b_, if_det);
+                }
+                nir_pop_if(&b_, if_mok);
+            }
+            nir_pop_if(&b_, if_act);
+        }
+        nir_pop_if(&b_, if_hdr);
+    }
+    nir_pop_if(&b_, if_va);
+
+    out.valid = nir_load_var(&b_, valid_var);
+    out.blas_bda = nir_load_var(&b_, blas_var);
+    out.child_sc_va = nir_load_var(&b_, csc_var);
+    out.options = nir_load_var(&b_, opts_var);
+    out.local_ro = nir_load_var(&b_, lro_var);
+    out.local_rd = nir_load_var(&b_, lrd_var);
+    for (unsigned c = 0u; c < 4u; ++c) {
+        out.otw_cols[c] = nir_load_var(&b_, otw_vars[c]);
+        out.wto_cols[c] = nir_load_var(&b_, wto_vars[c]);
+    }
+}
+
 } // namespace detail
 #endif // GM_AIR_HAS_MESA
 } // namespace gm::air

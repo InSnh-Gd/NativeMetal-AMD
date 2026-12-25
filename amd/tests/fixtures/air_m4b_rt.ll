@@ -56,7 +56,8 @@ declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } @air.interse
 declare { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, ptr addrspace(1) readonly, ptr, i64, i8, ptr, ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
 declare { i32, float, i32, i32, ptr addrspace(1), <2 x float>, i1 } @air.intersect.triangle_data.primitive_motion(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, float, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1) local_unnamed_addr
 declare { i32, float, i32, i32, ptr addrspace(1), i32, i32 } @air.intersect.instancing.primitive_motion(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, float, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
-declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, [4 x <3 x float>], [4 x <3 x float>] } @air.intersect.triangle_data.instancing.primitive_motion.instance_motion.world_space_data(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, float, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.intersect.instancing.triangle_data.world_space_data.primitive_motion.instance_motion(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, float, ptr addrspace(1) readonly, ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
+declare { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data.instance_motion(<3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, float, ptr addrspace(1) readonly, ptr, i64, i8, ptr, ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1) local_unnamed_addr
 declare ptr @air.allocate_intersection_query() local_unnamed_addr
 declare void @air.reset_intersection_query(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1) readonly, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1) local_unnamed_addr
 declare i1 @air.next_intersection_query(ptr) local_unnamed_addr
@@ -827,14 +828,32 @@ entry:
   %tptr = getelementptr inbounds float, ptr addrspace(1) %time_buf, i32 %tid
   %rtime = load float, ptr addrspace(1) %tptr, align 4
   %null_ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
-  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, [4 x <3 x float>], [4 x <3 x float>] } @air.intersect.triangle_data.instancing.primitive_motion.instance_motion.world_space_data(<3 x float> <float 2.0, float 1.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 20.0, ptr addrspace(1) readonly %scene, i32 255, float %rtime, ptr addrspace(1) readonly %null_ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
-  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, [4 x <3 x float>], [4 x <3 x float>] } %res, 0
-  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, [4 x <3 x float>], [4 x <3 x float>] } %res, 1
-  %otw3 = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, [4 x <3 x float>], [4 x <3 x float>] } %res, 9, 3
+  ; Matches macOS 26.7 metalfe trace_motion_both layout: fields 9..12 = world_to_object, fields 13..16 = object_to_world.
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float> } @air.intersect.instancing.triangle_data.world_space_data.primitive_motion.instance_motion(<3 x float> <float 2.0, float 1.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 20.0, ptr addrspace(1) readonly %scene, i32 255, float %rtime, ptr addrspace(1) readonly %null_ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float> } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float> } %res, 1
+  %otw3 = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float>, <3 x float> } %res, 16
   %tx = extractelement <3 x float> %otw3, i32 0
   %sum = fadd float %dist, %tx
   %is_tri = icmp eq i32 %ht, 1
   %out_v = select i1 %is_tri, float %sum, float -1.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %out_v, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
+define void @rt_air_intersect_motion_mlas2(ptr addrspace(1) %scene, ptr addrspace(1) readonly %time_buf, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %tptr = getelementptr inbounds float, ptr addrspace(1) %time_buf, i32 %tid
+  %rtime = load float, ptr addrspace(1) %tptr, align 4
+  %inst_ids = alloca [2 x i32], align 4
+  %user_ids = alloca [2 x i32], align 4
+  %null_ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } @air.intersect.multi_level_instancing.triangle_data.instance_motion(<3 x float> <float 14.0, float 42.0, float -5.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 20.0, ptr addrspace(1) readonly %scene, i32 255, float %rtime, ptr addrspace(1) readonly %null_ift, ptr null, i64 0, i8 2, ptr %inst_ids, ptr %user_ids, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i8, <2 x float>, i1 } %res, 1
+  %is_tri = icmp eq i32 %ht, 1
+  %out_v = select i1 %is_tri, float %dist, float -1.0
   %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
   store float %out_v, ptr addrspace(1) %out_ptr, align 4
   ret void
@@ -875,7 +894,7 @@ entry:
 
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290, !295, !296, !297, !298}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290, !295, !296, !297, !298, !294}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
 !air.intersection = !{!140, !150, !180, !300, !310, !320, !330, !340, !350}
@@ -995,6 +1014,7 @@ entry:
 !296 = !{ptr @rt_air_intersect_motion_prim, !11, !171, !16}
 !297 = !{ptr @rt_air_intersect_motion_aabb_ift, !11, !299, !16}
 !298 = !{ptr @rt_air_intersect_motion_world, !11, !171, !16}
+!294 = !{ptr @rt_air_intersect_motion_mlas2, !11, !171, !16}
 !299 = !{!52, !53, !304, !305, !306}
 !304 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}
 !305 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float*"}

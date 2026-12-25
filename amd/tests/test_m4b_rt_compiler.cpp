@@ -1758,7 +1758,8 @@ int main(int argc, char **argv) {
                         }
                     }
 
-                    /* @air.intersect.triangle_data.instancing.primitive_motion.instance_motion.world_space_data */
+                    /* @air.intersect.instancing.triangle_data.world_space_data.primitive_motion.instance_motion
+                     * ('RTMT' motion-instance TLAS traversal: PackedFloat4x3 + Component SLERP + child 'RTMG' + OTW field 16) */
                     const AirEntryPointMeta *ep_mworld = find_entry(*mod, "rt_air_intersect_motion_world");
                     check(ep_mworld != nullptr, (std::string(fam_tag) + ": rt_air_intersect_motion_world present").c_str());
                     if (ep_mworld) {
@@ -1766,8 +1767,35 @@ int main(int argc, char **argv) {
                         mopts.rt_enable_sidecar_curves_motion = true;
                         mopts.rt_sidecar_slot = 30u;
                         GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_mworld, mopts);
-                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr && mnout.meta.rt_uses_motion,
-                              (std::string(fam_tag) + ": air.intersect.*motion*world_space_data lowers cleanly")
+                        bool saw_rtmt = false, saw_rtmg = false, saw_fsin = false, saw_fcos = false;
+                        bool saw_off36 = false, saw_off52 = false;
+                        if (mnout.nir) {
+                            nir_foreach_function_impl (impl, mnout.nir) {
+                                nir_foreach_block (blk, impl) {
+                                    nir_foreach_instr (instr, blk) {
+                                        if (instr->type == nir_instr_type_load_const) {
+                                            auto *lc = nir_instr_as_load_const(instr);
+                                            if (lc->def.num_components == 1 && lc->def.bit_size == 32) {
+                                                if (lc->value[0].u32 == 0x52544D54u) saw_rtmt = true;
+                                                if (lc->value[0].u32 == kGmNativeRtMotionGeomMagic) saw_rtmg = true;
+                                            } else if (lc->def.num_components == 1 && lc->def.bit_size == 64) {
+                                                if (lc->value[0].u64 == 36ull) saw_off36 = true;
+                                                if (lc->value[0].u64 == 52ull) saw_off52 = true;
+                                            }
+                                        } else if (instr->type == nir_instr_type_alu) {
+                                            auto op = nir_instr_as_alu(instr)->op;
+                                            if (op == nir_op_fsin) saw_fsin = true;
+                                            if (op == nir_op_fcos) saw_fcos = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr &&
+                                  mnout.meta.rt_uses_motion && mnout.meta.ray_query_count == 2u &&
+                                  saw_rtmt && saw_rtmg && saw_fsin && saw_fcos &&
+                                  saw_off36 && saw_off52,
+                              (std::string(fam_tag) + ": RTMT motion TLAS lowers dual-RQ + Packed4x3(48B) + Component SLERP(64B) + nested RTMG")
                                   .c_str(),
                               mnout.error_detail);
                         if (mnout.nir) {
@@ -1775,11 +1803,40 @@ int main(int argc, char **argv) {
                             aopts.family = fam;
                             aopts.partial_threadgroups = true;
                             auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
-                            /* world_space_data object_to_world_transform loads instance OTW matrix @ offset:128..172 (col3.x @ 140) */
+                            /* world_space_data field 16 = object_to_world_transform[3] (fallback HW OTW @ offset:128..160 + RTMT override) */
                             check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray") &&
                                       (has_insn(r.disasm, "offset:128") || has_insn(r.disasm, "offset:140") ||
                                        has_insn(r.disasm, "offset:144") || has_insn(r.disasm, "offset:160")),
-                                  (std::string(fam_tag) + ": air.intersect.*motion*world_space_data compiles to GFX12 ACO with OTW load")
+                                  (std::string(fam_tag) + ": RTMT motion TLAS + world_space_data field 16 compiles cleanly to GFX12 ACO")
+                                      .c_str(),
+                                  r.error);
+                            ralloc_free(mnout.nir);
+                        }
+                    }
+
+                    /* Depth-2 Motion MLAS (@air.intersect.multi_level_instancing.triangle_data.instance_motion) */
+                    const AirEntryPointMeta *ep_mmlas2 = find_entry(*mod, "rt_air_intersect_motion_mlas2");
+                    check(ep_mmlas2 != nullptr, (std::string(fam_tag) + ": rt_air_intersect_motion_mlas2 present").c_str());
+                    if (ep_mmlas2) {
+                        GmAirLoweringOptions mopts;
+                        mopts.rt_enable_sidecar_curves_motion = true;
+                        mopts.rt_sidecar_slot = 30u;
+                        GmAirNirOutput mnout = lower_air_to_nir(copts, *mod, *ep_mmlas2, mopts);
+                        check(mnout.status == GM_AIR_OK && mnout.nir != nullptr &&
+                                  mnout.meta.rt_uses_motion && mnout.meta.rt_uses_multi_level &&
+                                  mnout.meta.ray_query_count == 2u,
+                              (std::string(fam_tag) + ": Depth-2 motion MLAS lowers with dual-RQ RTMT + MLAS")
+                                  .c_str(),
+                              mnout.error_detail);
+                        if (mnout.nir) {
+                            gm_aco_compute_compile_options aopts;
+                            aopts.family = fam;
+                            aopts.partial_threadgroups = true;
+                            aopts.rt_opts.allow_multi_level = true;
+                            aopts.rt_opts.max_mlas_levels = 2u;
+                            auto r = gm_mesa_compile_compute_nir_gfx12(mnout.nir, &rad_info, aopts);
+                            check(r.ok && has_insn(r.disasm, "image_bvh8_intersect_ray"),
+                                  (std::string(fam_tag) + ": Depth-2 motion MLAS compiles cleanly to GFX12 ACO")
                                       .c_str(),
                                   r.error);
                             ralloc_free(mnout.nir);

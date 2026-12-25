@@ -178,9 +178,18 @@ struct PointerRef {
     nir_variable *rq_motion_bary_var = nullptr;// Optional vec2 motion triangle barycentrics
     nir_variable *rq_motion_front_face_var = nullptr;// Optional i1 motion triangle front-facing (CW)
     nir_variable *rq_motion_is_tri_var = nullptr;// Optional i1 true when sidecar motion hit is a triangle
+    nir_variable *rq_rtmt_used_var = nullptr;  // Optional i1 true when committed hit came from 'RTMT' motion TLAS
+    nir_variable *rq_rtmt_htype_var = nullptr; // Optional u32 committed hit type from 'RTMT' child traversal
+    nir_variable *rq_rtmt_prim_id_var = nullptr;// Optional u32 committed primitive_id from 'RTMT' child traversal
+    nir_variable *rq_rtmt_geom_id_var = nullptr;// Optional u32 committed geometry_id from 'RTMT' child traversal
+    nir_variable *rq_rtmt_bary_var = nullptr;  // Optional vec2 committed barycentrics from 'RTMT' child traversal
+    nir_variable *rq_rtmt_ff_var = nullptr;    // Optional i1 committed CW front-face from 'RTMT' child traversal
+    nir_variable *rq_rtmt_otw_var[4] = {nullptr, nullptr, nullptr, nullptr}; // Optional 4xvec3 'RTMT' object_to_world
+    nir_variable *rq_rtmt_wto_var[4] = {nullptr, nullptr, nullptr, nullptr}; // Optional 4xvec3 'RTMT' world_to_object
     nir_variable *rq_winding_ccw_var = nullptr;// Optional i1 front-facing winding override (true = CCW)
     bool rq_has_sidecar_curve_param = false;   // True iff a sidecar curve intersection actually stored into rq_curve_param_var
     bool rq_has_sidecar_motion_hit = false;    // True iff a sidecar motion intersection stored motion hit attributes
+    bool rq_has_rtmt_override = false;         // True iff 'RTMT' motion-instance TLAS traversal is active on this RQ
     uint32_t rt_table_slot_count = 0;          // Runtime slot count for IFT/VFT indirect call bounds clamp
     bool rt_is_ift = false;                    // True for IFT dispatch, false for VFT dispatch
 };
@@ -1341,6 +1350,23 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
                                           nir_def *&out_bary,
                                           nir_def *&out_front_face,
                                           nir_def *&out_is_tri);
+    struct RtMotionTlasEvalResult {
+        nir_def *valid = nullptr;
+        nir_def *blas_bda = nullptr;
+        nir_def *child_sc_va = nullptr;
+        nir_def *options = nullptr;
+        nir_def *local_ro = nullptr;
+        nir_def *local_rd = nullptr;
+        nir_def *otw_cols[4] = {nullptr, nullptr, nullptr, nullptr};
+        nir_def *wto_cols[4] = {nullptr, nullptr, nullptr, nullptr};
+    };
+    void emit_rt_sidecar_motion_tlas_eval(nir_def *rtmt_va,
+                                          nir_def *inst_id,
+                                          nir_def *world_ro,
+                                          nir_def *world_rd,
+                                          nir_def *cull_mask,
+                                          nir_def *motion_time,
+                                          RtMotionTlasEvalResult &out);
     uint32_t rt_indirect_call_counter_ = 0;
 
     bool emit_stage_outputs(const AirVal &ret_val) {
