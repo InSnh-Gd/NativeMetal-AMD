@@ -761,9 +761,24 @@ entry:
   ret void
 }
 
+define void @rt_var_wg_curve(ptr addrspace(1) %scene, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
+entry:
+  %null_ift = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %res = call { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } @air.intersect.instancing.curve_data(<3 x float> <float 0.0, float 0.0, float -3.0>, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0009765625, float 100.0, ptr addrspace(1) readonly %scene, i32 255, ptr addrspace(1) readonly %null_ift, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %ht = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 0
+  %dist = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 1
+  %u = extractvalue { i32, float, i32, i32, ptr addrspace(1), i32, i32, float } %res, 7
+  %is_curve = icmp eq i32 %ht, 3
+  %sum = fadd float %dist, %u
+  %out_v = select i1 %is_curve, float %sum, float -1.0
+  %out_ptr = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %out_v, ptr addrspace(1) %out_ptr, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !120, !130, !160, !170, !190, !200, !210, !215, !220, !230, !240, !250, !255, !260, !270, !280, !290, !295}
 !air.vertex = !{!100}
 !air.fragment = !{!90, !110}
 !air.intersection = !{!140, !150, !180, !300, !310, !320, !330, !340}
@@ -878,6 +893,8 @@ entry:
 !270 = !{ptr @rt_air_intersect_ift_aabb, !11, !51, !16}
 !280 = !{ptr @rt_air_intersect_curve_null, !11, !12, !16}
 !290 = !{ptr @rt_air_intersect_curve_ift, !11, !51, !16}
+; No air.reqd_workgroup_size -> workgroup_size_variable=true (real Metal compute default)
+!295 = !{ptr @rt_var_wg_curve, !11, !12}
 !300 = !{ptr @ift_aabb_packed_sphere, !301, !142, !143}
 !301 = !{!302, !303}
 !302 = !{!"air.accept_intersection", !"air.arg_type_name", !"bool"}

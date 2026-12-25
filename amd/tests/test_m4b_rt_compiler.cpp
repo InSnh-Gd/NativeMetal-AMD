@@ -268,6 +268,7 @@ int main(int argc, char **argv) {
     const AirEntryPointMeta *ep_air_ift_aabb = find_entry(*mod, "rt_air_intersect_ift_aabb");
     const AirEntryPointMeta *ep_air_curve_null = find_entry(*mod, "rt_air_intersect_curve_null");
     const AirEntryPointMeta *ep_air_curve_ift = find_entry(*mod, "rt_air_intersect_curve_ift");
+    const AirEntryPointMeta *ep_var_wg_curve = find_entry(*mod, "rt_var_wg_curve");
 
     check(ep_tri && ep_tri->uses_rt, "metadata: rt_triangle_query uses_rt");
     check(ep_bbox && ep_bbox->uses_rt && ep_bbox->rt_uses_bounding_box,
@@ -1155,6 +1156,46 @@ int main(int argc, char **argv) {
                                   .c_str(),
                               r.error);
                         ralloc_free(cinout.nir);
+                    }
+                }
+
+                /* 6e-v. Variable-workgroup compute shader (workgroup_size_variable=true, no reqd_workgroup_size):
+                 * MUST NEVER select HW_LDS or SW_LDS (would collapse raw_wg->32 and stomp LDS across waves);
+                 * must use per-lane scratch stack and reject explicit GM_GFX12_RT_STACK_HW_LDS. */
+                if (ep_var_wg_curve) {
+                    GmAirLoweringOptions vopts;
+                    vopts.rt_enable_sidecar_curves_motion = true;
+                    vopts.rt_sidecar_slot = 5u;
+                    GmAirNirOutput vnout = lower_air_to_nir(copts, *mod, *ep_var_wg_curve, vopts);
+                    check(vnout.status == GM_AIR_OK && vnout.nir != nullptr &&
+                              vnout.nir->info.workgroup_size_variable,
+                          (std::string(fam_tag) + ": variable-WG curve shader preserves workgroup_size_variable=true")
+                              .c_str(),
+                          vnout.error_detail);
+                    if (vnout.nir) {
+                        gm_aco_compute_compile_options aopts;
+                        aopts.family = fam;
+                        auto r = gm_mesa_compile_compute_nir_gfx12(vnout.nir, &rad_info, aopts);
+                        check(r.ok && r.rt.used_scratch_stack && !r.rt.used_hw_lds_stack &&
+                                  r.rt.stack_lds_bytes == 0u &&
+                                  has_insn(r.disasm, "image_bvh8_intersect_ray") &&
+                                  !has_insn(r.disasm, "ds_bvh_stack"),
+                              (std::string(fam_tag) + ": variable-WG curve shader compiles to per-lane scratch stack (zero ds_bvh_stack)")
+                                  .c_str(),
+                              r.error);
+                        ralloc_free(vnout.nir);
+                    }
+
+                    GmAirNirOutput vnout_bad = lower_air_to_nir(copts, *mod, *ep_var_wg_curve, vopts);
+                    if (vnout_bad.nir) {
+                        gm_gfx12_rt_lower_options bad_ropts;
+                        bad_ropts.stack_mode = GM_GFX12_RT_STACK_HW_LDS;
+                        gm_gfx12_rt_lower_result bad_rres;
+                        check(!gm_mesa_lower_ray_queries_gfx12(vnout_bad.nir, &rad_info, bad_ropts, &bad_rres) &&
+                                  !bad_rres.ok,
+                              (std::string(fam_tag) + ": fail-closed reject explicit HW_LDS stack on variable-WG RT shader")
+                                  .c_str());
+                        ralloc_free(vnout_bad.nir);
                     }
                 }
             }

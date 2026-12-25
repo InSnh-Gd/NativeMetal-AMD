@@ -1092,11 +1092,19 @@ gm_mesa_lower_ray_queries_gfx12(nir_shader *nir,
        opts.stack_mode == GM_GFX12_RT_STACK_SW_MLAS;
    const uint32_t mlas_levels = allow_mlas ? std::max(2u, opts.max_mlas_levels) : 1u;
 
+   const bool known_wg =
+       !nir->info.workgroup_size_variable && nir->info.workgroup_size[0] > 0u &&
+       nir->info.workgroup_size[1] > 0u && nir->info.workgroup_size[2] > 0u;
    const uint32_t raw_wg =
-       std::max(1u, static_cast<uint32_t>(nir->info.workgroup_size[0]) *
-                        std::max(1u, static_cast<uint32_t>(nir->info.workgroup_size[1])) *
-                        std::max(1u, static_cast<uint32_t>(nir->info.workgroup_size[2])));
+       known_wg ? (static_cast<uint32_t>(nir->info.workgroup_size[0]) *
+                   static_cast<uint32_t>(nir->info.workgroup_size[1]) *
+                   static_cast<uint32_t>(nir->info.workgroup_size[2]))
+                : 1u;
    const uint32_t rq_count = static_cast<uint32_t>(rq_vars.size());
+
+   if (opts.stack_mode == GM_GFX12_RT_STACK_HW_LDS && !known_wg) {
+      return fail("explicit HW LDS stack requires known compile-time workgroup_size");
+   }
 
    std::unordered_map<nir_variable *, LoweredRqInfo> rq_map;
    for (nir_variable *ov : rq_vars) {
@@ -1105,7 +1113,8 @@ gm_mesa_lower_ray_queries_gfx12(nir_shader *nir,
       li.wg_size = raw_wg;
 
       const bool want_hw_stack =
-          !allow_mlas && (opts.stack_mode != GM_GFX12_RT_STACK_SW_MLAS) && !opts.force_scratch_stack;
+          known_wg && !allow_mlas && (opts.stack_mode != GM_GFX12_RT_STACK_SW_MLAS) &&
+          !opts.force_scratch_stack;
       const uint32_t hw_entries = opts.hw_stack_entries
                                       ? std::min(opts.hw_stack_entries, kGfx12HwStackEntriesSingle)
                                       : (rq_count == 1u ? kGfx12HwStackEntriesSingle
@@ -1141,7 +1150,7 @@ gm_mesa_lower_ray_queries_gfx12(nir_shader *nir,
          li.use_bvh_stack_rtn = false;
          res.used_sw_mlas_stack = true;
          const bool try_sw_lds =
-             opts.use_sw_lds_stack_when_fitting && !opts.force_scratch_stack &&
+             known_wg && opts.use_sw_lds_stack_when_fitting && !opts.force_scratch_stack &&
              nir->info.stage == MESA_SHADER_COMPUTE && (lds_offset + lds_bytes <= kGfx12MaxLdsBytes);
          if (try_sw_lds) {
             li.shared_stack = true;
