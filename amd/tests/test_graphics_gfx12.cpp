@@ -1656,6 +1656,50 @@ test_link_opt_varyings_and_nggc(const struct radeon_info &rad,
 }
 
 bool
+test_bool_vector_scalarization_gfx(const struct radeon_info &rad,
+                                   const nir_shader_compiler_options &nir_opts)
+{
+   nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "bvec_gfx_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *c0 = nir_ine_imm(&vb, vid, 0);
+   nir_def *u2 = nir_undef(&vb, 2, 1);
+   nir_def *bv = nir_vec2(&vb, c0, nir_channel(&vb, u2, 1));
+   nir_def *fx = nir_u2f32(&vb, nir_b2i32(&vb, nir_channel(&vb, bv, 1)));
+   emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                  0, VARYING_SLOT_POS);
+   emit_store_out(vb, fx, 1, VARYING_SLOT_VAR0);
+   vb.shader->num_outputs = 2;
+
+   nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "bvec_gfx_fs");
+   nir_def *v0 = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 1, INTERP_MODE_SMOOTH);
+   nir_def *fc = nir_fgt_imm(&fb, v0, 0.5f);
+   nir_def *fu4 = nir_undef(&fb, 4, 1);
+   nir_const_value cv[4] = {};
+   cv[0].b = true;
+   cv[1].b = false;
+   cv[2].b = true;
+   cv[3].b = false;
+   nir_def *bc4 = nir_build_imm(&fb, 4, 1, cv);
+   nir_def *sel = nir_bcsel(&fb, fc, nir_vec4(&fb, fc, nir_channel(&fb, fu4, 1),
+                                              nir_channel(&fb, fu4, 2), fc),
+                            bc4);
+   nir_def *out_r = nir_b2f32(&fb, nir_ior(&fb, nir_channel(&fb, sel, 1), nir_channel(&fb, sel, 2)));
+   emit_store_out(fb, nir_vec4(&fb, out_r, v0, nir_imm_float(&fb, 0.0f), nir_imm_float(&fb, 1.0f)),
+                  0, FRAG_RESULT_DATA0);
+   fb.shader->num_outputs = 1;
+
+   GmGfxCompileOptions opts;
+   opts.family = rad.family;
+   opts.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+   GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+   ralloc_free(vb.shader);
+   ralloc_free(fb.shader);
+   GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok,
+            ("bvec graphics pipeline failed: " + pipe.error).c_str());
+   return true;
+}
+
+bool
 run_suite_for_family(enum radeon_family family, const char *name, const fs::path &metallib_dir)
 {
    struct radeon_info rad = {};
@@ -1727,6 +1771,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_link_opt_varyings_and_nggc(rad, nir_opts))
       return false;
    std::printf("  [PASS] link_opt_varyings_and_nggc (dead+const pruning, kill-switch, opt-in NGGC)\n");
+   ++g_pass;
+
+   if (!test_bool_vector_scalarization_gfx(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] bool_vector_scalarization_gfx (VS+FS bvec2/bvec4 undef/const/select)\n");
    ++g_pass;
 
    if (!metallib_dir.empty() && fs::exists(metallib_dir)) {

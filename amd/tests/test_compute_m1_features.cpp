@@ -1599,6 +1599,82 @@ test_air_icb_render_commands(const struct radeon_info &rad_info,
    return 0;
 }
 
+int
+test_bool_vector_scalarization_pre_aco(const struct radeon_info &rad_info,
+                                       const nir_shader_compiler_options &nir_opts,
+                                       const char *family_name)
+{
+   /* Regression test for 1-bit boolean vector (bvec2/3/4) scalarization before ACO isel:
+    * uniform + divergent undef, phi/if, load_const, vecN+scalar ALU, and select/swizzle
+    * must never reach aco::get_alu_src / extract_8_16_bit_sgpr_element (SIGFPE 32/0). */
+   for (int wave32 = 0; wave32 < 2; ++wave32) {
+      for (int divergent = 0; divergent < 2; ++divergent) {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                        "bvec_scalarize_pre_aco");
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x10000), .align_mul = 8);
+         nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *addr = divergent ? nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)))
+                                   : base;
+         nir_def *u0 = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         nir_def *u1 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+         nir_def *c0 = nir_ine_imm(&b, u0, 0);
+         nir_def *c1 = nir_ine_imm(&b, u1, 0);
+
+         /* 1. Multi-component 1-bit undef swizzles (bvec2/bvec3/bvec4). */
+         nir_def *u2 = nir_undef(&b, 2, 1);
+         nir_def *u3 = nir_undef(&b, 3, 1);
+         nir_def *u4 = nir_undef(&b, 4, 1);
+         nir_def *from_undef = nir_ior(&b, nir_channel(&b, u2, 1),
+                                       nir_iand(&b, nir_channel(&b, u3, 2), nir_channel(&b, u4, 3)));
+
+         /* 2. Multi-component 1-bit load_const + swizzle + bcsel. */
+         nir_const_value cv[4] = {};
+         cv[0].b = true;
+         cv[1].b = false;
+         cv[2].b = true;
+         cv[3].b = true;
+         nir_def *bc4 = nir_build_imm(&b, 4, 1, cv);
+         nir_def *bv_vec = nir_vec4(&b, c0, c1, from_undef, nir_channel(&b, bc4, 2));
+         nir_def *bv_sel = nir_bcsel(&b, c0, bv_vec, bc4);
+
+         /* 3. Multi-component 1-bit phi across if/else (tests phi->bcsel under nir_opt_if). */
+         nir_variable *pvar =
+             nir_local_variable_create(b.impl, glsl_vector_type(GLSL_TYPE_BOOL, 4), "bphi");
+         nir_push_if(&b, c1);
+         nir_store_var(&b, pvar, bv_sel, 0xF);
+         nir_push_else(&b, nullptr);
+         nir_store_var(&b, pvar, nir_vec4(&b, c1, nir_inot(&b, c0), nir_channel(&b, u4, 1), c0), 0xF);
+         nir_pop_if(&b, nullptr);
+         nir_def *pvec = nir_load_var(&b, pvar);
+
+         nir_def *sum = nir_iadd(&b, nir_b2i32(&b, nir_channel(&b, pvec, 0)),
+                                 nir_b2i32(&b, nir_channel(&b, pvec, 1)));
+         sum = nir_iadd(&b, sum, nir_b2i32(&b, nir_channel(&b, pvec, 2)));
+         sum = nir_iadd(&b, sum, nir_b2i32(&b, nir_channel(&b, pvec, 3)));
+         sum = nir_iadd(&b, sum, nir_b2i32(&b, c0));
+         nir_store_global(&b, sum, nir_iadd_imm(&b, addr, 16), .write_mask = 1, .align_mul = 4);
+
+         gm_aco_compute_compile_options copts;
+         copts.family = rad_info.family;
+         copts.requires_simdgroup_32 = (wave32 != 0);
+         GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+         ralloc_free(b.shader);
+         if (!res.ok || res.code.empty()) {
+            std::fprintf(stderr, "FAIL: %s bvec pre-ACO (wave32=%d div=%d): %s\n",
+                         family_name, wave32, divergent, res.error.c_str());
+            return 1;
+         }
+      }
+   }
+   std::printf("PASS [%s bvec2/3/4 pre-ACO scalarization (wave64+wave32, uniform+divergent)]\n",
+               family_name);
+   return 0;
+}
+
 } // namespace
 
 int
@@ -1646,6 +1722,8 @@ main(int argc, char **argv)
       if (test_tier2_and_textures(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_meta_shaders(t.family, t.name) != 0)
+         return 1;
+      if (test_bool_vector_scalarization_pre_aco(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 

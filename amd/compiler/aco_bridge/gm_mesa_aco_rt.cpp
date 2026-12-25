@@ -1907,6 +1907,7 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_lower_phis_to_scalar, ac_nir_lower_phis_to_scalar_cb, nullptr);
    NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
@@ -1939,11 +1940,7 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
       NIR_PASS(progress, nir, nir_lower_pack);
    }
 
-   NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
-   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_dce);
-   NIR_PASS(_, nir, nir_opt_cse);
+   gm_mesa_scalarize_bool_vectors_pre_aco(nir);
 
    nir_shader_gather_info(nir, entry_impl);
    nir_divergence_analysis(nir);

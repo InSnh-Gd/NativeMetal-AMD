@@ -99,6 +99,14 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 if (zv.is_ptr) zv.ptr.is_null_or_dead_const = true;
                 return zv;
             }
+            auto make_safe_undef = [&](uint32_t unc, uint32_t ubs) -> nir_def * {
+                if (ubs == 1u && unc > 1u && unc <= NIR_MAX_VEC_COMPONENTS) {
+                    nir_def *cs[NIR_MAX_VEC_COMPONENTS];
+                    for (uint32_t ci = 0; ci < unc; ++ci) cs[ci] = nir_undef(&b_, 1, 1);
+                    return nir_vec(&b_, cs, unc);
+                }
+                return nir_undef(&b_, unc, ubs);
+            };
             if (is_wide_vector_type(c.type_id)) {
                 const AirType &wt = cur_mod_->types[c.type_id];
                 uint32_t enc = 1, ebs = 32;
@@ -109,7 +117,7 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 for (size_t i = 0; i < static_cast<size_t>(wt.count); ++i) {
                     AirVal ev;
                     ev.type_id = wt.elem_type;
-                    ev.ssa = nir_undef(&b_, enc, ebs);
+                    ev.ssa = make_safe_undef(enc, ebs);
                     av.agg.push_back(std::move(ev));
                 }
                 return av;
@@ -117,7 +125,7 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
             uint32_t nc = 1, bs = 32;
             bool fp = false;
             get_vec_info(c.type_id, nc, bs, fp);
-            av.ssa = nir_undef(&b_, nc, bs);
+            av.ssa = make_safe_undef(nc, bs);
             return av;
         }
         if (c.kind == ValueKind::ConstInt) {

@@ -249,6 +249,13 @@ unsigned gm_mesa_choose_compute_wave_size(nir_shader *nir,
  */
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
 
+/*
+ * Scalarize all remaining 1-bit boolean vectors (phis, undefs, load_consts, ALUs)
+ * and fold vecN swizzles away before ACO instruction selection so ACO's
+ * get_alu_src() / extract_8_16_bit_sgpr_element() never sees bit_size==1 vectors.
+ */
+void gm_mesa_scalarize_bool_vectors_pre_aco(nir_shader *nir);
+
 /* Default-ON optimization toggle: returns false if pos_env=="0" or neg_env=="1". */
 inline bool gm_mesa_opt_env_enabled(const char *pos_env, const char *neg_env = nullptr) {
    if (pos_env) {

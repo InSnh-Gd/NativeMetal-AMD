@@ -984,6 +984,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    }
 
    if (gm_mesa_opt_env_enabled("GARNET_LATE_SMEM_FLAG", "GARNET_NO_LATE_SMEM_FLAG")) {
+      NIR_PASS(_, nir, nir_lower_phis_to_scalar, ac_nir_lower_phis_to_scalar_cb, nullptr);
       NIR_PASS(_, nir, nir_opt_dead_cf);
       NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
       NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -992,11 +993,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
-   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-   NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_dce);
-   NIR_PASS(_, nir, nir_opt_cse);
+   /* Scalarize any remaining 1-bit boolean vectors (phis/undefs/load_consts/bcsels from
+    * late algebraic or nir_opt_if) before ACO isel; never run vec4 nir_move_vec_src_uses_to_dest. */
+   gm_mesa_scalarize_bool_vectors_pre_aco(nir);
 
    if (gm_mesa_opt_env_enabled("GARNET_OPT_SINK", "GARNET_NO_OPT_SINK")) {
       nir_move_options sink_opts = static_cast<nir_move_options>(

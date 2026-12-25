@@ -545,3 +545,52 @@ gm_mesa_lower_dynamic_workgroup_size(nir_shader *nir,
    }
    return true;
 }
+
+static bool
+scalarize_1bit_undefs(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_undef)
+               continue;
+            nir_undef_instr *u = nir_instr_as_undef(instr);
+            if (u->def.bit_size != 1u || u->def.num_components <= 1u)
+               continue;
+            b.cursor = nir_after_instr(instr);
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < u->def.num_components; ++c)
+               comps[c] = nir_undef(&b, 1, 1);
+            nir_def *vec = nir_vec(&b, comps, u->def.num_components);
+            nir_def_rewrite_uses(&u->def, vec);
+            nir_instr_remove(instr);
+            impl_progress = true;
+         }
+      }
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+      progress |= impl_progress;
+   }
+   return progress;
+}
+
+void
+gm_mesa_scalarize_bool_vectors_pre_aco(nir_shader *nir)
+{
+   if (!nir)
+      return;
+   for (int iter = 0; iter < 4; ++iter) {
+      bool p = false;
+      NIR_PASS(p, nir, nir_lower_phis_to_scalar, ac_nir_lower_phis_to_scalar_cb, nullptr);
+      NIR_PASS(p, nir, scalarize_1bit_undefs);
+      NIR_PASS(p, nir, nir_lower_load_const_to_scalar);
+      NIR_PASS(p, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+      if (!p)
+         break;
+   }
+}
