@@ -348,14 +348,91 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
       spi_col |= (nib << (i * 4u));
       if (fmts[i] == GM_COLOR_FMT_RGBA8_UINT || fmts[i] == GM_COLOR_FMT_RGBA8_SINT)
          out_is_int8 |= static_cast<uint8_t>(1u << i);
+      if (fmts[i] == GM_COLOR_FMT_RGB10A2_UINT)
+         out_is_int10 |= static_cast<uint8_t>(1u << i);
    }
-   if (dual_src_blend) {
+   const bool writes_col0 =
+       (outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DATA0) | BITFIELD64_BIT(FRAG_RESULT_COLOR))) != 0;
+   const bool writes_dual1 = (outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND)) != 0;
+   if (dual_src_blend && (writes_col0 || writes_dual1)) {
       uint32_t c0 = spi_col & 0xFu;
       if (c0 == V_028654_SPI_SHADER_ZERO)
          c0 = V_028654_SPI_SHADER_FP16_ABGR;
       spi_col = (spi_col & ~0xFFu) | c0 | (c0 << 4u);
    }
    return spi_col;
+}
+
+void
+refresh_fs_outputs_after_ps_early(const nir_shader *fs_nir,
+                                  const GmGfxCompileOptions &opts,
+                                  GmGfxIoLinkInfo &io_link,
+                                  uint8_t &out_is_int8,
+                                  uint8_t &out_is_int10)
+{
+   const uint64_t ow = fs_nir->info.outputs_written;
+   const bool writes_col0 =
+       (ow & (BITFIELD64_BIT(FRAG_RESULT_DATA0) | BITFIELD64_BIT(FRAG_RESULT_COLOR))) != 0;
+   const bool writes_dual1 = (ow & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND)) != 0;
+
+   io_link.fs_uses_discard = fs_nir->info.fs.uses_discard;
+   io_link.fs_writes_depth = (ow & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0;
+   io_link.fs_writes_stencil = (ow & BITFIELD64_BIT(FRAG_RESULT_STENCIL)) != 0;
+   io_link.fs_writes_sample_mask = (ow & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
+   io_link.fs_early_z = fs_nir->info.fs.early_fragment_tests;
+   io_link.fs_writes_memory = fs_nir->info.writes_memory;
+   io_link.fs_dual_src_blend = (opts.dual_src_blend && writes_col0) || writes_dual1;
+   io_link.fs_alpha_to_coverage = opts.alpha_to_coverage;
+
+   io_link.spi_shader_col_format =
+       build_color_format_masks(opts.color_formats, ow, io_link.fs_dual_src_blend,
+                                io_link.fs_alpha_to_coverage, out_is_int8, out_is_int10);
+   io_link.cb_shader_mask = ac_get_cb_shader_mask(io_link.spi_shader_col_format);
+
+   const bool mrtz_alpha =
+       io_link.fs_alpha_to_coverage &&
+       (io_link.fs_writes_depth || io_link.fs_writes_stencil || io_link.fs_writes_sample_mask);
+   io_link.spi_shader_z_format = ac_get_spi_shader_z_format(
+       io_link.fs_writes_depth, io_link.fs_writes_stencil, io_link.fs_writes_sample_mask,
+       mrtz_alpha);
+
+   uint32_t z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
+   uint32_t cons_z = V_02806C_EXPORT_ANY_Z;
+   if (io_link.fs_writes_depth) {
+      if (fs_nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_GREATER) {
+         cons_z = V_02806C_EXPORT_GREATER_THAN_Z;
+         z_order = V_02806C_EARLY_Z_THEN_RE_Z;
+      } else if (fs_nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_LESS) {
+         cons_z = V_02806C_EXPORT_LESS_THAN_Z;
+         z_order = V_02806C_EARLY_Z_THEN_RE_Z;
+      } else {
+         cons_z = V_02806C_EXPORT_ANY_Z;
+         z_order = V_02806C_LATE_Z;
+      }
+   }
+   if (io_link.fs_writes_memory)
+      z_order = V_02806C_LATE_Z;
+   if (io_link.fs_early_z)
+      z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
+
+   uint32_t db_ctrl = 0;
+   db_ctrl |= S_02806C_Z_EXPORT_ENABLE(io_link.fs_writes_depth ? 1u : 0u);
+   db_ctrl |= S_02806C_STENCIL_TEST_VAL_EXPORT_ENABLE(io_link.fs_writes_stencil ? 1u : 0u);
+   db_ctrl |= S_02806C_MASK_EXPORT_ENABLE(io_link.fs_writes_sample_mask ? 1u : 0u);
+   db_ctrl |= S_02806C_KILL_ENABLE(io_link.fs_uses_discard ? 1u : 0u);
+   db_ctrl |= S_02806C_Z_ORDER(z_order);
+   db_ctrl |= S_02806C_DEPTH_BEFORE_SHADER(io_link.fs_early_z ? 1u : 0u);
+   db_ctrl |= S_02806C_CONSERVATIVE_Z_EXPORT(cons_z);
+   db_ctrl |= S_02806C_ALPHA_TO_MASK_DISABLE(io_link.fs_alpha_to_coverage ? 0u : 1u);
+   db_ctrl |= S_02806C_EXEC_ON_HIER_FAIL(io_link.fs_writes_memory ? 1u : 0u);
+   db_ctrl |= S_02806C_EXEC_ON_NOOP(io_link.fs_writes_memory ? 1u : 0u);
+   if (io_link.fs_ordered) {
+      db_ctrl |= S_02806C_PRIMITIVE_ORDERED_PIXEL_SHADER(1u) |
+                 S_02806C_OVERRIDE_INTRINSIC_RATE_ENABLE(1u) |
+                 S_02806C_OVERRIDE_INTRINSIC_RATE(
+                     io_link.fs_ordered_per_sample ? util_logbase2(opts.raster_sample_count) : 0u);
+   }
+   io_link.db_shader_control = db_ctrl;
 }
 
 
@@ -386,6 +463,7 @@ gm_gfx12_spi_col_format_for(GmColorAttachmentFormat fmt, bool alpha_to_coverage_
       return alpha_to_coverage_rt0 ? V_028654_SPI_SHADER_32_ABGR : V_028654_SPI_SHADER_32_GR;
    case GM_COLOR_FMT_RGBA8_UINT:
    case GM_COLOR_FMT_RGBA16_UINT:
+   case GM_COLOR_FMT_RGB10A2_UINT:
       return V_028654_SPI_SHADER_UINT16_ABGR;
    case GM_COLOR_FMT_RGBA8_SINT:
    case GM_COLOR_FMT_RGBA16_SINT:
@@ -635,59 +713,7 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       }
 
       uint8_t int8_mask = 0, int10_mask = 0;
-      out_link->spi_shader_col_format =
-          build_color_format_masks(opts.color_formats, fs_nir->info.outputs_written,
-                                   out_link->fs_dual_src_blend,
-                                   out_link->fs_alpha_to_coverage, int8_mask, int10_mask);
-      out_link->cb_shader_mask = ac_get_cb_shader_mask(out_link->spi_shader_col_format);
-
-      const bool mrtz_alpha =
-          out_link->fs_alpha_to_coverage &&
-          (out_link->fs_writes_depth || out_link->fs_writes_stencil || out_link->fs_writes_sample_mask);
-      out_link->spi_shader_z_format = ac_get_spi_shader_z_format(
-          out_link->fs_writes_depth, out_link->fs_writes_stencil, out_link->fs_writes_sample_mask,
-          mrtz_alpha);
-
-      /* GFX12 DB_SHADER_CONTROL (R_02806C_DB_SHADER_CONTROL) */
-      uint32_t z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
-      uint32_t cons_z = V_02806C_EXPORT_ANY_Z;
-      if (out_link->fs_writes_depth) {
-         if (fs_nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_GREATER) {
-            cons_z = V_02806C_EXPORT_GREATER_THAN_Z;
-            z_order = V_02806C_EARLY_Z_THEN_RE_Z;
-         } else if (fs_nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_LESS) {
-            cons_z = V_02806C_EXPORT_LESS_THAN_Z;
-            z_order = V_02806C_EARLY_Z_THEN_RE_Z;
-         } else {
-            cons_z = V_02806C_EXPORT_ANY_Z;
-            z_order = V_02806C_LATE_Z;
-         }
-      }
-      /* Memory writes must only happen for fragments that pass the depth test's late position. */
-      if (out_link->fs_writes_memory)
-         z_order = V_02806C_LATE_Z;
-      if (out_link->fs_early_z) {
-         z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
-      }
-
-      uint32_t db_ctrl = 0;
-      db_ctrl |= S_02806C_Z_EXPORT_ENABLE(out_link->fs_writes_depth ? 1u : 0u);
-      db_ctrl |= S_02806C_STENCIL_TEST_VAL_EXPORT_ENABLE(out_link->fs_writes_stencil ? 1u : 0u);
-      db_ctrl |= S_02806C_MASK_EXPORT_ENABLE(out_link->fs_writes_sample_mask ? 1u : 0u);
-      db_ctrl |= S_02806C_KILL_ENABLE(out_link->fs_uses_discard ? 1u : 0u);
-      db_ctrl |= S_02806C_Z_ORDER(z_order);
-      db_ctrl |= S_02806C_DEPTH_BEFORE_SHADER(out_link->fs_early_z ? 1u : 0u);
-      db_ctrl |= S_02806C_CONSERVATIVE_Z_EXPORT(cons_z);
-      db_ctrl |= S_02806C_ALPHA_TO_MASK_DISABLE(out_link->fs_alpha_to_coverage ? 0u : 1u);
-      db_ctrl |= S_02806C_EXEC_ON_HIER_FAIL(out_link->fs_writes_memory ? 1u : 0u);
-      db_ctrl |= S_02806C_EXEC_ON_NOOP(out_link->fs_writes_memory ? 1u : 0u);
-      if (out_link->fs_ordered) {
-         db_ctrl |= S_02806C_PRIMITIVE_ORDERED_PIXEL_SHADER(1u) |
-                    S_02806C_OVERRIDE_INTRINSIC_RATE_ENABLE(1u) |
-                    S_02806C_OVERRIDE_INTRINSIC_RATE(
-                        out_link->fs_ordered_per_sample ? util_logbase2(opts.raster_sample_count) : 0u);
-      }
-      out_link->db_shader_control = db_ctrl;
+      refresh_fs_outputs_after_ps_early(fs_nir, opts, *out_link, int8_mask, int10_mask);
    }
 
    out_link->num_ps_inputs = num_ps_inputs;

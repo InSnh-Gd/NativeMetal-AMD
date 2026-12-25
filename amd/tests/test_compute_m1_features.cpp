@@ -1675,6 +1675,56 @@ test_bool_vector_scalarization_pre_aco(const struct radeon_info &rad_info,
    return 0;
 }
 
+int
+test_subgroup_bool_and_dyn_quad_broadcast(const struct radeon_info &rad_info,
+                                          const nir_shader_compiler_options &nir_opts,
+                                          const char *family_name)
+{
+   /* Regression test for RADV-parity nir_lower_subgroups_options:
+    * 1. Dynamic quad_broadcast lane index (SIGSEGV NULL deref without lower_quad_broadcast_dynamic).
+    * 2. 1-bit bool shuffle/read_invocation/reduce (ACO assert / 0-byte VGPR UB without
+    *    lower_boolean_shuffle + lower_boolean_reduce). */
+   for (int wave32 = 0; wave32 < 2; ++wave32) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                     "subgroup_bool_dyn_quad");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_global(&b, 1, 64, nir_imm_int64(&b, 0x20000), .align_mul = 8);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2)));
+      nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *dyn_lane = nir_iand_imm(&b, val, 3);
+      nir_def *cond = nir_ine_imm(&b, val, 0);
+
+      nir_def *qb = nir_quad_broadcast(&b, val, dyn_lane);
+      nir_def *bshuf = nir_shuffle(&b, cond, nir_iand_imm(&b, val, 31));
+      nir_def *bbcast = nir_read_invocation(&b, cond, dyn_lane);
+      nir_def *band = nir_reduce(&b, cond, .reduction_op = nir_op_iand);
+      nir_def *bor = nir_reduce(&b, cond, .reduction_op = nir_op_ior);
+      nir_def *bxor = nir_reduce(&b, cond, .reduction_op = nir_op_ixor);
+
+      nir_def *bcomb = nir_ior(&b, nir_iand(&b, bshuf, bbcast), nir_ixor(&b, band, nir_ior(&b, bor, bxor)));
+      nir_def *out_v = nir_iadd(&b, qb, nir_b2i32(&b, bcomb));
+      nir_store_global(&b, out_v, nir_iadd_imm(&b, addr, 1024), .write_mask = 1, .align_mul = 4);
+
+      gm_aco_compute_compile_options copts;
+      copts.family = rad_info.family;
+      copts.requires_simdgroup_32 = (wave32 != 0);
+      GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+      ralloc_free(b.shader);
+      if (!res.ok || res.code.empty()) {
+         std::fprintf(stderr, "FAIL: %s subgroup bool/dyn-quad (wave32=%d): %s\n",
+                      family_name, wave32, res.error.c_str());
+         return 1;
+      }
+   }
+   std::printf("PASS [%s subgroup 1-bit bool shuffle/reduce + dynamic quad_broadcast (wave64+wave32)]\n",
+               family_name);
+   return 0;
+}
+
 } // namespace
 
 int
@@ -1724,6 +1774,8 @@ main(int argc, char **argv)
       if (test_meta_shaders(t.family, t.name) != 0)
          return 1;
       if (test_bool_vector_scalarization_pre_aco(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_subgroup_bool_and_dyn_quad_broadcast(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 

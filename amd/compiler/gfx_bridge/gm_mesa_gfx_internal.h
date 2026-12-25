@@ -96,6 +96,13 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
                          uint8_t &out_is_int10);
 
 void
+refresh_fs_outputs_after_ps_early(const nir_shader *fs_nir,
+                                  const GmGfxCompileOptions &opts,
+                                  GmGfxIoLinkInfo &io_link,
+                                  uint8_t &out_is_int8,
+                                  uint8_t &out_is_int10);
+
+void
 lower_gfx_stage_table_descriptors(nir_shader *nir,
                                   const struct ac_shader_args *args,
                                   struct ac_arg stage_table_va_arg,

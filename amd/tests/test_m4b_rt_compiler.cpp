@@ -2106,6 +2106,42 @@ int main(int argc, char **argv) {
                 ralloc_free(callee);
             }
 
+            /* 8a-ii. Standalone RT callee with i8/i16 ALU, fpow (algebraic_late),
+             *        1-bit bool subgroup ops, and dynamic quad_broadcast. */
+            {
+                const std::vector<gm_rt_param_spec> payload = {{1u, 32u, false}};
+                nir_shader *callee = gm_mesa_create_rt_table_callee_nir(
+                    &nir_opts, "rt_callee_full_passes", false, payload, 1u, 32u);
+                check(callee != nullptr, (std::string(fam_tag) + ": create full-pass RT callee").c_str());
+                if (callee) {
+                    nir_function_impl *cimpl = nullptr;
+                    nir_foreach_function_impl (it, callee) { cimpl = it; break; }
+                    nir_builder b = nir_builder_create(cimpl);
+                    b.cursor = nir_after_block(nir_start_block(b.impl));
+                    nir_def *gid = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u);
+                    nir_def *u8a = nir_u2u8(&b, gid);
+                    nir_def *u8b = nir_iadd_imm(&b, u8a, 7);
+                    nir_def *u16 = nir_imul_imm(&b, nir_u2u16(&b, u8b), 3);
+                    nir_def *fp = nir_fpow(&b, nir_u2f32(&b, nir_u2u32(&b, u16)), nir_imm_float(&b, 1.5f));
+                    nir_def *cond = nir_ine_imm(&b, gid, 0);
+                    nir_def *qb = nir_quad_broadcast(&b, nir_f2u32(&b, fp), nir_iand_imm(&b, gid, 3));
+                    nir_def *bs = nir_shuffle(&b, cond, nir_iand_imm(&b, gid, 31));
+                    nir_def *br = nir_reduce(&b, cond, .reduction_op = nir_op_ior);
+                    nir_def *ret = nir_iadd(&b, qb, nir_b2i32(&b, nir_iand(&b, bs, br)));
+                    gm_mesa_emit_rt_callee_return(&b, ret, ret_idx);
+
+                    gm_aco_rt_callee_compile_options copts;
+                    copts.family = fam;
+                    copts.abi = GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE;
+                    copts.wave_size = 64u;
+                    gm_aco_compiled_shader res = gm_mesa_compile_rt_callee_nir(callee, &rad_info, copts);
+                    check(res.ok && !res.code.empty(),
+                          (std::string(fam_tag) + ": standalone RT callee lowers i8/i16/fpow/bool-sg/dyn-quad").c_str(),
+                          res.error);
+                    ralloc_free(callee);
+                }
+            }
+
             /* 8b. Caller/Callee ABI pairing (s_swappc_b64 <-> s_setpc_b64) */
             if (fam == CHIP_GFX1200) {
                 nir_builder cb = nir_builder_init_simple_shader(

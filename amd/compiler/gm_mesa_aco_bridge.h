@@ -256,6 +256,28 @@ void gm_mesa_cleanup_air_nir(nir_shader *nir);
  */
 void gm_mesa_scalarize_bool_vectors_pre_aco(nir_shader *nir);
 
+/* Shared GFX12 subgroup lowering options matching RADV (radv_shader.c). */
+inline nir_lower_subgroups_options gm_mesa_default_subgroup_opts(unsigned wave_size) {
+   nir_lower_subgroups_options o = {};
+   o.subgroup_size = wave_size;
+   o.ballot_bit_size = wave_size;
+   o.ballot_components = 1;
+   o.lower_to_scalar = true;
+   o.lower_subgroup_masks = true;
+   o.lower_relative_shuffle = true;
+   o.lower_rotate_to_shuffle = false;
+   o.lower_shuffle_to_32bit = true;
+   o.lower_vote_feq = true;
+   o.lower_vote_ieq = true;
+   o.lower_vote_bool_eq = true;
+   o.lower_quad_broadcast_dynamic = true;
+   o.lower_shuffle_to_swizzle_amd = true;
+   o.lower_ballot_bit_count_to_mbcnt_amd = true;
+   o.lower_boolean_reduce = true;
+   o.lower_boolean_shuffle = true;
+   return o;
+}
+
 /* Default-ON optimization toggle: returns false if pos_env=="0" or neg_env=="1". */
 inline bool gm_mesa_opt_env_enabled(const char *pos_env, const char *neg_env = nullptr) {
    if (pos_env) {

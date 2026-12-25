@@ -1886,17 +1886,29 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
    NIR_PASS(_, nir, nir_lower_pack);
 
-   nir_lower_subgroups_options subgroup_opts = {};
-   subgroup_opts.subgroup_size = opts.wave_size;
-   subgroup_opts.ballot_bit_size = opts.wave_size;
-   subgroup_opts.ballot_components = 1;
-   subgroup_opts.lower_to_scalar = true;
-   subgroup_opts.lower_subgroup_masks = true;
-   subgroup_opts.lower_relative_shuffle = true;
-   subgroup_opts.lower_rotate_to_shuffle = false;
-   subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
+   ac_nir_lower_tex_coords_options tex_coord_opts = {};
+   tex_coord_opts.lower_array_layer_round_even = !rad_info->compiler_info.conformant_trunc_coord;
+   NIR_PASS(_, nir, ac_nir_lower_tex_coords, &tex_coord_opts);
+
+   ac_nir_lower_image_tex_options img_tex_opts = {};
+   img_tex_opts.gfx_level = rad_info->gfx_level;
+   NIR_PASS(_, nir, ac_nir_lower_image_tex, &img_tex_opts);
+   NIR_PASS(_, nir, ac_nir_lower_resinfo, rad_info->gfx_level);
+   gm_mesa_resolve_descriptor_ops(nir);
+
+   nir_lower_subgroups_options subgroup_opts = gm_mesa_default_subgroup_opts(opts.wave_size);
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   struct ac_shader_args callee_empty_args = {};
+   const ac_nir_lower_intrinsics_to_args_options intr_args_opts = {
+       .gfx_level = rad_info->gfx_level,
+       .hw_stage = AC_HW_COMPUTE_SHADER,
+       .wave_size = static_cast<uint8_t>(opts.wave_size),
+       .workgroup_size = static_cast<uint16_t>(opts.wave_size),
+   };
+   NIR_PASS(_, nir, ac_nir_lower_intrinsics_to_args, &callee_empty_args, &intr_args_opts);
 
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
    nir_lower_idiv_options idiv_opts = {};
@@ -1911,6 +1923,7 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
+   NIR_PASS(_, nir, nir_lower_memory_model);
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
 
@@ -1929,15 +1942,38 @@ gm_mesa_compile_rt_callee_nir(nir_shader *nir,
    /* Scalarize vector ALU before nir_opt_algebraic (pack_32_2x16 assumes scalar ALU). */
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
 
-   bool progress = true;
-   for (int iter = 0; progress && iter < 12; ++iter) {
-      progress = false;
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_dce);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_lower_pack);
+   enum amd_gfx_level gfx_level = rad_info->gfx_level;
+   auto run_rt_algebraic = [&](nir_shader *s) {
+      bool progress = true;
+      for (int iter = 0; progress && iter < 12; ++iter) {
+         progress = false;
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+         NIR_PASS(_, s, nir_opt_constant_folding);
+         NIR_PASS(_, s, nir_opt_cse);
+         NIR_PASS(progress, s, nir_opt_algebraic);
+         NIR_PASS(progress, s, nir_lower_pack);
+      }
+      NIR_PASS(_, s, nir_opt_uadd_carry, 32 | 64);
+      bool late_progress = true;
+      for (int iter = 0; late_progress && iter < 8; ++iter) {
+         late_progress = false;
+         NIR_PASS(late_progress, s, nir_opt_algebraic_late);
+         NIR_PASS(late_progress, s, nir_lower_pack);
+         NIR_PASS(_, s, nir_opt_constant_folding);
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+         NIR_PASS(_, s, nir_opt_cse);
+      }
+   };
+
+   run_rt_algebraic(nir);
+   NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
+   if (ac_nir_might_lower_bit_size(nir)) {
+      nir_divergence_analysis(nir);
+      NIR_PASS(_, nir, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &gfx_level);
+      NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+      run_rt_algebraic(nir);
    }
 
    gm_mesa_scalarize_bool_vectors_pre_aco(nir);

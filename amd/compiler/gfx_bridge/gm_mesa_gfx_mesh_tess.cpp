@@ -53,6 +53,10 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
    for (uint32_t i = 0; i < kGmGfx12MaxColorTargets; ++i) {
       color_mask_32 |= (static_cast<uint32_t>(gfx_opts.color_write_masks[i] & 0xFu) << (i * 4u));
    }
+   if (gfx_opts.dual_src_blend) {
+      const uint32_t m0 = static_cast<uint32_t>(gfx_opts.color_write_masks[0] & 0xFu);
+      color_mask_32 = (color_mask_32 & ~0xF0u) | (m0 << 4u);
+   }
 
    if (!lower_msaa_arbitrary_sample_interp(fs_nir, gfx_opts, out_err)) {
       return false;
@@ -92,12 +96,8 @@ compile_paired_fs_gfx12(nir_shader *fs_nir,
    lower_fs_provoking_vtx_arg(fs_nir, fs_args);
 
    uint8_t color_is_int8 = 0, color_is_int10 = 0;
-   const uint32_t spi_col_fmt =
-       build_color_format_masks(gfx_opts.color_formats, fs_nir->info.outputs_written,
-                                io_link.fs_dual_src_blend,
-                                io_link.fs_alpha_to_coverage, color_is_int8, color_is_int10);
-   io_link.spi_shader_col_format = spi_col_fmt;
-   io_link.cb_shader_mask = ac_get_cb_shader_mask(spi_col_fmt);
+   refresh_fs_outputs_after_ps_early(fs_nir, gfx_opts, io_link, color_is_int8, color_is_int10);
+   const uint32_t spi_col_fmt = io_link.spi_shader_col_format;
 
    ac_nir_lower_ps_late_options late_opts = {};
    late_opts.gfx_level = rad_info->gfx_level;
@@ -525,7 +525,7 @@ gm_mesa_compile_mesh_gfx12(nir_shader *mesh_nir,
    aco_info.wave_size = static_cast<uint8_t>(ms_wave_size);
    aco_info.workgroup_size = hw_wg_size;
    aco_info.lds_size = mesh_nir->info.shared_size;
-   aco_info.schedule_ngg_pos_exports = true;
+   aco_info.schedule_ngg_pos_exports = (rad_info->gfx_level < GFX11);
 
    void *raw_ms = nullptr;
    nir_shader *ms_arr[1] = {mesh_nir};
@@ -850,7 +850,7 @@ gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
    aco_info.wave_size = static_cast<uint8_t>(tes_wave_size);
    aco_info.workgroup_size = ngg_wg_size;
    aco_info.lds_size = tes_nir->info.shared_size;
-   aco_info.schedule_ngg_pos_exports = true;
+   aco_info.schedule_ngg_pos_exports = (rad_info->gfx_level < GFX11);
 
    void *raw_tes = nullptr;
    nir_shader *tes_arr[1] = {tes_nir};

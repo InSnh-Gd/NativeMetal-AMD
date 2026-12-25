@@ -1700,6 +1700,67 @@ test_bool_vector_scalarization_gfx(const struct radeon_info &rad,
 }
 
 bool
+test_masked_dual_src_and_int10(const struct radeon_info &rad,
+                               const nir_shader_compiler_options &nir_opts)
+{
+   /* 1. Dual-source FS with color_write_masks[0] == 0: ac_nir_lower_ps_early strips
+    *    color outputs, so refreshed io_link must clear fs_dual_src_blend and emit 0
+    *    SPI_SHADER_COL_FORMAT (preventing a GFX12 PS export mismatch hang). */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "masked_ds_vs");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *fx = nir_u2f32(&vb, vid);
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "masked_ds_fs");
+      emit_store_out(fb, nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 1.0f), 0, FRAG_RESULT_DATA0);
+      emit_store_out(fb, nir_imm_vec4(&fb, 0.1f, 0.2f, 0.3f, 0.4f), 1, FRAG_RESULT_DUAL_SRC_BLEND);
+      fb.shader->num_outputs = 2;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.dual_src_blend = true;
+      opts.color_formats[0] = GM_COLOR_FMT_BGRA8_UNORM;
+      opts.color_write_masks[0] = 0u;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok,
+               ("masked dual-src pipeline failed: " + pipe.error).c_str());
+      GM_CHECK(!pipe.io_link.fs_dual_src_blend && pipe.io_link.spi_shader_col_format == 0u,
+               "masked dual-src FS must clear fs_dual_src_blend and spi_shader_col_format after ps_early");
+   }
+
+   /* 2. GM_COLOR_FMT_RGB10A2_UINT compiles cleanly with 10-bit integer clamping. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "int10_vs");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *fx = nir_u2f32(&vb, vid);
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "int10_fs");
+      emit_store_out(fb, nir_imm_ivec4(&fb, 1023, 512, 256, 3), 0, FRAG_RESULT_DATA0, nir_type_uint32);
+      fb.shader->num_outputs = 1;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      opts.color_formats[0] = GM_COLOR_FMT_RGB10A2_UINT;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok && pipe.vs.ok && pipe.fs.ok,
+               ("RGB10A2_UINT pipeline failed: " + pipe.error).c_str());
+      GM_CHECK((pipe.io_link.spi_shader_col_format & 0xFu) == V_028654_SPI_SHADER_UINT16_ABGR,
+               "RGB10A2_UINT must export via SPI_SHADER_UINT16_ABGR");
+   }
+   return true;
+}
+
+bool
 run_suite_for_family(enum radeon_family family, const char *name, const fs::path &metallib_dir)
 {
    struct radeon_info rad = {};
@@ -1776,6 +1837,11 @@ run_suite_for_family(enum radeon_family family, const char *name, const fs::path
    if (!test_bool_vector_scalarization_gfx(rad, nir_opts))
       return false;
    std::printf("  [PASS] bool_vector_scalarization_gfx (VS+FS bvec2/bvec4 undef/const/select)\n");
+   ++g_pass;
+
+   if (!test_masked_dual_src_and_int10(rad, nir_opts))
+      return false;
+   std::printf("  [PASS] masked_dual_src_and_int10 (ps_early masked dual-src + RGB10A2_UINT)\n");
    ++g_pass;
 
    if (!metallib_dir.empty() && fs::exists(metallib_dir)) {

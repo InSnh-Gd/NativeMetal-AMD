@@ -657,15 +657,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       NIR_PASS(_, nir, ac_nir_optimize_uniform_atomics);
    }
 
-   nir_lower_subgroups_options subgroup_opts = {};
-   subgroup_opts.subgroup_size = wave_size;
-   subgroup_opts.ballot_bit_size = wave_size;
-   subgroup_opts.ballot_components = 1;
-   subgroup_opts.lower_to_scalar = true;
-   subgroup_opts.lower_subgroup_masks = true;
-   subgroup_opts.lower_relative_shuffle = true;
-   subgroup_opts.lower_rotate_to_shuffle = false;
-   subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
+   nir_lower_subgroups_options subgroup_opts = gm_mesa_default_subgroup_opts(wave_size);
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -757,6 +749,7 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
+   NIR_PASS(_, nir, nir_lower_memory_model);
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
 
@@ -833,7 +826,8 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+      NIR_PASS(_, nir, nir_lower_memory_model);
+   NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    /* Scalarize any remaining 1-bit boolean vectors before ACO isel; never run vec4
@@ -1262,7 +1256,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       aco_info.wave_size = static_cast<uint8_t>(vs_wave_size);
       aco_info.workgroup_size = ngg_wg_size;
       aco_info.lds_size = vs_nir->info.shared_size;
-      aco_info.schedule_ngg_pos_exports = true;
+      aco_info.schedule_ngg_pos_exports = (rad_info->gfx_level < GFX11);
 
       void *raw_vs = nullptr;
       nir_shader *vs_arr[1] = {vs_nir};
@@ -1312,6 +1306,10 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       for (uint32_t i = 0; i < kGmGfx12MaxColorTargets; ++i) {
          color_mask_32 |= (static_cast<uint32_t>(opts.color_write_masks[i] & 0xFu) << (i * 4u));
       }
+      if (opts.dual_src_blend) {
+         const uint32_t m0 = static_cast<uint32_t>(opts.color_write_masks[0] & 0xFu);
+         color_mask_32 = (color_mask_32 & ~0xF0u) | (m0 << 4u);
+      }
 
       insert_raster_order_section(fs_nir, opts.sample_shading);
 
@@ -1348,12 +1346,8 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       lower_fs_provoking_vtx_arg(fs_nir, fs_args);
 
       uint8_t color_is_int8 = 0, color_is_int10 = 0;
-      const uint32_t spi_col_fmt =
-          build_color_format_masks(opts.color_formats, fs_nir->info.outputs_written,
-                                   pipe.io_link.fs_dual_src_blend,
-                                   pipe.io_link.fs_alpha_to_coverage, color_is_int8, color_is_int10);
-      pipe.io_link.spi_shader_col_format = spi_col_fmt;
-      pipe.io_link.cb_shader_mask = ac_get_cb_shader_mask(spi_col_fmt);
+      refresh_fs_outputs_after_ps_early(fs_nir, opts, pipe.io_link, color_is_int8, color_is_int10);
+      const uint32_t spi_col_fmt = pipe.io_link.spi_shader_col_format;
 
       ac_nir_lower_ps_late_options late_opts = {};
       late_opts.gfx_level = rad_info->gfx_level;

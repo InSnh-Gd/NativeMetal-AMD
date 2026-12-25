@@ -701,15 +701,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, ac_nir_optimize_uniform_atomics);
    }
 
-   nir_lower_subgroups_options subgroup_opts = {};
-   subgroup_opts.subgroup_size = wave_size;
-   subgroup_opts.ballot_bit_size = wave_size;
-   subgroup_opts.ballot_components = 1;
-   subgroup_opts.lower_to_scalar = true;
-   subgroup_opts.lower_subgroup_masks = true;
-   subgroup_opts.lower_relative_shuffle = true;
-   subgroup_opts.lower_rotate_to_shuffle = false;
-   subgroup_opts.lower_ballot_bit_count_to_mbcnt_amd = true;
+   nir_lower_subgroups_options subgroup_opts = gm_mesa_default_subgroup_opts(wave_size);
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
    /* Fold constants exposed by subgroup lowering before idiv/mod strength reduction. */
@@ -914,6 +906,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
 
+   NIR_PASS(_, nir, nir_lower_memory_model);
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
 
@@ -990,7 +983,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+      NIR_PASS(_, nir, nir_lower_memory_model);
+   NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
    }
 
    /* Scalarize any remaining 1-bit boolean vectors (phis/undefs/load_consts/bcsels from

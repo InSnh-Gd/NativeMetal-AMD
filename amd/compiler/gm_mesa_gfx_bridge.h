@@ -86,6 +86,7 @@ enum GmColorAttachmentFormat : uint8_t {
    GM_COLOR_FMT_RGBA32_UINT = 12,
    GM_COLOR_FMT_RGBA32_SINT = 13,
    GM_COLOR_FMT_A8_UNORM = 14,
+   GM_COLOR_FMT_RGB10A2_UINT = 15,
 };
 
 struct GmVertexBufferLayout {
