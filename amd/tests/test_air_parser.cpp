@@ -832,7 +832,7 @@ void test_upstream_metadata_sgm_and_sha256_two_part() {
         assert(ins[2].kind == AirArgKind::AmplificationCount);
     }
 
-    // 2. <64 x f16/bf16/f32> simdgroup_matrix_8x8 storage holds 2 elements per lane
+    // 2. <64 x f16/bf16/f32> keeps LLVM AIR datalayout stride (128B/256B) for matrix_arrays_ GEP addressing
     {
         AirModule mod;
         AirType t_f16;  t_f16.kind = TypeKind::Half;
@@ -843,9 +843,9 @@ void test_upstream_metadata_sgm_and_sha256_two_part() {
         AirType t_v64_f32;  t_v64_f32.kind = TypeKind::Vector; t_v64_f32.elem_type = 2; t_v64_f32.count = 64;
         AirType t_v4_f32;   t_v4_f32.kind = TypeKind::Vector; t_v4_f32.elem_type = 2; t_v4_f32.count = 4;
         mod.types = {t_f16, t_bf16, t_f32, t_v64_f16, t_v64_bf16, t_v64_f32, t_v4_f32};
-        assert(mod.type_size_bytes(3) == 4u && mod.type_align_bytes(3) == 4u);
-        assert(mod.type_size_bytes(4) == 4u && mod.type_align_bytes(4) == 4u);
-        assert(mod.type_size_bytes(5) == 8u && mod.type_align_bytes(5) == 8u);
+        assert(mod.type_size_bytes(3) == 128u && mod.type_align_bytes(3) == 32u);
+        assert(mod.type_size_bytes(4) == 128u && mod.type_align_bytes(4) == 32u);
+        assert(mod.type_size_bytes(5) == 256u && mod.type_align_bytes(5) == 32u);
         assert(mod.type_size_bytes(6) == 16u && mod.type_align_bytes(6) == 16u);
     }
 
