@@ -186,6 +186,24 @@ entry:
 }
 
 ; Function Attrs: convergent mustprogress nounwind willreturn
+define void @shuffle_f32(ptr addrspace(1) noundef readonly captures(none) "air-buffer-no-alias" %a, ptr addrspace(1) noundef readonly captures(none) "air-buffer-no-alias" %b, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %d, ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(4) "air-buffer-no-alias" %n) local_unnamed_addr #6 {
+entry:
+  %m = tail call fast <64 x float> @air.simdgroup_matrix_8x8_load.v64f32.p1f32(ptr addrspace(1) readonly captures(none) %a, <2 x i64> splat (i64 8), <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer) #9
+  %n_val = load i32, ptr addrspace(2) %n, align 4
+  %scale = sitofp i32 %n_val to float
+  %ins = insertelement <64 x float> poison, float %scale, i64 0
+  %splat = shufflevector <64 x float> %ins, <64 x float> poison, <64 x i32> zeroinitializer
+  %scaled = fmul fast <64 x float> %splat, %m
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %scaled, ptr addrspace(1) writeonly captures(none) %d, <2 x i64> splat (i64 8), <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer) #10
+  %pair = load <2 x float>, ptr addrspace(1) %b, align 8
+  %wide = shufflevector <2 x float> %pair, <2 x float> poison, <64 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
+  %merged = shufflevector <64 x float> %wide, <64 x float> %m, <64 x i32> <i32 0, i32 1, i32 66, i32 67, i32 68, i32 69, i32 70, i32 71, i32 72, i32 73, i32 74, i32 75, i32 76, i32 77, i32 78, i32 79, i32 80, i32 81, i32 82, i32 83, i32 84, i32 85, i32 86, i32 87, i32 88, i32 89, i32 90, i32 91, i32 92, i32 93, i32 94, i32 95, i32 96, i32 97, i32 98, i32 99, i32 100, i32 101, i32 102, i32 103, i32 104, i32 105, i32 106, i32 107, i32 108, i32 109, i32 110, i32 111, i32 112, i32 113, i32 114, i32 115, i32 116, i32 117, i32 118, i32 119, i32 120, i32 121, i32 122, i32 123, i32 124, i32 125, i32 126, i32 127>
+  %d1 = getelementptr inbounds float, ptr addrspace(1) %d, i64 64
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %merged, ptr addrspace(1) writeonly captures(none) %d1, <2 x i64> splat (i64 8), <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer) #10
+  ret void
+}
+
+; Function Attrs: convergent mustprogress nounwind willreturn
 define void @forms_f32(ptr addrspace(1) noundef readonly captures(none) "air-buffer-no-alias" %a, ptr addrspace(1) noundef readonly captures(none) "air-buffer-no-alias" %b, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %d, ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(4) "air-buffer-no-alias" %n) local_unnamed_addr #6 {
 entry:
   %0 = tail call fast <64 x float> @air.simdgroup_matrix_8x8_init_diag.v64f32.f32(float 2.000000e+00) #8
@@ -340,7 +358,7 @@ attributes #10 = { convergent nounwind willreturn memory(write) }
 !air.version = !{!1, !1, !1, !1, !1, !1, !1, !1, !1, !1, !1, !1, !1}
 !air.language_version = !{!2, !2, !2, !2, !2, !2, !2, !2, !2, !2, !2, !2, !2}
 !air.compile_options = !{!3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5, !3, !4, !5}
-!air.kernel = !{!6, !13, !17, !20, !22, !26, !27, !31, !33, !38, !39, !40, !43}
+!air.kernel = !{!6, !13, !17, !20, !22, !26, !27, !31, !33, !38, !39, !40, !43, !102}
 !llvm.module.flags = !{!47, !48, !49, !50, !51, !52, !53, !54}
 
 !0 = !{!"Apple metal version 32023.886 (metalfe-32023.886.1)"}
@@ -445,3 +463,4 @@ attributes #10 = { convergent nounwind willreturn memory(write) }
 !99 = distinct !{!99, !95, !"air-alias-scope-arg(3)"}
 !100 = !{!99}
 !101 = !{!94, !97, !98}
+!102 = !{ptr @shuffle_f32, !7, !14}

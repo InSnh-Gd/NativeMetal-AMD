@@ -975,6 +975,14 @@ void test_simd_matrix(Suite &s, uint32_t threads) {
         for (uint32_t e = 0; e < 2; ++e) owned[lane * 2 + e] = a[row * 8 + col + e];
     }
     check("elements_f32", El::F32, El::F32, El::F32, El::F32, {negated, owned});
+    Mat scaled{}, paired{};
+    for (uint32_t i = 0; i < 64; ++i) scaled[i] = a[i] * double(count);
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        const uint32_t row = (lane >> 1 & 3) | (lane >> 2 & 4), col = ((lane >> 2 & 2) | (lane & 1)) * 2;
+        paired[row * 8 + col] = b[0];
+        paired[row * 8 + col + 1] = b[1];
+    }
+    check("shuffle_f32", El::F32, El::F32, El::F32, El::F32, {scaled, paired});
 }
 
 void test_tensor_ops(int &pass, int &fail) {
