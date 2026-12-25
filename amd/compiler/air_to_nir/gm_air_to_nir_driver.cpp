@@ -55,9 +55,14 @@ GmAirNirOutput AirToNirLowerer::run() {
             meta_.rt_uses_bounding_box |= entry_.rt_uses_bounding_box;
             meta_.rt_uses_curve |= entry_.rt_uses_curve;
             meta_.rt_uses_motion |= entry_.rt_uses_motion;
-            meta_.rt_uses_multi_level |= entry_.rt_uses_multi_level || opts_.rt_allow_multi_level ||
-                                         opts_.rt_max_instancing_levels > 1u;
-            meta_.rt_mlas_levels = std::max(entry_.rt_max_instancing_levels, opts_.rt_max_instancing_levels);
+            /* opts_.rt_allow_multi_level / opts_.rt_max_instancing_levels are runtime capability
+             * permissions, never a directive to force MLAS onto single-level RT shaders.
+             * meta_.rt_uses_multi_level / meta_.rt_mlas_levels reflect only actual shader usage
+             * (metadata here, plus .multi_level_instancing. / at_level lowering in gm_air_to_nir_rt.cpp). */
+            meta_.rt_uses_multi_level |= entry_.rt_uses_multi_level;
+            meta_.rt_mlas_levels = meta_.rt_uses_multi_level
+                                       ? std::max(2u, entry_.rt_max_instancing_levels)
+                                       : 1u;
             meta_.rt_uses_ift |= entry_.rt_uses_ift;
             meta_.rt_uses_vft |= entry_.rt_uses_vft;
         }

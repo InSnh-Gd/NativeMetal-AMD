@@ -341,6 +341,63 @@ int main(int argc, char **argv) {
             ralloc_free(nout.nir);
         }
 
+        /* 1b. Single-level RT shader with rt_allow_multi_level=true, rt_max_instancing_levels=4
+         * must keep meta.rt_uses_multi_level==false && meta.rt_mlas_levels==1u (capability
+         * permission must never force MLAS onto single-level shaders). */
+        {
+            GmAirLoweringOptions lopts;
+            lopts.rt_allow_multi_level = true;
+            lopts.rt_max_instancing_levels = 4u;
+            GmAirNirOutput nout = lower_air_to_nir(copts, *mod, *ep_tri, lopts);
+            check(nout.status == GM_AIR_OK && nout.nir != nullptr &&
+                      !nout.meta.rt_uses_multi_level && nout.meta.rt_mlas_levels == 1u,
+                  (std::string(fam_tag) +
+                   ": single-level RT with rt_allow_multi_level=true keeps rt_uses_multi_level=false, levels=1")
+                      .c_str(),
+                  nout.error_detail);
+            if (nout.nir) {
+                gm_aco_compute_compile_options aopts;
+                aopts.family = fam;
+                aopts.rt_opts.allow_multi_level = nout.meta.rt_uses_multi_level;
+                aopts.rt_opts.max_mlas_levels = nout.meta.rt_mlas_levels;
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, aopts);
+                check(res.ok && res.rt.used_hw_lds_stack && !res.rt.used_sw_mlas_stack &&
+                          res.rt.mlas_levels == 1u &&
+                          has_insn(res.disasm, "ds_bvh_stack_push8_pop1_rtn_b32"),
+                      (std::string(fam_tag) +
+                       ": single-level RT with runtime MLAS permission stays single-level HW stack")
+                          .c_str(),
+                      res.error);
+                ralloc_free(nout.nir);
+            }
+            if (ep_iq_tri) {
+                GmAirLoweringOptions lopts_dyn = lopts;
+                lopts_dyn.dynamic_workgroup_size = true;
+                GmAirNirOutput nout_iq = lower_air_to_nir(copts, *mod, *ep_iq_tri, lopts_dyn);
+                check(nout_iq.status == GM_AIR_OK && nout_iq.nir != nullptr &&
+                          !nout_iq.meta.rt_uses_multi_level && nout_iq.meta.rt_mlas_levels == 1u,
+                      (std::string(fam_tag) +
+                       ": single-level intersection_query with rt_allow_multi_level=true keeps levels=1")
+                          .c_str(),
+                      nout_iq.error_detail);
+                if (nout_iq.nir) {
+                    gm_aco_compute_compile_options aopts;
+                    aopts.family = fam;
+                    aopts.dynamic_workgroup_size = true;
+                    aopts.rt_opts.allow_multi_level = nout_iq.meta.rt_uses_multi_level;
+                    aopts.rt_opts.max_mlas_levels = nout_iq.meta.rt_mlas_levels;
+                    gm_aco_compiled_shader res =
+                        gm_mesa_compile_compute_nir_gfx12(nout_iq.nir, &rad_info, aopts);
+                    check(res.ok && res.rt.used_scratch_stack && res.rt.mlas_levels == 1u,
+                          (std::string(fam_tag) +
+                           ": dynamic-WG single-level IQ stays single-level scratch stack (mlas_levels=1)")
+                              .c_str(),
+                          res.error);
+                    ralloc_free(nout_iq.nir);
+                }
+            }
+        }
+
         /* 2. Procedural AABB / Bounding-Box Ray Query (HW LDS stack) */
         {
             GmAirLoweringOptions lopts;
