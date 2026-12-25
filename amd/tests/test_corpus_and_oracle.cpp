@@ -288,7 +288,8 @@ static FunctionRunResult run_single_function_inproc(
     const nir_shader_compiler_options &nir_opts,
     const uint32_t workgroup_size[3],
     bool record_asm,
-    bool synth_bindings = false) {
+    bool synth_bindings = false,
+    bool pass_local_size_override = false) {
     FunctionRunResult res;
     std::string err;
 
@@ -337,6 +338,11 @@ static FunctionRunResult run_single_function_inproc(
     gm::air::GmAirLoweringOptions lopts;
     lopts.bindless = true;
     lopts.allow_fp16 = true;
+    if (pass_local_size_override && entry->stage == gm::air::AirStage::Compute && workgroup_size[0] > 0) {
+        lopts.local_size_override[0] = workgroup_size[0];
+        lopts.local_size_override[1] = workgroup_size[1] ? workgroup_size[1] : 1u;
+        lopts.local_size_override[2] = workgroup_size[2] ? workgroup_size[2] : 1u;
+    }
     // Provide zeroed default values for any required function constants during corpus sweep
     // so function-constant-parameterized framework kernels can still be exercised end-to-end.
     for (const auto &fc : mod.func_constants) {
@@ -439,10 +445,11 @@ static FunctionRunResult run_single_function_isolated(
     const nir_shader_compiler_options &nir_opts,
     const uint32_t workgroup_size[3],
     bool record_asm,
-    bool synth_bindings = false) {
+    bool synth_bindings = false,
+    bool pass_local_size_override = false) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
+        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings, pass_local_size_override);
     }
     std::fflush(stdout);
     std::fflush(stderr);
@@ -450,12 +457,12 @@ static FunctionRunResult run_single_function_isolated(
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
-        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
+        return run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings, pass_local_size_override);
     }
     if (pid == 0) {
         close(pipefd[0]);
         FunctionRunResult r =
-            run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings);
+            run_single_function_inproc(fn, family, rad_info, nir_opts, workgroup_size, record_asm, synth_bindings, pass_local_size_override);
         // Serialize compact result
         uint32_t flags = (r.compiled ? 1u : 0u) | (r.unsupported ? 2u : 0u) | (r.failed ? 4u : 0u) |
                          (r.has_cfg_pc ? 8u : 0u) | (r.has_wmma_mnemonic ? 16u : 0u);
@@ -585,8 +592,8 @@ static int run_msl_corpus_gate(const fs::path &msl_dir, bool isolate) {
                 continue;
             }
             FunctionRunResult r = isolate
-                ? run_single_function_isolated(*fn, fam, rad_info, nir_opts, c.wg, true)
-                : run_single_function_inproc(*fn, fam, rad_info, nir_opts, c.wg, true);
+                ? run_single_function_isolated(*fn, fam, rad_info, nir_opts, c.wg, true, false, true)
+                : run_single_function_inproc(*fn, fam, rad_info, nir_opts, c.wg, true, false, true);
 
             const char *stage = (c.expected_type == 2) ? "kernel"
                               : (c.expected_type == 0) ? "vertex"
